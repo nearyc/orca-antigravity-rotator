@@ -23,6 +23,12 @@ class RotatorConfig:
     
     # Account switching
     rotation_strategy: str = "smart_quota"  # "smart_quota" or "round_robin"
+    low_quota_threshold: float = 10.0  # Switch/fallback when remaining drops below this %
+
+    # API billing fallback (~/.gemini/antigravity-cli/settings.json)
+    api_fallback_enabled: bool = True
+    api_fallback_provider: str = "gemini"
+    agy_settings_path: str = "~/.gemini/antigravity-cli/settings.json"
     
     # Auto-resume
     auto_resume: bool = True

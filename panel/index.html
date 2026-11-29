@@ -116,10 +116,15 @@
     <h2 id="current-title">本机当前账号</h2>
     <p id="current" class="current">—</p>
     <p class="quiet">当前模型：<span id="model">暂无法读取</span></p>
+    <div class="row">
+      <p class="quiet">计费模式：<span id="provider-mode">—</span></p>
+      <button id="toggle-provider" type="button" disabled>切至 API 模式</button>
+    </div>
     <p id="next" class="quiet" role="status">下一候选：等待读取账号</p>
     <div class="controls">
       <label class="control"><input id="cockpit" type="checkbox" disabled> 从 Cockpit 读取额度</label>
       <label class="control"><input id="auto" type="checkbox" disabled> 自动轮换</label>
+      <label class="control"><input id="api-fallback" type="checkbox" disabled> 全低切 API 保底</label>
       <label class="control"><input id="mask" type="checkbox" disabled> 隐藏邮箱</label>
     </div>
     <p id="policy" class="quiet">等待账号数据</p>
@@ -140,6 +145,7 @@
       <li>只看 Gemini 的 5 小时和每周额度。综合分以 5 小时剩余为基础，周额度越低扣分越多，临近周重置会减轻扣分；每周剩余低于 20% 额外扣分。</li>
       <li>「下一候选」是额度有效、两个窗口都至少剩余 <span id="reserve-floor"></span>% 的最高分备用账号。它是预览，不代表马上切换。同分时优先 5 小时剩余更多的账号。</li>
       <li>开启自动轮换后，当前账号任一窗口剩余低于 <span id="auto-floor"></span>% 时，有合格备用账号就提前切换。否则，当前账号使用满 <span id="upgrade-minutes"></span> 分钟后，若有综合分更高的备用账号，就在下一次检查时切换。同分不切。</li>
+      <li>同时开启「全低切 API 保底」后，若所有可用账号额度数据有效且均低于 <span id="fallback-floor"></span>%，插件会将 <code>~/.gemini/antigravity-cli/settings.json</code> 的 <code>modelProvider</code> 设为 <code>"gemini"</code>（需在环境中配置 <code>GEMINI_API_KEY</code>）。后续只要任一可用账号两个窗口均恢复至 ≥ <span id="recover-floor"></span>%，插件会自动删除 <code>modelProvider</code> 并优先切回账号模式。</li>
       <li>无法确认本机聊天使用这组账号、额度未知或过期、处于冷却时，都不会自动切换。</li>
       <li>「切换推荐账号」会重新读取额度；当前账号最合适时不会强制切走。也可通过账号行的「切换」手动指定。</li>
     </ul>
@@ -211,14 +217,20 @@
     const live = hasData && !state?.error;
     $('refresh').disabled = blocked || !host;
     $('recommend').disabled = blocked || !live || !state?.recommendedId;
-    $('auto').disabled = $('mask').disabled = $('cockpit').disabled = blocked || !state;
+    $('auto').disabled = $('mask').disabled = $('cockpit').disabled = $('api-fallback').disabled = blocked || !state;
+    $('toggle-provider').disabled = blocked || !state || !!state?.providerError;
     if (!state) return;
     const cockpit = state.source === 'cockpit';
+    const inApiMode = state.providerMode === 'api';
     if (!busy) {
       $('auto').checked = state.auto;
+      $('api-fallback').checked = !!state.apiFallback;
       $('mask').checked = state.masked;
       $('cockpit').checked = cockpit;
     }
+    $('provider-mode').textContent = state.providerError ? `读取失败（${state.providerError}）`
+      : inApiMode ? 'API 保底模式 (modelProvider: gemini)' : '账号额度模式';
+    $('toggle-provider').textContent = inApiMode ? '切回账号模式' : '切至 API 模式';
     $('source-detail').textContent = cockpit
       ? '来源：Cockpit 桌面版 · 每次检查最多刷新一个需更新的账号。仅与 Orca 唯一匹配的账号可切换。'
       : '来源：Orca · 只读取已保存的额度快照，不刷新备用账号。';
@@ -234,7 +246,7 @@
     const next = live && state.accounts.find((item) => item.id === state.nextId);
     $('next').textContent = next ? `下一候选：${next.label} · ${scoreText(next.score)}`
       : `下一候选：${state.error ? '账号读取失败' : !hasData ? '等待读取账号' : '暂无符合条件的候选'}`;
-    $('reserve-floor').textContent = $('auto-floor').textContent = state.lowQuota;
+    $('reserve-floor').textContent = $('auto-floor').textContent = $('fallback-floor').textContent = $('recover-floor').textContent = state.lowQuota;
     $('upgrade-minutes').textContent = state.upgradeMinutes;
     $('recommendation').textContent = state.recommendation ?? '';
     $('recommendation').hidden = !state.recommendation;
@@ -349,6 +361,12 @@
   $('recommend').addEventListener('click', () => action('accounts.rotateNow', undefined, '已切换到推荐账号。'));
   $('cockpit').addEventListener('change', (event) => action('preferences.set', { source: event.target.checked ? 'cockpit' : 'orca' }));
   $('auto').addEventListener('change', (event) => action('preferences.set', { auto: event.target.checked }));
+  $('api-fallback').addEventListener('change', (event) => action('preferences.set', { apiFallback: event.target.checked }));
+  $('toggle-provider').addEventListener('click', () => {
+    const targetMode = state?.providerMode === 'api' ? 'account' : 'api';
+    const okMsg = targetMode === 'api' ? '已切换至 API 保底模式（modelProvider: gemini）。' : '已切回账号模式（已移除 modelProvider）。';
+    void action('provider.set', { mode: targetMode }, okMsg);
+  });
   $('mask').addEventListener('change', (event) => action('preferences.set', { masked: event.target.checked }));
   $('usage').addEventListener('toggle', () => { if ($('usage').open && host) void loadStats(); });
 

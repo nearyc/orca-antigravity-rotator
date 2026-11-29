@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { createWorker, orcaCommandEnv, parseAccountResult, resolveOrcaBinary } from './src/worker.mjs';
+import { createWorker, orcaCommandEnv, parseAccountResult, readProviderState, resolveOrcaBinary, writeProviderMode } from './src/worker.mjs';
 import { GEMINI_GROUP, rankAccounts, scoreQuota } from './src/quota-policy.mjs';
 import { createCockpitSource, normalizeCockpitQuota, requestCockpit } from './src/cockpit-quota.mjs';
 
@@ -109,7 +112,13 @@ const roster = (activeAccountId = 'a', short = 5, week = 75) => ({
   activeAccountId, chatUsesAgy: true,
 });
 
-function harness(t, { run, readCockpit, now = () => NOW, prefs = { pool: 'gemini', auto: true } }) {
+function harness(t, { run, readCockpit, now = () => NOW, prefs = { pool: 'gemini', auto: true }, initialSettings = { model: 'Gemini 4 Hydrogen (High)', trustedWorkspaces: ['G:\\work'] } } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-rotator-test-'));
+  const settingsPath = join(dir, 'settings.json');
+  if (initialSettings !== null) {
+    writeFileSync(settingsPath, `${JSON.stringify(initialSettings, null, 2)}\n`, 'utf8');
+  }
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const handlers = new Map();
   const calls = [];
   const posts = [];
@@ -128,12 +137,12 @@ function harness(t, { run, readCockpit, now = () => NOW, prefs = { pool: 'gemini
     host: { call: async (method, params) => { calls.push({ method, params }); } },
     log: (message) => log.push(message),
   }, {
-    run, readCockpit, now,
+    run, readCockpit, now, settingsPath,
     schedule: (fn, ms) => { tick = fn; interval = ms; return 42; },
     cancel: (id) => { assert.equal(id, 42); cleared = true; },
   });
   t.after(worker.dispose);
-  return { handlers, calls, posts, log, tick, interval, worker, isCleared: () => cleared };
+  return { handlers, calls, posts, log, tick, interval, worker, settingsPath, isCleared: () => cleared };
 }
 
 test('Windows replaces a .cmd override with the matching exe and searches the Windows PATH', () => {
@@ -465,4 +474,115 @@ test('changing source disarms automation and a Cockpit outage does not fall back
   assert.equal(next.accounts.length, 0);
   assert.equal(next.error, '无法读取 Cockpit 账号。');
   assert.doesNotMatch(JSON.stringify(h.log), /private diagnostic/);
+});
+
+test('all-low accounts trigger Gemini API fallback and auto-recover when quota returns >= 10%', async (t) => {
+  let at = NOW;
+  let active = 'a';
+  let chatKeyOnAgy = false;
+  let quotas = { a: [9, 60], b: [8, 80] };
+  const writes = [];
+  const makeRaw = () => ({
+    accounts: Object.entries(quotas).map(([id, [five, week]]) => account(id, five, week, at)),
+    activeAccountId: active,
+    chatUsesAgy: true,
+    chatKeyOnAgy,
+    currentAccount: { identityKnown: true, email: `${active}@example.test` },
+  });
+  const h = harness(t, {
+    now: () => at,
+    prefs: { pool: 'gemini', auto: true, apiFallback: true },
+    run: async (args) => {
+      if (args[1] === 'select') {
+        active = args[5];
+        writes.push(active);
+      }
+      return makeRaw();
+    },
+  });
+
+  const initial = await h.handlers.get('accounts.refresh')();
+  assert.equal(initial.providerMode, 'account');
+  assert.equal(initial.allLow, true);
+
+  // Tick 1: all accounts < 10% -> sets modelProvider: 'gemini' and preserves other settings
+  const apiState = await h.tick();
+  assert.equal(apiState.providerMode, 'api');
+  assert.deepEqual(writes, []);
+  const savedAfterFallback = JSON.parse(readFileSync(h.settingsPath, 'utf8'));
+  assert.equal(savedAfterFallback.modelProvider, 'gemini');
+  assert.equal(savedAfterFallback.model, 'Gemini 4 Hydrogen (High)');
+  assert.deepEqual(savedAfterFallback.trustedWorkspaces, ['G:\\work']);
+
+  // Simulate Orca reporting chatKeyOnAgy: true while in API mode; backup b recovers >= 10%
+  chatKeyOnAgy = true;
+  quotas.b = [90, 80];
+  at += 31_000;
+  const recovered = await h.tick();
+  assert.equal(recovered.providerMode, 'account');
+  assert.deepEqual(writes, ['b']);
+  assert.equal(recovered.accounts.find((a) => a.active).id, 'b');
+  const savedAfterRecover = JSON.parse(readFileSync(h.settingsPath, 'utf8'));
+  assert.equal('modelProvider' in savedAfterRecover, false);
+  assert.equal(savedAfterRecover.model, 'Gemini 4 Hydrogen (High)');
+});
+
+test('all-low fallback does not trigger when a usable account has stale/unknown quota, and active recovery removes modelProvider directly', async (t) => {
+  let at = NOW;
+  let staleBackup = true;
+  let activeQuota = 5;
+  const writes = [];
+  const h = harness(t, {
+    now: () => at,
+    prefs: { pool: 'gemini', auto: true, apiFallback: true },
+    run: async (args) => {
+      if (args[1] === 'select') writes.push(args[5]);
+      return {
+        accounts: [
+          account('a', activeQuota, 70, at),
+          account('b', 5, 70, staleBackup ? at - 6 * HOUR : at),
+        ],
+        activeAccountId: 'a',
+        chatUsesAgy: true,
+      };
+    },
+  });
+
+  await h.handlers.get('accounts.refresh')();
+  assert.equal((await h.tick()).providerMode, 'account');
+
+  staleBackup = false;
+  assert.equal((await h.tick()).providerMode, 'api');
+
+  // Currently active account recovers to 100% -> removes modelProvider without calling account select
+  activeQuota = 100;
+  at += 31_000;
+  const recovered = await h.tick();
+  assert.equal(recovered.providerMode, 'account');
+  assert.deepEqual(writes, []);
+  assert.equal(readProviderState(h.settingsPath).mode, 'account');
+});
+
+test('manual provider.set toggles settings.json cleanly and rejects corrupt JSON', async (t) => {
+  let active = 'a';
+  const writes = [];
+  const h = harness(t, {
+    run: async (args) => {
+      if (args[1] === 'select') {
+        active = args[5];
+        writes.push(active);
+      }
+      return roster(active, 50, 80);
+    },
+  });
+  await h.handlers.get('accounts.refresh')();
+  assert.deepEqual(await h.handlers.get('provider.set')({ mode: 'api' }), { success: true });
+  assert.equal(readProviderState(h.settingsPath).mode, 'api');
+  assert.deepEqual(await h.handlers.get('provider.set')({ mode: 'account' }), { success: true });
+  assert.equal(readProviderState(h.settingsPath).mode, 'account');
+  assert.deepEqual(writes, []);
+
+  writeFileSync(h.settingsPath, '{bad json', 'utf8');
+  assert.throws(() => writeProviderMode(h.settingsPath, 'api'));
+  assert.equal(readProviderState(h.settingsPath).mode, 'unknown');
 });

@@ -16,6 +16,7 @@ from rotator.account_manager import AccountManager, format_ms_timestamp
 from rotator.config import RotatorConfig, DEFAULT_CONFIG_PATH
 from rotator.live_view import run_live_monitor
 from rotator.notifier import Notifier
+from rotator.provider_manager import ProviderManager
 from rotator.service import RotatorDaemon
 from rotator.terminal_manager import TerminalManager
 
@@ -87,8 +88,22 @@ def cmd_status(args, config: RotatorConfig):
 
     mgr = AccountManager()
     accounts, active_id, active_account = mgr.fetch_accounts()
+    provider_mgr = ProviderManager(
+        settings_path=config.agy_settings_path,
+        provider_name=config.api_fallback_provider,
+    )
+    provider_state = provider_mgr.get_state()
 
     print("-" * 60)
+    mode_label = (
+        f"API 保底模式 (modelProvider: {provider_state['provider']})"
+        if provider_state["mode"] == "api"
+        else f"读取失败 ({provider_state['error']})"
+        if provider_state["error"]
+        else "账号额度模式"
+    )
+    print(f"Billing Mode     : {mode_label}")
+    print(f"API Fallback     : {'启用' if config.api_fallback_enabled else '关闭'} (阈值 < {int(config.low_quota_threshold)}%)")
     if active_account:
         print(f"Akun Aktif       : {active_account.email} (ID: {active_account.id})")
         print(f"Session Quota    : {int(active_account.session_used)}% digunakan")
@@ -236,6 +251,27 @@ def cmd_resume(args, config: RotatorConfig):
         print("Gagal mengirim perintah resume.")
 
 
+def cmd_provider(args, config: RotatorConfig):
+    provider_mgr = ProviderManager(
+        settings_path=config.agy_settings_path,
+        provider_name=config.api_fallback_provider,
+    )
+    action = args.action or "status"
+    if action == "status":
+        state = provider_mgr.get_state()
+        print(f"Settings Path : {provider_mgr.settings_path}")
+        print(f"Mode          : {state['mode']}")
+        print(f"modelProvider : {state['provider'] or '(unset)'}")
+        if state["error"]:
+            print(f"Error         : {state['error']}")
+    elif action == "api":
+        ok = provider_mgr.enable_api_fallback(dry_run=args.dry_run)
+        print("已切换至 API 保底模式 (modelProvider=gemini)。" if ok else "切换 API 模式失败。")
+    elif action == "account":
+        ok = provider_mgr.restore_account_mode(dry_run=args.dry_run)
+        print("已切回账号模式（已移除 modelProvider）。" if ok else "切回账号模式失败。")
+
+
 def cmd_test_notify(args, config: RotatorConfig):
     notifier = Notifier(enabled=True)
     print("Menguji desktop notification via notify-send...")
@@ -362,6 +398,10 @@ def main():
     p_resume.add_argument("--terminal", "-t", help="Handle terminal tertentu")
     p_resume.add_argument("--text", help="Teks perintah resume kustom")
 
+    # provider command
+    p_provider = subparsers.add_parser("provider", parents=[base_parser], help="查看或切换 modelProvider（账号模式 / API 保底模式）")
+    p_provider.add_argument("action", nargs="?", choices=["status", "api", "account"], default="status", help="操作：status / api / account")
+
     # test-notify command
     subparsers.add_parser("test-notify", parents=[base_parser], help="Uji notifikasi desktop notify-send")
 
@@ -390,6 +430,8 @@ def main():
         cmd_switch(args, config)
     elif cmd == "resume":
         cmd_resume(args, config)
+    elif cmd == "provider":
+        cmd_provider(args, config)
     elif cmd == "test-notify":
         cmd_test_notify(args, config)
     elif cmd == "install-service":

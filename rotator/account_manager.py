@@ -4,12 +4,29 @@ from dataclasses import dataclass, field
 import datetime
 import json
 import logging
+import os
+from pathlib import Path
+import shutil
 import subprocess
 import time
 from typing import List, Optional, Tuple, Dict, Any
 
 
 logger = logging.getLogger("orca_rotator.account_manager")
+
+
+def resolve_orca_binary(orca_bin: str = "orca") -> str:
+    if orca_bin != "orca":
+        return orca_bin
+    found = shutil.which("orca")
+    if found:
+        return found
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        candidate = Path(local_app_data) / "Programs" / "Orca" / "resources" / "bin" / "orca.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return orca_bin
 
 
 @dataclass
@@ -22,11 +39,30 @@ class AccountInfo:
     session_resets_at: Optional[int] = None  # epoch ms
     weekly_resets_at: Optional[int] = None  # epoch ms
     buckets: List[Dict[str, Any]] = field(default_factory=list)
+    has_valid_quota: bool = True
+
+    @property
+    def session_remaining(self) -> float:
+        return max(0.0, 100.0 - self.session_used)
+
+    @property
+    def weekly_remaining(self) -> float:
+        return max(0.0, 100.0 - self.weekly_used)
 
     @property
     def is_exhausted(self) -> bool:
         """Account is considered exhausted if session or weekly used >= 100%."""
         return self.session_used >= 100.0 or self.weekly_used >= 100.0
+
+    def is_low(self, threshold_percent: float = 10.0) -> bool:
+        """Account is considered low if valid quota has either window < threshold_percent remaining."""
+        if not self.has_valid_quota:
+            return False
+        return min(self.session_remaining, self.weekly_remaining) < threshold_percent
+
+    def is_recovered(self, threshold_percent: float = 10.0) -> bool:
+        """Account is eligible when quota is valid and both windows are >= threshold_percent remaining."""
+        return self.has_valid_quota and not self.is_low(threshold_percent)
 
     @property
     def earliest_reset_timestamp(self) -> Optional[int]:
@@ -58,7 +94,7 @@ class AccountManager:
     """Interacts with Orca CLI to inspect Antigravity accounts and switch active credentials."""
 
     def __init__(self, orca_bin: str = "orca"):
-        self.orca_bin = orca_bin
+        self.orca_bin = resolve_orca_binary(orca_bin)
 
     def fetch_accounts(self) -> Tuple[List[AccountInfo], Optional[str], Optional[AccountInfo]]:
         """
@@ -90,10 +126,28 @@ class AccountManager:
             weekly = usage.get("weekly", {}) or {}
             buckets = usage.get("buckets", []) or []
 
-            session_used = float(session.get("usedPercent", 0.0) or 0.0)
-            weekly_used = float(weekly.get("usedPercent", 0.0) or 0.0)
-            session_resets_at = session.get("resetsAt")
-            weekly_resets_at = weekly.get("resetsAt")
+            if "usedPercent" in session or "usedPercent" in weekly:
+                session_used = float(session.get("usedPercent", 0.0) or 0.0)
+                weekly_used = float(weekly.get("usedPercent", 0.0) or 0.0)
+                session_resets_at = session.get("resetsAt")
+                weekly_resets_at = weekly.get("resetsAt")
+                has_valid_quota = usage.get("status", "ok") == "ok"
+            else:
+                gemini_buckets = [b for b in buckets if b.get("group") == "Gemini Models"]
+                b_5h = next((b for b in gemini_buckets if b.get("windowMinutes") == 300), None)
+                b_wk = next((b for b in gemini_buckets if b.get("windowMinutes") == 10080), None)
+                if b_5h is not None and b_wk is not None and "usedPercent" in b_5h and "usedPercent" in b_wk:
+                    session_used = float(b_5h.get("usedPercent", 0.0) or 0.0)
+                    weekly_used = float(b_wk.get("usedPercent", 0.0) or 0.0)
+                    session_resets_at = b_5h.get("resetsAt")
+                    weekly_resets_at = b_wk.get("resetsAt")
+                    has_valid_quota = usage.get("status", "ok") == "ok"
+                else:
+                    session_used = 0.0
+                    weekly_used = 0.0
+                    session_resets_at = None
+                    weekly_resets_at = None
+                    has_valid_quota = False
 
             acc = AccountInfo(
                 id=acc_id,
@@ -104,6 +158,7 @@ class AccountManager:
                 session_resets_at=session_resets_at,
                 weekly_resets_at=weekly_resets_at,
                 buckets=buckets,
+                has_valid_quota=has_valid_quota,
             )
             accounts.append(acc)
             if is_active:
@@ -111,9 +166,28 @@ class AccountManager:
 
         return accounts, active_id, active_account
 
+    def find_best_any_account(
+        self,
+        accounts: List[AccountInfo],
+        min_remaining_percent: float = 10.0,
+    ) -> Optional[AccountInfo]:
+        """Finds the best eligible account (including the currently active one) for recovery."""
+        eligible = [acc for acc in accounts if acc.is_recovered(min_remaining_percent)]
+        if not eligible:
+            return None
+        eligible.sort(
+            key=lambda acc: (
+                0 if (acc.session_used == 0 and acc.weekly_used == 0) else 1,
+                acc.session_used + acc.weekly_used,
+                0 if acc.is_active else 1,
+            )
+        )
+        return eligible[0]
+
     def find_best_candidate(
         self,
         strategy: str = "smart_quota",
+        min_remaining_percent: float = 0.0,
     ) -> Tuple[Optional[AccountInfo], str, Optional[Dict[str, Any]]]:
         """
         Finds the next account to switch to.
@@ -123,6 +197,8 @@ class AccountManager:
             - "smart_quota_available": an account with lowest usage found
             - "round_robin_available": next account selected via round robin
             - "all_exhausted": all accounts are at 100% or above
+            - "all_low": all accounts have valid quota below min_remaining_percent
+            - "no_eligible_backup": no backup meets min_remaining_percent
             - "no_accounts": no accounts configured
         """
         accounts, active_id, active_account = self.fetch_accounts()
@@ -134,10 +210,15 @@ class AccountManager:
         non_active_accounts = [acc for acc in accounts if acc.id != active_id]
 
         if not non_active_accounts:
+            if min_remaining_percent > 0 and all(acc.is_low(min_remaining_percent) for acc in accounts):
+                return None, "all_low", None
             return None, "only_one_account", None
 
-        # Check for candidates with remaining quota (< 100% used)
-        fresh_candidates = [acc for acc in non_active_accounts if not acc.is_exhausted]
+        # Check for candidates with remaining quota
+        if min_remaining_percent > 0.0:
+            fresh_candidates = [acc for acc in non_active_accounts if acc.is_recovered(min_remaining_percent)]
+        else:
+            fresh_candidates = [acc for acc in non_active_accounts if not acc.is_exhausted]
 
         if fresh_candidates:
             if strategy == "smart_quota":
@@ -163,11 +244,15 @@ class AccountManager:
                 n = len(accounts)
                 for step in range(1, n):
                     candidate = accounts[(active_idx + step) % n]
-                    if not candidate.is_exhausted:
+                    eligible = (
+                        candidate.is_recovered(min_remaining_percent)
+                        if min_remaining_percent > 0.0
+                        else not candidate.is_exhausted
+                    )
+                    if eligible:
                         return candidate, "round_robin_available", None
 
-        # If we reached here, ALL non-active accounts (or even all accounts) are exhausted!
-        # Find account that will reset earliest
+        # If we reached here, NO non-active account meets the quota requirement!
         all_resets = []
         for acc in accounts:
             earliest_ts = acc.earliest_reset_timestamp
@@ -184,6 +269,12 @@ class AccountManager:
                 "human_readable": format_ms_timestamp(earliest_ts),
             }
 
+        if all(acc.is_exhausted for acc in accounts):
+            return None, "all_exhausted", reset_info
+        if min_remaining_percent > 0.0:
+            if all(acc.is_low(min_remaining_percent) for acc in accounts):
+                return None, "all_low", reset_info
+            return None, "no_eligible_backup", reset_info
         return None, "all_exhausted", reset_info
 
     def switch_account(self, account: AccountInfo, dry_run: bool = False) -> bool:

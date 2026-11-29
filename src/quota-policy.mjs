@@ -44,7 +44,9 @@ export function rankAccounts(result, now) {
     const score = valid ? scoreQuota(fiveHour.remaining, weekly.remaining, weekly.resetsAt, now) : null;
     return { id, email, index, active, updatedAt, fiveHour, weekly, valid, low, score, switchable };
   });
-  const ranked = accounts.filter((account) => account.valid && !account.low && (account.active || account.switchable)).sort((a, b) =>
+  const usable = accounts.filter((account) => account.active || account.switchable);
+  const allLow = usable.length > 0 && usable.every((account) => account.valid && account.low);
+  const ranked = usable.filter((account) => account.valid && !account.low).sort((a, b) =>
     b.score - a.score || b.fiveHour.remaining - a.fiveHour.remaining ||
     (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return {
@@ -52,5 +54,6 @@ export function rankAccounts(result, now) {
     current: accounts.find((account) => account.active) ?? null,
     best: ranked[0] ?? null,
     alternative: ranked.find((account) => !account.active) ?? null,
+    allLow,
   };
 }

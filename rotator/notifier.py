@@ -75,6 +75,18 @@ class Notifier:
         msg = f"Semua kuota habis{reset_txt}. Rotasi dijeda."
         self._send(title, msg, urgency="critical", icon="dialog-warning")
 
+    def notify_api_fallback(self, provider: str = "gemini", dry_run: bool = False):
+        prefix = "[DRY-RUN] " if dry_run else ""
+        title = f"{prefix}API 保底模式已启用"
+        msg = f"所有账号额度低于 10%，已切换 modelProvider={provider}。"
+        self._send(title, msg, urgency="normal", icon="dialog-warning")
+
+    def notify_provider_recovered(self, email: str, dry_run: bool = False):
+        prefix = "[DRY-RUN] " if dry_run else ""
+        title = f"{prefix}已自动恢复账号模式"
+        msg = f"账号 {email} 额度恢复，已移除 modelProvider 并优先使用账号额度。"
+        self._send(title, msg, urgency="normal", icon="dialog-ok")
+
     def notify_circuit_breaker(self, count: int, window_sec: float):
         title = "Rotasi Ditahan"
         msg = f"Batas pergantian tercapai ({count}x). Ditahan sementara."

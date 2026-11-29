@@ -1,11 +1,22 @@
 """Safety module: cooldown, loop protection, and instance locking."""
 
 from collections import deque
-import fcntl
 import os
 import sys
+import tempfile
 import time
+from pathlib import Path
 from typing import Optional, Tuple, List
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+if os.name == "nt":
+    import msvcrt
+else:
+    msvcrt = None
 
 
 class LockError(Exception):
@@ -16,16 +27,27 @@ class SingleInstanceLock:
     """Ensures only one instance of the rotator daemon runs at a time."""
 
     def __init__(self, lock_path: str = "/tmp/orca-agy-rotator.lock"):
+        if os.name == "nt" and lock_path.startswith("/tmp/"):
+            lock_path = str(Path(tempfile.gettempdir()) / Path(lock_path).name)
         self.lock_path = lock_path
         self.lock_file = None
 
     def acquire(self):
         try:
             self.lock_file = open(self.lock_path, "w")
-            fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if fcntl is not None:
+                fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            elif msvcrt is not None:
+                msvcrt.locking(self.lock_file.fileno(), msvcrt.LK_NBLCK, 1)
             self.lock_file.write(f"{os.getpid()}\n")
             self.lock_file.flush()
-        except (IOError, BlockingIOError):
+        except (IOError, OSError, BlockingIOError):
+            if self.lock_file:
+                try:
+                    self.lock_file.close()
+                except Exception:
+                    pass
+                self.lock_file = None
             raise LockError(
                 f"Proses Orca ADE Rotator lain sedang berjalan (lockfile: {self.lock_path})."
             )
@@ -33,7 +55,11 @@ class SingleInstanceLock:
     def release(self):
         if self.lock_file:
             try:
-                fcntl.flock(self.lock_file, fcntl.LOCK_UN)
+                if fcntl is not None:
+                    fcntl.flock(self.lock_file, fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    self.lock_file.seek(0)
+                    msvcrt.locking(self.lock_file.fileno(), msvcrt.LK_UNLCK, 1)
                 self.lock_file.close()
                 if os.path.exists(self.lock_path):
                     os.unlink(self.lock_path)

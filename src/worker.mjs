@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createReadStream, existsSync, readFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, win32 } from 'node:path';
@@ -49,6 +49,56 @@ class OrcaFailure extends Error {}
 
 const cleanText = (value) => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, '').trim() : '';
 
+export function defaultAgySettingsPath(home = homedir()) {
+  return join(home, '.gemini', 'antigravity-cli', 'settings.json');
+}
+
+export function readProviderState(settingsPath = defaultAgySettingsPath()) {
+  let rawText;
+  try {
+    rawText = readFileSync(settingsPath, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { exists: false, provider: null, mode: 'account', data: {}, error: null };
+    return { exists: false, provider: null, mode: 'unknown', data: null, error: '无法读取 Antigravity CLI settings.json。' };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { exists: true, provider: null, mode: 'unknown', data: null, error: 'Antigravity CLI settings.json 格式无效。' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { exists: true, provider: null, mode: 'unknown', data: null, error: 'Antigravity CLI settings.json 根节点必须为对象。' };
+  }
+  const provider = typeof parsed.modelProvider === 'string' && parsed.modelProvider.trim()
+    ? parsed.modelProvider.trim() : null;
+  return {
+    exists: true,
+    provider,
+    mode: provider === 'gemini' ? 'api' : 'account',
+    data: parsed,
+    error: null,
+  };
+}
+
+export function writeProviderMode(settingsPath = defaultAgySettingsPath(), targetMode) {
+  if (targetMode !== 'api' && targetMode !== 'account') {
+    throw new OrcaFailure('不支持的计费模式。');
+  }
+  const state = readProviderState(settingsPath);
+  if (state.error) throw new OrcaFailure(state.error);
+  const next = { ...state.data };
+  if (targetMode === 'api') next.modelProvider = 'gemini';
+  else delete next.modelProvider;
+  try {
+    mkdirSync(dirname(settingsPath), { recursive: true });
+    writeFileSync(settingsPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  } catch {
+    throw new OrcaFailure('无法写入 Antigravity CLI settings.json。');
+  }
+  return readProviderState(settingsPath);
+}
+
 export function parseAccountResult(result) {
   const accounts = result?.accounts;
   const active = result?.activeAccountId;
@@ -64,6 +114,8 @@ export function parseAccountResult(result) {
     currentEmail: result.currentAccount?.identityKnown === true
       ? normalizedEmail(result.currentAccount.email) || null : null,
     chatUsesAgy: result.chatUsesAgy === true && result.chatKeyOnAgy !== true,
+    chatHostUsesAgy: result.chatUsesAgy === true,
+    chatKeyOnAgy: result.chatKeyOnAgy === true,
   };
 }
 
@@ -170,14 +222,17 @@ function withOrcaIdentity(cockpit, orca) {
     accounts,
     activeAccountId,
     chatUsesAgy: orca?.chatUsesAgy === true,
+    chatHostUsesAgy: orca?.chatHostUsesAgy === true,
+    chatKeyOnAgy: orca?.chatKeyOnAgy === true,
     identityUnavailable: !activeAccountId,
   };
 }
 
 export function createWorker(orca, { run = runOrca, now = Date.now, schedule = setInterval, cancel = clearInterval,
-  readCockpit = createCockpitSource({ now }) } = {}) {
-  let prefs = { auto: false, masked: false, source: 'orca' };
+  readCockpit = createCockpitSource({ now }), settingsPath = defaultAgySettingsPath() } = {}) {
+  let prefs = { auto: false, masked: false, source: 'orca', apiFallback: false };
   let raw = null;
+  let providerState = readProviderState(settingsPath);
   let activeSince = null;
   let syncedAt = null;
   let error = null;
@@ -198,8 +253,20 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
       auto: saved?.auto === true && (saved.pool === undefined || saved.pool === 'gemini'),
       masked: saved?.masked === true,
       source: saved?.source === 'cockpit' ? 'cockpit' : 'orca',
+      apiFallback: saved?.apiFallback === true,
     };
   }).catch(() => orca.log('无法读取面板偏好，已使用安全默认值。'));
+
+  function syncProviderState() {
+    providerState = readProviderState(settingsPath);
+    return providerState;
+  }
+
+  function recordSwitch(at) {
+    history = history.filter((time) => at - time < Math.max(CIRCUIT_WINDOW, COOLDOWN));
+    history.push(at);
+    if (history.filter((time) => at - time < CIRCUIT_WINDOW).length >= CIRCUIT_MAX) trippedUntil = at + CIRCUIT_WINDOW;
+  }
 
   function limitation(at) {
     if (trippedUntil > at) return `切换过于频繁，已暂停（还需 ${Math.ceil((trippedUntil - at) / 1000)} 秒）。`;
@@ -210,30 +277,47 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
 
   function snapshot() {
     const at = now();
-    const { accounts, current, best, alternative } = raw
+    const { accounts, current, best, alternative, allLow } = raw
       ? rankAccounts(raw, at)
-      : { accounts: [], current: null, best: null, alternative: null };
+      : { accounts: [], current: null, best: null, alternative: null, allLow: false };
     const limit = limitation(at);
+    const inApiMode = providerState.mode === 'api';
     let policy;
-    if (!prefs.auto) policy = '自动轮换未开启';
+    if (providerState.error) policy = providerState.error;
+    else if (inApiMode) {
+      if (!prefs.auto) policy = '当前为 API 保底模式（自动轮换未开启）';
+      else if (!prefs.apiFallback) policy = '当前为 API 保底模式（未开启全低切 API 与自动恢复）';
+      else if (paused) policy = '上次切换未确认；关闭后重新开启可恢复自动轮换';
+      else if (error || !raw) policy = '当前为 API 保底模式 · 等待成功读取账号';
+      else if (!raw.chatHostUsesAgy && !raw.chatUsesAgy) policy = '当前为 API 保底模式 · 未确认本机聊天使用 Antigravity';
+      else if (limit) policy = `当前为 API 保底模式 · ${limit}`;
+      else if (best) policy = `当前为 API 保底模式 · 检测到可用账号恢复至 ≥ ${LOW_QUOTA}%，等待下一次自动切回`;
+      else policy = `当前为 API 保底模式 · 正在监控，任一可用账号恢复至 ≥ ${LOW_QUOTA}% 将自动切回`;
+    } else if (!prefs.auto) policy = '自动轮换未开启';
     else if (paused) policy = '上次切换未确认；关闭后重新开启可恢复自动轮换';
     else if (error || !raw) policy = '等待成功读取账号';
     else if (raw.identityUnavailable || !raw.chatUsesAgy) policy = '未确认本机聊天使用这组账号，自动轮换暂停';
     else if (!current?.valid) policy = '等待当前账号的有效额度';
     else if (limit) policy = limit;
-    else if (current.low && !alternative) policy = '当前额度低，暂无可切换且额度充足的备用账号';
-    else if (chooseAutomaticTarget({ current, alternative }, activeSince, at)) policy = '已找到符合轮换条件的账号，等待下一次自动检查';
+    else if (current.low && !alternative) {
+      policy = prefs.apiFallback
+        ? (allLow ? `所有可用账号额度均低于 ${LOW_QUOTA}%，等待切换 API 保底模式` : '当前额度低，但仍有账号额度未知或过期，暂不切 API 保底')
+        : '当前额度低，暂无可切换且额度充足的备用账号';
+    } else if (chooseAutomaticTarget({ current, alternative }, activeSince, at)) policy = '已找到符合轮换条件的账号，等待下一次自动检查';
     else policy = `监控中：低于 ${LOW_QUOTA}% 可提前切换，满 ${UPGRADE_INTERVAL_MINUTES} 分钟后有更高分才切换`;
     const recommendedId = !error && !limit && !raw?.identityUnavailable && best && !best.active ? best.id : null;
     const recommendation = error ? '账号读取失败，无法推荐。'
       : !raw ? '正在读取账号。'
       : !accounts.length ? '所选来源尚未保存账号。'
+      : inApiMode ? (best ? `已处于 API 保底模式；${best.active ? '当前账号' : '备用账号'}额度已恢复至 ≥ ${LOW_QUOTA}%。` : '当前处于 API 保底模式，暂无额度充足的可用账号。')
       : raw.identityUnavailable ? '无法确认本机 agy 登录身份，暂停切换。'
       : limit ?? (!best ? '暂无可切换且额度充足的账号。'
         : best.active ? '当前账号评分最高，无需立即切换。' : null);
     return {
       revision, syncedAt, error, switching, auto: prefs.auto, masked: prefs.masked,
-      source: prefs.source, identityUnavailable: raw?.identityUnavailable === true,
+      source: prefs.source, apiFallback: prefs.apiFallback,
+      providerMode: providerState.mode, providerError: providerState.error, allLow,
+      identityUnavailable: raw?.identityUnavailable === true,
       intervalSeconds: POLL_SECONDS, lowQuota: LOW_QUOTA, upgradeMinutes: UPGRADE_INTERVAL_MINUTES,
       policy, model: null, recommendedId, recommendation,
       nextId: !error && !raw?.identityUnavailable && current ? alternative?.id ?? null : null,
@@ -252,15 +336,18 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
     statusQueue = statusQueue.then(async () => {
       if (disposed || state.revision !== revision) return;
       const current = state.accounts.find((account) => account.active);
-      const label = state.error ? '读取失败' : state.syncedAt === null ? '读取中' : current?.label ?? '无当前账号';
-      const quota = !state.error && current?.fiveHour?.valid ? ` · 5 小时余 ${current.fiveHour.remaining}%` : '';
+      const inApiMode = state.providerMode === 'api';
+      const label = state.error ? '读取失败'
+        : inApiMode ? 'API 保底模式'
+        : state.syncedAt === null ? '读取中' : current?.label ?? '无当前账号';
+      const quota = !inApiMode && !state.error && current?.fiveHour?.valid ? ` · 5 小时余 ${current.fiveHour.remaining}%` : '';
       const text = `Antigravity：${label.slice(0, 32)}${quota}`.slice(0, 64);
       const tooltip = `Antigravity：${label.slice(0, 80)}${quota} · ${state.policy}`.slice(0, 256);
       await orca.host.call('statusBar.update', {
         id: 'agy-status',
         text,
         tooltip,
-        tone: state.error || current?.low ? 'warning' : 'neutral',
+        tone: state.error || current?.low || inApiMode ? 'warning' : 'neutral',
       });
     }).catch(() => orca.log('无法更新 Antigravity 状态栏。'));
   }
@@ -313,7 +400,13 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
     return task;
   }
 
-  async function select(targetId, automatically) {
+  function notify(title, body) {
+    if (config.notifications_enabled === false) return;
+    void Promise.resolve().then(() => orca.host.call('notifications.show', { title, body }))
+      .catch(() => orca.log('无法发送账号切换通知。'));
+  }
+
+  async function select(targetId, automatically, { skipNotify = false, recovering = false } = {}) {
     const cockpitMode = prefs.source === 'cockpit';
     const target = raw.accounts.find(({ id }) => id === targetId);
     if (!target) return refusal('找不到所选账号。');
@@ -329,15 +422,18 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
         const identity = await readOrcaIdentity();
         if (disposed) return refusal('插件已停止。');
         const checked = withOrcaIdentity(raw, identity);
+        const chatOk = recovering ? (checked.chatHostUsesAgy || checked.chatUsesAgy) : checked.chatUsesAgy;
         if (checked.activeAccountId !== raw.activeAccountId || checked.identityUnavailable ||
           checked.accounts.find(({ id }) => id === targetId)?.orcaId !== orcaId ||
-          (automatically && !checked.chatUsesAgy)) {
+          (automatically && !chatOk)) {
           observe(checked, now());
           return refusal('本机账号或聊天路由已变化，请刷新后重试。');
         }
         if (automatically) {
           const at = now();
-          if (chooseAutomaticTarget(rankAccounts(checked, at), activeSince, at)?.id !== targetId) {
+          const rankedChecked = rankAccounts(checked, at);
+          const expectedId = recovering ? rankedChecked.best?.id : chooseAutomaticTarget(rankedChecked, activeSince, at)?.id;
+          if (expectedId !== targetId) {
             return refusal('额度状态已变化，已取消自动切换。');
           }
         }
@@ -350,15 +446,9 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
         throw new OrcaFailure('Orca 未确认目标账号已激活。');
       }
       accept(result);
-      const at = now();
-      history = history.filter((time) => at - time < Math.max(CIRCUIT_WINDOW, COOLDOWN));
-      history.push(at);
-      if (history.filter((time) => at - time < CIRCUIT_WINDOW).length >= CIRCUIT_MAX) trippedUntil = at + CIRCUIT_WINDOW;
-      if (automatically && config.notifications_enabled !== false) {
-        void Promise.resolve().then(() => orca.host.call('notifications.show', {
-          title: '已自动切换 Antigravity 账号',
-          body: 'Orca 已确认新的当前账号。插件不会重新发送当前回合。',
-        })).catch(() => orca.log('无法发送账号切换通知。'));
+      recordSwitch(now());
+      if (automatically && !skipNotify) {
+        notify('已自动切换 Antigravity 账号', 'Orca 已确认新的当前账号。插件不会重新发送当前回合。');
       }
       return { success: true };
     } catch (err) {
@@ -377,16 +467,71 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
     }
   }
 
+  function switchProviderMode(targetMode, automatically) {
+    switching = true;
+    publish();
+    try {
+      providerState = writeProviderMode(settingsPath, targetMode);
+      if (automatically) {
+        recordSwitch(now());
+        if (targetMode === 'api') {
+          notify('已自动切换至 API 保底模式', '所有可用账号 Gemini 额度均低于 10%，已将 modelProvider 设为 gemini。');
+        } else {
+          notify('已自动恢复 Antigravity 账号模式', '检测到可用账号额度已恢复至 10% 以上，已移除 modelProvider。');
+        }
+      }
+      return { success: true };
+    } catch (err) {
+      if (automatically) paused = true;
+      const message = explain(err, '无法更新 Antigravity CLI settings.json。');
+      if (!disposed) orca.log(message);
+      return refusal(message);
+    } finally {
+      switching = false;
+    }
+  }
+
+  async function recoverToAccountMode(best, automatically) {
+    if (!best) return refusal('没有额度充足的可用账号可恢复。');
+    if (!best.active) {
+      const switched = await select(best.id, automatically, { skipNotify: true, recovering: true });
+      if (!switched?.success) return switched;
+      if (disposed) return refusal('插件已停止。');
+    }
+    const modeRes = switchProviderMode('account', false);
+    if (!modeRes?.success) return modeRes;
+    if (best.active) recordSwitch(now());
+    if (automatically) {
+      notify(
+        '已自动切回 Antigravity 账号模式',
+        `检测到 ${best.email || '可用账号'} 额度恢复至 ≥ ${LOW_QUOTA}%，已移除 modelProvider 并优先使用账号额度。`,
+      );
+    }
+    return { success: true };
+  }
+
   function refresh(checkAuto) {
     if (operation) return operation.then(snapshot);
     if (saving || disposed) return Promise.resolve(snapshot());
     return exclusive(async () => {
       await ready;
+      syncProviderState();
       if (disposed || !(await readAccounts(true)) || !checkAuto || !prefs.auto ||
-        paused || saving || !raw.chatUsesAgy || raw.identityUnavailable || limitation(now())) return;
+        paused || saving || providerState.error || limitation(now())) return;
       const at = now();
-      const target = chooseAutomaticTarget(rankAccounts(raw, at), activeSince, at);
-      if (target) await select(target.id, true);
+      const ranked = rankAccounts(raw, at);
+      if (providerState.mode === 'api') {
+        if (!prefs.apiFallback || !(raw.chatHostUsesAgy || raw.chatUsesAgy)) return;
+        if (ranked.best) await recoverToAccountMode(ranked.best, true);
+        return;
+      }
+      if (!raw.chatUsesAgy || raw.identityUnavailable) return;
+      const target = chooseAutomaticTarget(ranked, activeSince, at);
+      if (target) {
+        await select(target.id, true);
+      } else if (prefs.apiFallback && ranked.allLow) {
+        switchProviderMode('api', true);
+      }
     }).then(snapshot);
   }
 
@@ -394,6 +539,7 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
     if (operation || saving) return refusal('正在读取或切换，请稍后再试。');
     return exclusive(async () => {
       await ready;
+      syncProviderState();
       if (disposed || !(await readAccounts())) return refusal(error ?? '插件已停止。');
       if (saving) return refusal('正在更新偏好，请稍后再试。');
       const limit = limitation(now());
@@ -412,12 +558,30 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
     });
   }
 
+  function manualSetProvider(targetMode) {
+    if (operation || saving || switching || disposed) return refusal('正在读取或切换，请稍后再试。');
+    if (targetMode !== 'api' && targetMode !== 'account') return refusal('不支持的计费模式。');
+    return exclusive(async () => {
+      await ready;
+      syncProviderState();
+      if (providerState.error) return refusal(providerState.error);
+      if (targetMode === 'account' && raw) {
+        const { current, best } = rankAccounts(raw, now());
+        if ((!current?.valid || current.low) && best && !best.active && !raw.identityUnavailable) {
+          return recoverToAccountMode(best, false);
+        }
+      }
+      return switchProviderMode(targetMode, false);
+    });
+  }
+
   async function setPreferences(input) {
     await ready;
     if (saving || switching || disposed) return refusal('当前无法更新偏好。');
     const next = { ...prefs };
     if (typeof input?.masked === 'boolean') next.masked = input.masked;
     if (typeof input?.auto === 'boolean') next.auto = input.auto;
+    if (typeof input?.apiFallback === 'boolean') next.apiFallback = input.apiFallback;
     const changeSource = (input?.source === 'orca' || input?.source === 'cockpit') && input.source !== prefs.source;
     if (changeSource) {
       if (operation) return refusal('正在同步账号，请稍后更换来源。');
@@ -448,10 +612,11 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
     orca.commands.register('rotate-now', () => manualSelect('recommended')),
     // This contribution wakes the worker; it does not start another polling path.
     orca.events.on('workspace.changed', () => {}),
-    orca.panels.handle('accounts.read', async () => { await ready; return snapshot(); }),
+    orca.panels.handle('accounts.read', async () => { await ready; syncProviderState(); return snapshot(); }),
     orca.panels.handle('accounts.refresh', () => refresh(false)),
     orca.panels.handle('accounts.rotateNow', () => manualSelect('recommended')),
     orca.panels.handle('accounts.selectTarget', (input) => manualSelect('explicit', input?.id)),
+    orca.panels.handle('provider.set', (input) => manualSetProvider(input?.mode)),
     orca.panels.handle('preferences.set', setPreferences),
     orca.panels.handle('telemetry.read', telemetry),
   ];

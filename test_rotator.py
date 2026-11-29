@@ -10,7 +10,9 @@ from pathlib import Path
 from rotator.account_manager import AccountManager, AccountInfo
 from rotator.config import RotatorConfig
 from rotator.monitor import LogMonitor, FileWatcher
+from rotator.provider_manager import ProviderManager
 from rotator.safety import SafetyManager, SingleInstanceLock, LockError
+from rotator.service import RotatorDaemon
 from rotator.terminal_manager import TerminalManager, TerminalInfo
 
 
@@ -181,6 +183,107 @@ class TestTerminalManager(unittest.TestCase):
             best = mgr.find_active_terminal()
             self.assertIsNotNone(best)
             self.assertEqual(best.handle, "term_agy")
+
+
+class TestProviderFallbackAndRecovery(unittest.TestCase):
+    def test_provider_manager_enable_and_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_file = Path(tmp) / "settings.json"
+            settings_file.write_text(
+                json.dumps({"model": "Gemini 4 Hydrogen (High)", "trustedWorkspaces": ["G:\\repo"]}),
+                encoding="utf-8",
+            )
+            pm = ProviderManager(settings_path=str(settings_file), provider_name="gemini")
+            self.assertFalse(pm.is_api_mode())
+
+            self.assertTrue(pm.enable_api_fallback())
+            self.assertTrue(pm.is_api_mode())
+            data = json.loads(settings_file.read_text(encoding="utf-8"))
+            self.assertEqual(data["modelProvider"], "gemini")
+            self.assertEqual(data["model"], "Gemini 4 Hydrogen (High)")
+
+            self.assertTrue(pm.restore_account_mode())
+            self.assertFalse(pm.is_api_mode())
+            data_after = json.loads(settings_file.read_text(encoding="utf-8"))
+            self.assertNotIn("modelProvider", data_after)
+            self.assertEqual(data_after["model"], "Gemini 4 Hydrogen (High)")
+
+    def test_low_threshold_and_bucket_parsing(self):
+        mgr = AccountManager()
+        raw_json = json.dumps({
+            "result": {
+                "activeAccountId": "a1",
+                "accounts": [
+                    {
+                        "id": "a1",
+                        "email": "a1@example.com",
+                        "usage": {
+                            "status": "ok",
+                            "buckets": [
+                                {"group": "Gemini Models", "windowMinutes": 300, "usedPercent": 91},
+                                {"group": "Gemini Models", "windowMinutes": 10080, "usedPercent": 20},
+                            ],
+                        },
+                    },
+                    {
+                        "id": "a2",
+                        "email": "a2@example.com",
+                        "usage": {
+                            "status": "ok",
+                            "buckets": [
+                                {"group": "Gemini Models", "windowMinutes": 300, "usedPercent": 90},
+                                {"group": "Gemini Models", "windowMinutes": 10080, "usedPercent": 92},
+                            ],
+                        },
+                    },
+                ],
+            }
+        })
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(stdout=raw_json)
+            accounts, _, _ = mgr.fetch_accounts()
+            self.assertTrue(accounts[0].is_low(10.0))
+            self.assertTrue(accounts[1].is_low(10.0))
+            candidate, reason, _ = mgr.find_best_candidate(min_remaining_percent=10.0)
+            self.assertIsNone(candidate)
+            self.assertEqual(reason, "all_low")
+
+    def test_daemon_fallback_and_auto_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_file = Path(tmp) / "settings.json"
+            settings_file.write_text(json.dumps({"model": "Gemini 4 Hydrogen (High)"}), encoding="utf-8")
+            cfg = RotatorConfig(
+                cooldown_seconds=0.0,
+                auto_resume=False,
+                resume_delay_seconds=0.0,
+                notifications_enabled=False,
+                low_quota_threshold=10.0,
+                api_fallback_enabled=True,
+                agy_settings_path=str(settings_file),
+                lock_file=str(Path(tmp) / "rotator.lock"),
+                log_files=[],
+                monitor_brain_transcripts=False,
+            )
+            daemon = RotatorDaemon(config=cfg)
+
+            low_accounts = [
+                AccountInfo(id="a1", email="a1@test.com", is_active=True, session_used=95.0, weekly_used=40.0),
+                AccountInfo(id="a2", email="a2@test.com", is_active=False, session_used=50.0, weekly_used=92.0),
+            ]
+            with patch.object(daemon.account_mgr, "fetch_accounts", return_value=(low_accounts, "a1", low_accounts[0])):
+                daemon.trigger_rotation("Quota < 10%")
+            self.assertTrue(daemon.provider_mgr.is_api_mode())
+
+            recovered_accounts = [
+                AccountInfo(id="a1", email="a1@test.com", is_active=True, session_used=95.0, weekly_used=40.0),
+                AccountInfo(id="a2", email="a2@test.com", is_active=False, session_used=0.0, weekly_used=10.0),
+            ]
+            with patch.object(daemon.account_mgr, "switch_account", return_value=True) as mock_switch:
+                recovered = daemon._try_recover_from_api_mode(recovered_accounts, "a1")
+                self.assertTrue(recovered)
+                mock_switch.assert_called_once()
+                self.assertEqual(mock_switch.call_args[0][0].id, "a2")
+            self.assertFalse(daemon.provider_mgr.is_api_mode())
 
 
 if __name__ == "__main__":

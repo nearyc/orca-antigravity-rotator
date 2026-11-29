@@ -4,9 +4,13 @@ import datetime
 import os
 import select
 import sys
-import termios
+try:
+    import termios
+    import tty
+except ImportError:
+    termios = None
+    tty = None
 import time
-import tty
 from typing import Optional
 
 from .account_manager import AccountManager, format_ms_timestamp
@@ -62,7 +66,7 @@ def run_live_monitor(config: RotatorConfig, mask: bool = False):
 
     # Save original terminal settings for raw mode
     old_settings = None
-    if sys.stdin.isatty():
+    if termios is not None and tty is not None and sys.stdin.isatty():
         try:
             old_settings = termios.tcgetattr(sys.stdin)
             tty.setcbreak(sys.stdin.fileno())
