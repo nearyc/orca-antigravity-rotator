@@ -505,9 +505,10 @@ test('all-low accounts trigger Gemini API fallback and auto-recover when quota r
   assert.equal(initial.providerMode, 'account');
   assert.equal(initial.allLow, true);
 
-  // Tick 1: all accounts < 10% -> sets modelProvider: 'gemini' and preserves other settings
+  // Tick 1: all accounts < 10% -> sets modelProvider: 'gemini' and marks autoFallbackActive
   const apiState = await h.tick();
   assert.equal(apiState.providerMode, 'api');
+  assert.equal(apiState.autoFallbackActive, true);
   assert.deepEqual(writes, []);
   const savedAfterFallback = JSON.parse(readFileSync(h.settingsPath, 'utf8'));
   assert.equal(savedAfterFallback.modelProvider, 'gemini');
@@ -520,11 +521,45 @@ test('all-low accounts trigger Gemini API fallback and auto-recover when quota r
   at += 31_000;
   const recovered = await h.tick();
   assert.equal(recovered.providerMode, 'account');
+  assert.equal(recovered.autoFallbackActive, false);
   assert.deepEqual(writes, ['b']);
   assert.equal(recovered.accounts.find((a) => a.active).id, 'b');
   const savedAfterRecover = JSON.parse(readFileSync(h.settingsPath, 'utf8'));
   assert.equal('modelProvider' in savedAfterRecover, false);
   assert.equal(savedAfterRecover.model, 'Gemini 4 Hydrogen (High)');
+});
+
+test('manual API mode (via button or external settings.json) is NOT overridden back to account mode', async (t) => {
+  let at = NOW;
+  const writes = [];
+  const h = harness(t, {
+    now: () => at,
+    prefs: { pool: 'gemini', auto: true, apiFallback: true },
+    initialSettings: { model: 'Gemini 4 Hydrogen (High)', modelProvider: 'gemini' },
+    run: async (args) => {
+      if (args[1] === 'select') writes.push(args[5]);
+      return roster('a', 80, 90);
+    },
+  });
+
+  const initial = await h.handlers.get('accounts.refresh')();
+  assert.equal(initial.providerMode, 'api');
+  assert.equal(initial.autoFallbackActive, false);
+
+  // Polling must preserve external manual API mode even when accounts are >= 10%
+  const polled = await h.tick();
+  assert.equal(polled.providerMode, 'api');
+  assert.equal(polled.autoFallbackActive, false);
+  assert.deepEqual(writes, []);
+
+  // Switching to account manually and then manually back to API via UI button must also stay in API mode
+  assert.deepEqual(await h.handlers.get('provider.set')({ mode: 'account' }), { success: true });
+  assert.deepEqual(await h.handlers.get('provider.set')({ mode: 'api' }), { success: true });
+  at += 31_000;
+  const polledManual = await h.tick();
+  assert.equal(polledManual.providerMode, 'api');
+  assert.equal(polledManual.autoFallbackActive, false);
+  assert.deepEqual(writes, []);
 });
 
 test('all-low fallback does not trigger when a usable account has stale/unknown quota, and active recovery removes modelProvider directly', async (t) => {

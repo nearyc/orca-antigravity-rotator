@@ -230,7 +230,7 @@ function withOrcaIdentity(cockpit, orca) {
 
 export function createWorker(orca, { run = runOrca, now = Date.now, schedule = setInterval, cancel = clearInterval,
   readCockpit = createCockpitSource({ now }), settingsPath = defaultAgySettingsPath() } = {}) {
-  let prefs = { auto: false, masked: false, source: 'orca', apiFallback: false };
+  let prefs = { auto: false, masked: false, source: 'orca', apiFallback: false, autoFallbackActive: false };
   let raw = null;
   let providerState = readProviderState(settingsPath);
   let activeSince = null;
@@ -254,11 +254,25 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
       masked: saved?.masked === true,
       source: saved?.source === 'cockpit' ? 'cockpit' : 'orca',
       apiFallback: saved?.apiFallback === true,
+      autoFallbackActive: saved?.autoFallbackActive === true && providerState.mode === 'api',
     };
   }).catch(() => orca.log('无法读取面板偏好，已使用安全默认值。'));
 
+  async function savePrefs(next) {
+    prefs = next;
+    try {
+      await orca.storage.set(PREF_KEY, next);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function syncProviderState() {
     providerState = readProviderState(settingsPath);
+    if (providerState.mode === 'account' && prefs.autoFallbackActive) {
+      void savePrefs({ ...prefs, autoFallbackActive: false });
+    }
     return providerState;
   }
 
@@ -282,17 +296,19 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
       : { accounts: [], current: null, best: null, alternative: null, allLow: false };
     const limit = limitation(at);
     const inApiMode = providerState.mode === 'api';
+    const autoFallbackActive = inApiMode && prefs.autoFallbackActive;
     let policy;
     if (providerState.error) policy = providerState.error;
     else if (inApiMode) {
-      if (!prefs.auto) policy = '当前为 API 保底模式（自动轮换未开启）';
-      else if (!prefs.apiFallback) policy = '当前为 API 保底模式（未开启全低切 API 与自动恢复）';
+      if (!autoFallbackActive) policy = '当前为手动 API 模式 · 不会自动切回账号，需手动切回';
+      else if (!prefs.auto) policy = '当前为自动 API 保底模式（自动轮换未开启）';
+      else if (!prefs.apiFallback) policy = '当前为自动 API 保底模式（未开启全低切 API 与自动恢复）';
       else if (paused) policy = '上次切换未确认；关闭后重新开启可恢复自动轮换';
-      else if (error || !raw) policy = '当前为 API 保底模式 · 等待成功读取账号';
-      else if (!raw.chatHostUsesAgy && !raw.chatUsesAgy) policy = '当前为 API 保底模式 · 未确认本机聊天使用 Antigravity';
-      else if (limit) policy = `当前为 API 保底模式 · ${limit}`;
-      else if (best) policy = `当前为 API 保底模式 · 检测到可用账号恢复至 ≥ ${LOW_QUOTA}%，等待下一次自动切回`;
-      else policy = `当前为 API 保底模式 · 正在监控，任一可用账号恢复至 ≥ ${LOW_QUOTA}% 将自动切回`;
+      else if (error || !raw) policy = '当前为自动 API 保底模式 · 等待成功读取账号';
+      else if (!raw.chatHostUsesAgy && !raw.chatUsesAgy) policy = '当前为自动 API 保底模式 · 未确认本机聊天使用 Antigravity';
+      else if (limit) policy = `当前为自动 API 保底模式 · ${limit}`;
+      else if (best) policy = `当前为自动 API 保底模式 · 检测到可用账号恢复至 ≥ ${LOW_QUOTA}%，等待下一次自动切回`;
+      else policy = `当前为自动 API 保底模式 · 正在监控，任一可用账号恢复至 ≥ ${LOW_QUOTA}% 将自动切回`;
     } else if (!prefs.auto) policy = '自动轮换未开启';
     else if (paused) policy = '上次切换未确认；关闭后重新开启可恢复自动轮换';
     else if (error || !raw) policy = '等待成功读取账号';
@@ -309,13 +325,18 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
     const recommendation = error ? '账号读取失败，无法推荐。'
       : !raw ? '正在读取账号。'
       : !accounts.length ? '所选来源尚未保存账号。'
-      : inApiMode ? (best ? `已处于 API 保底模式；${best.active ? '当前账号' : '备用账号'}额度已恢复至 ≥ ${LOW_QUOTA}%。` : '当前处于 API 保底模式，暂无额度充足的可用账号。')
+      : inApiMode ? (
+        !autoFallbackActive ? '当前处于手动 API 模式，可随时点击「切回账号模式」。'
+          : best ? `已处于自动 API 保底模式；${best.active ? '当前账号' : '备用账号'}额度已恢复至 ≥ ${LOW_QUOTA}%。`
+            : '当前处于自动 API 保底模式，暂无额度充足的可用账号。'
+      )
       : raw.identityUnavailable ? '无法确认本机 agy 登录身份，暂停切换。'
       : limit ?? (!best ? '暂无可切换且额度充足的账号。'
         : best.active ? '当前账号评分最高，无需立即切换。' : null);
     return {
       revision, syncedAt, error, switching, auto: prefs.auto, masked: prefs.masked,
       source: prefs.source, apiFallback: prefs.apiFallback,
+      autoFallbackActive,
       providerMode: providerState.mode, providerError: providerState.error, allLow,
       identityUnavailable: raw?.identityUnavailable === true,
       intervalSeconds: POLL_SECONDS, lowQuota: LOW_QUOTA, upgradeMinutes: UPGRADE_INTERVAL_MINUTES,
@@ -467,11 +488,15 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
     }
   }
 
-  function switchProviderMode(targetMode, automatically) {
+  async function switchProviderMode(targetMode, automatically) {
     switching = true;
     publish();
     try {
       providerState = writeProviderMode(settingsPath, targetMode);
+      const nextAutoFallbackActive = targetMode === 'api' && automatically;
+      if (prefs.autoFallbackActive !== nextAutoFallbackActive) {
+        await savePrefs({ ...prefs, autoFallbackActive: nextAutoFallbackActive });
+      }
       if (automatically) {
         recordSwitch(now());
         if (targetMode === 'api') {
@@ -498,9 +523,9 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
       if (!switched?.success) return switched;
       if (disposed) return refusal('插件已停止。');
     }
-    const modeRes = switchProviderMode('account', false);
+    const modeRes = await switchProviderMode('account', false);
     if (!modeRes?.success) return modeRes;
-    if (best.active) recordSwitch(now());
+    if (best.active && automatically) recordSwitch(now());
     if (automatically) {
       notify(
         '已自动切回 Antigravity 账号模式',
@@ -521,7 +546,7 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
       const at = now();
       const ranked = rankAccounts(raw, at);
       if (providerState.mode === 'api') {
-        if (!prefs.apiFallback || !(raw.chatHostUsesAgy || raw.chatUsesAgy)) return;
+        if (!prefs.autoFallbackActive || !prefs.apiFallback || !(raw.chatHostUsesAgy || raw.chatUsesAgy)) return;
         if (ranked.best) await recoverToAccountMode(ranked.best, true);
         return;
       }
@@ -530,7 +555,7 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
       if (target) {
         await select(target.id, true);
       } else if (prefs.apiFallback && ranked.allLow) {
-        switchProviderMode('api', true);
+        await switchProviderMode('api', true);
       }
     }).then(snapshot);
   }

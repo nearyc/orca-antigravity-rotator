@@ -91,17 +91,18 @@ def cmd_status(args, config: RotatorConfig):
     provider_mgr = ProviderManager(
         settings_path=config.agy_settings_path,
         provider_name=config.api_fallback_provider,
+        state_path=config.provider_state_path,
     )
     provider_state = provider_mgr.get_state()
 
     print("-" * 60)
-    mode_label = (
-        f"API 保底模式 (modelProvider: {provider_state['provider']})"
-        if provider_state["mode"] == "api"
-        else f"读取失败 ({provider_state['error']})"
-        if provider_state["error"]
-        else "账号额度模式"
-    )
+    if provider_state["error"]:
+        mode_label = f"读取失败 ({provider_state['error']})"
+    elif provider_state["mode"] == "api":
+        origin = "自动保底，恢复后自动切回" if provider_state["auto_fallback_active"] else "手动模式，不自动切回"
+        mode_label = f"API 模式 (modelProvider: {provider_state['provider']} · {origin})"
+    else:
+        mode_label = "账号额度模式"
     print(f"Billing Mode     : {mode_label}")
     print(f"API Fallback     : {'启用' if config.api_fallback_enabled else '关闭'} (阈值 < {int(config.low_quota_threshold)}%)")
     if active_account:
@@ -255,6 +256,7 @@ def cmd_provider(args, config: RotatorConfig):
     provider_mgr = ProviderManager(
         settings_path=config.agy_settings_path,
         provider_name=config.api_fallback_provider,
+        state_path=config.provider_state_path,
     )
     action = args.action or "status"
     if action == "status":
@@ -262,11 +264,12 @@ def cmd_provider(args, config: RotatorConfig):
         print(f"Settings Path : {provider_mgr.settings_path}")
         print(f"Mode          : {state['mode']}")
         print(f"modelProvider : {state['provider'] or '(unset)'}")
+        print(f"Auto Fallback : {state['auto_fallback_active']}")
         if state["error"]:
             print(f"Error         : {state['error']}")
     elif action == "api":
-        ok = provider_mgr.enable_api_fallback(dry_run=args.dry_run)
-        print("已切换至 API 保底模式 (modelProvider=gemini)。" if ok else "切换 API 模式失败。")
+        ok = provider_mgr.enable_api_fallback(dry_run=args.dry_run, auto=False)
+        print("已手动切换至 API 模式 (modelProvider=gemini，不会自动切回)。" if ok else "切换 API 模式失败。")
     elif action == "account":
         ok = provider_mgr.restore_account_mode(dry_run=args.dry_run)
         print("已切回账号模式（已移除 modelProvider）。" if ok else "切回账号模式失败。")

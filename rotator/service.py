@@ -38,6 +38,7 @@ class RotatorDaemon:
         self.provider_mgr = ProviderManager(
             settings_path=config.agy_settings_path,
             provider_name=config.api_fallback_provider,
+            state_path=config.provider_state_path,
         )
         self.terminal_mgr = TerminalManager()
         self.log_monitor = LogMonitor(
@@ -83,8 +84,8 @@ class RotatorDaemon:
                 )
 
     def _try_recover_from_api_mode(self, accounts, active_id: Optional[str]) -> bool:
-        """Restores account mode when any account recovers >= low_quota_threshold%."""
-        if not self.config.api_fallback_enabled or not self.provider_mgr.is_api_mode():
+        """Restores account mode only when API mode was triggered automatically by fallback."""
+        if not self.config.api_fallback_enabled or not self.provider_mgr.is_auto_fallback_active():
             return False
 
         best = self.account_mgr.find_best_any_account(
@@ -149,7 +150,7 @@ class RotatorDaemon:
                 and accounts
                 and all(acc.is_low(threshold if threshold > 0 else 10.0) for acc in accounts)
             ):
-                if self.provider_mgr.enable_api_fallback(dry_run=self.dry_run):
+                if self.provider_mgr.enable_api_fallback(dry_run=self.dry_run, auto=True):
                     self.safety.record_switch(old_email, f"api:{self.config.api_fallback_provider}")
                     self.notifier.notify_api_fallback(
                         provider=self.config.api_fallback_provider,

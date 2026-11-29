@@ -29,6 +29,7 @@ class RotatorConfig:
     api_fallback_enabled: bool = True
     api_fallback_provider: str = "gemini"
     agy_settings_path: str = "~/.gemini/antigravity-cli/settings.json"
+    provider_state_path: str = "~/.config/orca/agy-rotator/provider_state.json"
     
     # Auto-resume
     auto_resume: bool = True
