@@ -364,7 +364,8 @@ function formatSwitchOutcome(targetLabel, selection) {
 
 export function createWorker(orca, { run = runOrca, now = Date.now, schedule = setInterval, cancel = clearInterval,
   scheduleOnce = setTimeout, cancelOnce = clearTimeout, probeRetryMs = 4000,
-  readCockpit = createCockpitSource({ now }), settingsPath = defaultAgySettingsPath() } = {}) {
+  readCockpit = createCockpitSource({ now }), settingsPath = defaultAgySettingsPath(),
+  env = process.env } = {}) {
   let prefs = { auto: false, masked: false, source: 'orca', apiFallback: false, autoFallbackActive: false };
   let raw = null;
   let providerState = readProviderState(settingsPath);
@@ -625,7 +626,9 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
         const identity = await readOrcaIdentity();
         if (disposed) return refusal('插件已停止。');
         const checked = withOrcaIdentity(raw, identity);
-        const chatOk = recovering ? (checked.chatHostUsesAgy || checked.chatUsesAgy) : checked.chatUsesAgy;
+        const chatOk = recovering
+          ? (checked.chatHostUsesAgy || checked.chatUsesAgy || checked.routeStatus === 'probing')
+          : checked.chatUsesAgy;
         if (checked.activeAccountId !== raw.activeAccountId || checked.identityUnavailable ||
           checked.accounts.find(({ id }) => id === targetId)?.orcaId !== orcaId ||
           (automatically && !chatOk)) {
@@ -674,7 +677,7 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
     }
   }
 
-  async function switchProviderMode(targetMode, automatically) {
+  async function switchProviderMode(targetMode, automatically, { quietNotice = false } = {}) {
     switching = true;
     publish();
     try {
@@ -683,12 +686,23 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
       if (prefs.autoFallbackActive !== nextAutoFallbackActive) {
         await savePrefs({ ...prefs, autoFallbackActive: nextAutoFallbackActive });
       }
-      if (automatically) {
-        recordSwitch(now());
+      if (!quietNotice) {
+        const hasEnvKey = Boolean(env?.GEMINI_API_KEY?.trim());
         if (targetMode === 'api') {
-          notify('已自动切换至 API 保底模式', '所有可用账号 Gemini 额度均低于 10%，已将 modelProvider 设为 gemini。');
+          const keyHint = hasEnvKey ? '' : '（未在当前环境变量检测到 GEMINI_API_KEY，请确认已在系统或 Orca 全局环境变量中配置）';
+          const text = `已写入 API 保底模式（modelProvider: gemini）。已打开的聊天/终端不会自动重启，若仍受限流请新建聊天或重开会话${keyHint}。`;
+          lastSwitchNotice = { id: ++noticeSeq, text };
+          if (automatically) {
+            recordSwitch(now());
+            notify('已自动切换至 API 保底模式', `所有可用账号 Gemini 额度均低于 10%，已写入 modelProvider: gemini。新开聊天或重开会话生效${keyHint}。`);
+          }
         } else {
-          notify('已自动恢复 Antigravity 账号模式', '检测到可用账号额度已恢复至 10% 以上，已移除 modelProvider。');
+          const text = '已移除 modelProvider 并切回账号模式。若原对话仍在 API 模式运行，请新建聊天或重开会话以使用账号额度。';
+          lastSwitchNotice = { id: ++noticeSeq, text };
+          if (automatically) {
+            recordSwitch(now());
+            notify('已自动恢复 Antigravity 账号模式', text);
+          }
         }
       }
       return { success: true };
@@ -704,18 +718,34 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
 
   async function recoverToAccountMode(best, automatically) {
     if (!best) return refusal('没有额度充足的可用账号可恢复。');
+    // Remove modelProvider BEFORE running `orca account select` so restarted terminals/chats read account mode.
+    const modeRes = await switchProviderMode('account', false, { quietNotice: true });
+    if (!modeRes?.success) return modeRes;
     if (!best.active) {
       const switched = await select(best.id, automatically, { skipNotify: true, recovering: true });
-      if (!switched?.success) return switched;
+      if (!switched?.success) {
+        // Best-effort rollback so settings.json stays aligned with auto-fallback state on switch failure.
+        try {
+          providerState = writeProviderMode(settingsPath, 'api');
+          if (automatically && !prefs.autoFallbackActive) {
+            await savePrefs({ ...prefs, autoFallbackActive: true });
+          }
+        } catch { /* Keep the original select failure as the primary refusal. */ }
+        return switched;
+      }
       if (disposed) return refusal('插件已停止。');
+    } else if (automatically) {
+      recordSwitch(now());
     }
-    const modeRes = await switchProviderMode('account', false);
-    if (!modeRes?.success) return modeRes;
-    if (best.active && automatically) recordSwitch(now());
+    const label = maskableLabel(prefs.masked, best.email, '可用账号');
+    const noticeText = best.active
+      ? `已移除 modelProvider 并切回账号模式（${label}）。若原对话仍在 API 模式运行，请新建聊天或重开会话以切回账号额度。`
+      : `已移回账号模式并切换至 ${label}。空闲聊天将在下次发消息时自动恢复为账号模式。`;
+    lastSwitchNotice = { id: ++noticeSeq, text: noticeText };
     if (automatically) {
       notify(
         '已自动切回 Antigravity 账号模式',
-        `检测到 ${best.email || '可用账号'} 额度恢复至 ≥ ${LOW_QUOTA}%，已移除 modelProvider 并优先使用账号额度。`,
+        `检测到 ${label} 额度恢复至 ≥ ${LOW_QUOTA}%，已移除 modelProvider 并优先使用账号额度。`,
       );
     }
     return { success: true };
@@ -760,7 +790,9 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
       const at = now();
       const ranked = rankAccounts(raw, at);
       if (providerState.mode === 'api') {
-        if (!prefs.autoFallbackActive || !prefs.apiFallback || !(raw.chatHostUsesAgy || raw.chatUsesAgy)) return;
+        const canRecoverRoute = raw.chatHostUsesAgy || raw.chatUsesAgy ||
+          (raw.routeStatus === 'probing' && (prefs.source !== 'cockpit' || raw.orcaAvailable));
+        if (!prefs.autoFallbackActive || !prefs.apiFallback || !canRecoverRoute) return;
         if (ranked.best) await recoverToAccountMode(ranked.best, true);
         return;
       }

@@ -794,3 +794,56 @@ test('Cockpit refreshes active account every 60s and rotates one due reserve acc
   // Pass 4 (t=180s): 'a' refreshes + 'b' (180s old) is due again.
   assert.deepEqual(writes, ['0:a', '0:b', '60000:a', '60000:c', '120000:a', '180000:a', '180000:b']);
 });
+
+test('recovery removes modelProvider before account select, rolls back on select failure, and recovers during cold probing', async (t) => {
+  let at = NOW;
+  let active = 'a';
+  let quotas = { a: [5, 60], b: [5, 80] };
+  let failSelect = true;
+  let probing = false;
+  let modeAtSelectTime = null;
+  const h = harness(t, {
+    now: () => at,
+    prefs: { pool: 'gemini', auto: true, apiFallback: true },
+    run: async (args) => {
+      if (args[1] === 'select') {
+        modeAtSelectTime = readProviderState(h.settingsPath).mode;
+        if (failSelect) throw new Error('mock select failure');
+        active = args[5];
+      }
+      const reply = {
+        accounts: Object.entries(quotas).map(([id, [five, week]]) => account(id, five, week, at)),
+        activeAccountId: active,
+        currentAccount: { identityKnown: true, email: `${active}@example.test` },
+      };
+      if (!probing) reply.chatUsesAgy = true;
+      return reply;
+    },
+  });
+
+  await h.handlers.get('accounts.refresh')();
+  const inApi = await h.tick();
+  assert.equal(inApi.providerMode, 'api');
+  assert.equal(inApi.autoFallbackActive, true);
+
+  // Backup b recovers while Orca cold probe timed out (routeStatus === 'probing'), and select fails -> rollback to api.
+  probing = true;
+  quotas.b = [90, 80];
+  at += 31_000;
+  const failedRecover = await h.tick();
+  assert.equal(modeAtSelectTime, 'account');
+  assert.equal(failedRecover.providerMode, 'api');
+  assert.equal(failedRecover.autoFallbackActive, true);
+
+  // Re-arm auto after failure, succeed select -> modelProvider was removed BEFORE select ran.
+  await h.handlers.get('preferences.set')({ auto: false });
+  await h.handlers.get('preferences.set')({ auto: true });
+  failSelect = false;
+  modeAtSelectTime = null;
+  at += 31_000;
+  const recovered = await h.tick();
+  assert.equal(modeAtSelectTime, 'account');
+  assert.equal(recovered.providerMode, 'account');
+  assert.equal(recovered.autoFallbackActive, false);
+  assert.equal(recovered.accounts.find((x) => x.active).id, 'b');
+});
