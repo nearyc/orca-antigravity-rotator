@@ -133,7 +133,7 @@ export function createCockpitSource({ discover = discoverCockpit, request = requ
   const failedRefreshes = new Map();
   const cache = new Map();
   let refreshBlockedUntil = 0;
-  return async function read({ activeEmail, refresh }) {
+  return async function read({ activeEmail, refresh, force = false }) {
     const server = await discover();
     const call = (command, ms) => request(server, { platform: PLATFORM, ...command }, ms);
     const accounts = parseRoster(await call({ operation: 'list' }, 4000));
@@ -165,12 +165,14 @@ export function createCockpitSource({ discover = discoverCockpit, request = requ
         account.usage = usage?.buckets.length ? usage : null;
       }
     }
-    // Refresh at most one account per pass. An individual failure backs off without starving other accounts.
-    if (refresh && now() >= refreshBlockedUntil) {
+    // Refresh at most one account per pass. Manual refresh bypasses cooldowns for the active account.
+    if (refresh && (force || now() >= refreshBlockedUntil)) {
       const at = now();
       const { accounts: ranked } = rankAccounts({ accounts, activeAccountId }, at);
-      const due = ranked.filter((row) => (!row.valid || at - row.updatedAt >= (row.active ? 5 : 240) * MINUTE) &&
-        (!lastAttempts.has(row.id) || at - lastAttempts.get(row.id) >= RETRY_MS));
+      const due = force
+        ? ranked.filter((row) => row.active || !row.valid || at - row.updatedAt >= 240 * MINUTE)
+        : ranked.filter((row) => (!row.valid || at - row.updatedAt >= (row.active ? 5 : 240) * MINUTE) &&
+            (!lastAttempts.has(row.id) || at - lastAttempts.get(row.id) >= RETRY_MS));
       due.sort((a, b) => Number(b.active) - Number(a.active) || (lastAttempts.get(a.id) ?? 0) - (lastAttempts.get(b.id) ?? 0));
       if (due.length) {
         const account = accounts.find(({ id }) => id === due[0].id);

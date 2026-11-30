@@ -67,6 +67,13 @@
   .control { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; flex-wrap: wrap; }
   .message { padding: 8px 10px; border-radius: var(--radius); border: 1px solid var(--border); overflow-wrap: anywhere; }
   .message.error { color: var(--danger); }
+  .message.warn { border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); background: color-mix(in srgb, var(--warning) 8%, var(--card)); }
+  .message.info { border-color: color-mix(in srgb, var(--ring) 40%, var(--border)); background: color-mix(in srgb, var(--ring) 6%, var(--card)); }
+  .alert-row { display: flex; align-items: start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .alert-body { flex: 1; min-width: 200px; }
+  .alert-title { font-weight: 650; margin-bottom: 2px; }
+  .route-ok { color: var(--healthy); }
+  .route-warn { color: var(--warning); }
   .list { list-style: none; padding: 0; margin-top: 8px; display: grid; gap: 6px; }
   .account { padding: 9px 10px; min-width: 0; }
   .account[data-active="true"] { box-shadow: inset 2px 0 var(--healthy); }
@@ -76,6 +83,7 @@
   .badge { border: 1px solid var(--border); border-radius: 5px; padding-inline: 5px; color: var(--quiet); font-size: 11px; white-space: nowrap; }
   .badge.good { color: var(--healthy); }
   .badge.low { color: var(--warning); }
+  .badge.warn { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); }
   .meters, .stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; }
   .meter-head { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; }
   .number { font-variant-numeric: tabular-nums; }
@@ -111,11 +119,13 @@
 
   <div id="notice" class="message" role="status" aria-atomic="true" hidden></div>
   <div id="error" class="message error" role="alert" hidden></div>
+  <div id="sync-alert" class="message" role="status" hidden></div>
+  <div id="route-alert" class="message" role="status" hidden></div>
 
   <section class="box" aria-labelledby="current-title">
     <h2 id="current-title">本机当前账号</h2>
     <p id="current" class="current">—</p>
-    <p class="quiet">当前模型：<span id="model">暂无法读取</span></p>
+    <p class="quiet">聊天路由：<span id="route-summary">正在检查…</span></p>
     <div class="row">
       <p class="quiet">计费模式：<span id="provider-mode">—</span></p>
       <button id="toggle-provider" type="button" disabled>切至 API 模式</button>
@@ -128,6 +138,7 @@
       <label class="control"><input id="mask" type="checkbox" disabled> 隐藏邮箱</label>
     </div>
     <p id="policy" class="quiet">等待账号数据</p>
+    <p id="cockpit-note" class="quiet" hidden></p>
   </section>
 
   <section aria-labelledby="accounts-title">
@@ -140,7 +151,7 @@
   </section>
 
   <details class="box">
-    <summary>账号切换规则</summary>
+    <summary>账号切换规则与使用说明</summary>
     <ul class="quiet rules">
       <li>只看 Gemini 的 5 小时和每周额度。综合分以 5 小时剩余为基础，周额度越低扣分越多，临近周重置会减轻扣分；每周剩余低于 20% 额外扣分。</li>
       <li>「下一候选」是额度有效、两个窗口都至少剩余 <span id="reserve-floor"></span>% 的最高分备用账号。它是预览，不代表马上切换。同分时优先 5 小时剩余更多的账号。</li>
@@ -148,6 +159,7 @@
       <li>同时开启「全低切 API 保底」后，若所有可用账号额度数据有效且均低于 <span id="fallback-floor"></span>%，插件会自动将 <code>~/.gemini/antigravity-cli/settings.json</code> 的 <code>modelProvider</code> 设为 <code>"gemini"</code>（需在环境中配置 <code>GEMINI_API_KEY</code>）。只有由自动保底切入 API 模式后，在任一可用账号两个窗口均恢复至 ≥ <span id="recover-floor"></span>% 时，才会自动删除 <code>modelProvider</code> 并切回账号模式；手动切至 API 模式不会被自动覆盖。</li>
       <li>无法确认本机聊天使用这组账号、额度未知或过期、处于冷却时，都不会自动切换。</li>
       <li>「切换推荐账号」会重新读取额度；当前账号最合适时不会强制切走。也可通过账号行的「切换」手动指定。</li>
+      <li>使用 Cockpit 数据源时，请勿在 Cockpit 桌面端直接切号；若不小心切过，点击顶部「立即对齐给 Orca」即可恢复同步。</li>
     </ul>
   </details>
 
@@ -158,7 +170,7 @@
     <dl id="stats" class="stats" hidden></dl>
   </details>
 
-  <footer class="quiet">切换的是本机登录账号。插件不会中断或重发当前回合；后续回合是否使用所选账号取决于 Orca 的会话路由。</footer>
+  <footer class="quiet">请在本面板或 Orca 内切号（不要直接在 Cockpit 客户端切号）。切号后，空闲聊天会在下次发送（如输入“继续”）时自动以新账号恢复对话；建议在 Orca「设置 → Antigravity」将终端切换策略设为「总是重启」。</footer>
 </main>
 <script>
   const $ = (id) => document.getElementById(id);
@@ -176,11 +188,17 @@
   let host;
   let state;
   let busy = false;
+  let pendingAction = null;
   let statsPending = false;
+  let lastShownNoticeId = 0;
 
   function receive(next) {
     if (!next || !Array.isArray(next.accounts) || next.revision < (state?.revision ?? -1)) return;
     state = next;
+    if (next.lastSwitchNotice && next.lastSwitchNotice.id !== lastShownNoticeId) {
+      lastShownNoticeId = next.lastSwitchNotice.id;
+      message(next.lastSwitchNotice.text);
+    }
     render();
   }
 
@@ -205,10 +223,119 @@
       fill.style.width = `${quota.remaining}%`;
       track.append(fill);
     }
-    const reset = node('div', resetCountdown(quota?.resetsAt, now), 'quiet number');
+    const suffix = quota && quota.remaining === 0 ? ' · 已用尽' : '';
+    const reset = node('div', `${resetCountdown(quota?.resetsAt, now)}${suffix}`, 'quiet number');
     reset.title = Number.isFinite(quota?.resetsAt) ? '距额度重置的剩余时间' : '重置时间未知';
     box.append(head, track, reset);
     return box;
+  }
+
+  function unswitchableLabel(reason) {
+    switch (reason) {
+      case 'not_in_orca': return ['未入 Orca（仅查额度）', '该账号尚未保存到 Orca，无法切换；请到 Orca 设置 → Antigravity 添加对应账户'];
+      case 'duplicate_cockpit': return ['Cockpit 邮箱重复', 'Cockpit 中存在多个相同邮箱，无法唯一匹配'];
+      case 'duplicate_orca': return ['Orca 邮箱重复', 'Orca 中存在多个相同邮箱，无法唯一匹配'];
+      case 'missing_email': return ['缺少邮箱（仅查额度）', '账号未提供邮箱，无法与 Orca 匹配'];
+      case 'orca_unavailable': return ['Orca 未连接', '当前无法读取 Orca 账号列表'];
+      default: return ['仅查额度', '当前不可切换'];
+    }
+  }
+
+  function renderAlertBox(el, { visible, tone = 'warn', title, body, actionLabel, onAction, disabled }) {
+    el.hidden = !visible;
+    el.className = `message ${tone}`;
+    if (!visible) {
+      el.replaceChildren();
+      return;
+    }
+    const row = node('div', null, 'alert-row');
+    const content = node('div', null, 'alert-body');
+    content.append(node('p', title, 'alert-title'), node('p', body, 'quiet'));
+    row.append(content);
+    if (actionLabel && onAction) {
+      const btn = node('button', actionLabel, 'primary');
+      btn.type = 'button';
+      btn.disabled = !!disabled;
+      btn.addEventListener('click', onAction);
+      row.append(btn);
+    }
+    el.replaceChildren(row);
+  }
+
+  function renderDiagnostics(blocked) {
+    const issue = state.syncIssue;
+    if (!issue) {
+      renderAlertBox($('sync-alert'), { visible: false });
+    } else if (issue.kind === 'orca_desynced') {
+      renderAlertBox($('sync-alert'), {
+        visible: true,
+        tone: 'warn',
+        title: '本机账号与 Orca 不一致（疑似在 Cockpit 或外部切换）',
+        body: `本机当前登录为「${issue.activeLabel}」，但 Orca 仍选中「${issue.selectedLabel}」。不对齐可能导致已打开的聊天继续沿用旧账号。`,
+        actionLabel: pendingAction === 'accounts.syncOrca' ? '对齐中…' : '立即对齐给 Orca',
+        disabled: blocked,
+        onAction: () => action('accounts.syncOrca', undefined, '已将本机当前账号对齐给 Orca。'),
+      });
+    } else if (issue.kind === 'active_not_in_orca') {
+      renderAlertBox($('sync-alert'), {
+        visible: true,
+        tone: 'warn',
+        title: '当前登录账号尚未保存到 Orca',
+        body: `本机当前登录为「${issue.activeLabel}」，但 Orca 账户列表里还没有它，无法切换接管。请前往 Orca「设置 → 账户 → Antigravity」点击“添加账户”，或切回已保存账号。`,
+      });
+    } else if (issue.kind === 'token_expired') {
+      renderAlertBox($('sync-alert'), {
+        visible: true,
+        tone: 'error',
+        title: '当前账号登录凭证已过期',
+        body: `「${issue.activeLabel}」的登录凭证已过期且无法自动刷新，请在 Orca 设置中重新登录，或直接切换到其他可用账号。`,
+      });
+    } else if (issue.kind === 'active_not_in_cockpit') {
+      renderAlertBox($('sync-alert'), {
+        visible: true,
+        tone: 'warn',
+        title: '当前登录账号不在 Cockpit 列表中',
+        body: `本机已登录「${issue.activeLabel}」，但 Cockpit 列表未包含该邮箱，自动轮换已暂停。请确认 Cockpit 已登录同一组账号。`,
+      });
+    } else {
+      renderAlertBox($('sync-alert'), { visible: false });
+    }
+
+    const rs = state.routeStatus;
+    if (rs === 'probing') {
+      renderAlertBox($('route-alert'), {
+        visible: true,
+        tone: 'info',
+        title: '正在等待 Orca 探测本机 agy 聊天后端',
+        body: 'Windows 首次冷启动探针通常需要数秒，插件会自动重查；也可手动点右侧按钮立即重试。',
+        actionLabel: pendingAction === 'accounts.refresh' ? '检查中…' : '立即重试',
+        disabled: blocked,
+        onAction: () => action('accounts.refresh'),
+      });
+    } else if (rs === 'key-or-non-personal' && state.providerMode !== 'api') {
+      renderAlertBox($('route-alert'), {
+        visible: true,
+        tone: 'warn',
+        title: '当前聊天未使用 Google 个人账号池',
+        body: 'Orca 的 Antigravity 登录方式当前为 API 密钥或非个人 Google 账户，不会跟随此面板切号。请到 Orca「设置 → Antigravity → 登录方式」切回「Google 账户」。',
+      });
+    } else if (rs === 'signed-out') {
+      renderAlertBox($('route-alert'), {
+        visible: true,
+        tone: 'warn',
+        title: '本机 agy 尚未登录',
+        body: '请到 Orca「设置 → Antigravity」完成 Google 登录。',
+      });
+    } else if (rs === 'not-installed') {
+      renderAlertBox($('route-alert'), {
+        visible: true,
+        tone: 'error',
+        title: '未检测到 agy CLI',
+        body: '请先安装 Google Antigravity CLI 后刷新。',
+      });
+    } else {
+      renderAlertBox($('route-alert'), { visible: false });
+    }
   }
 
   function render() {
@@ -216,7 +343,9 @@
     const hasData = state?.syncedAt != null;
     const live = hasData && !state?.error;
     $('refresh').disabled = blocked || !host;
+    $('refresh').textContent = pendingAction === 'accounts.refresh' ? '刷新中…' : '刷新';
     $('recommend').disabled = blocked || !live || !state?.recommendedId;
+    $('recommend').textContent = state?.switching || pendingAction === 'accounts.rotateNow' ? '切换中…' : '切换推荐账号';
     $('auto').disabled = $('mask').disabled = $('cockpit').disabled = $('api-fallback').disabled = blocked || !state;
     $('toggle-provider').disabled = blocked || !state || !!state?.providerError;
     if (!state) return;
@@ -234,17 +363,25 @@
         : '账号额度模式';
     $('toggle-provider').textContent = inApiMode ? '切回账号模式' : '切至 API 模式';
     $('source-detail').textContent = cockpit
-      ? '来源：Cockpit 桌面版 · 每次检查最多刷新一个需更新的账号。仅与 Orca 唯一匹配的账号可切换。'
+      ? '来源：Cockpit 桌面版 · 后台每次最多刷新一个需更新的账号；点击「刷新」优先更新当前账号。仅与 Orca 唯一匹配的账号可切换。'
       : '来源：Orca · 只读取已保存的额度快照，不刷新备用账号。';
     $('sync').textContent = state.switching ? '正在切换账号…' : hasData
       ? `${state.error ? '上次成功同步' : '同步于'} ${stamp.format(state.syncedAt)} · 每 ${state.intervalSeconds} 秒检查`
       : state.error ? '尚未成功同步' : '正在读取账号…';
     $('error').hidden = !state.error;
     $('error').textContent = state.error ? `${state.error}${hasData ? ' 下方是上次成功读取的数据。' : ''}` : '';
+    renderDiagnostics(blocked);
     $('current').textContent = state.accounts.find((item) => item.active)?.label ??
       (live ? '未识别到当前账号' : '—');
-    $('model').textContent = state.model || '暂无法读取';
+    const routeEl = $('route-summary');
+    routeEl.textContent = state.routeSummary || '正在检查…';
+    routeEl.className = state.routeStatus === 'ready' ? 'route-ok' : state.routeStatus ? 'route-warn' : '';
     $('policy').textContent = state.policy;
+    const noteEl = $('cockpit-note');
+    noteEl.hidden = !(cockpit && state.unswitchableCount > 0);
+    if (!noteEl.hidden) {
+      noteEl.textContent = `提示：有 ${state.unswitchableCount} 个 Cockpit 账号暂未关联到 Orca（仅展示额度，不参与轮换）；如需切换，请先到 Orca「设置 → Antigravity」添加。`;
+    }
     const next = live && state.accounts.find((item) => item.id === state.nextId);
     $('next').textContent = next ? `下一候选：${next.label} · ${scoreText(next.score)}`
       : `下一候选：${state.error ? '账号读取失败' : !hasData ? '等待读取账号' : '暂无符合条件的候选'}`;
@@ -278,13 +415,17 @@
       const identity = node('div', null, 'account-id');
       identity.append(node('span', item.label, 'account-name'));
       if (item.active) identity.append(node('span', '当前', 'badge good'));
+      if (item.selected && !item.active) identity.append(node('span', 'Orca 原选中（待对齐）', 'badge warn'));
       if (item.id === state.nextId) identity.append(node('span', '下一候选', 'badge good'));
       if (live && item.low) identity.append(node('span', '额度低', 'badge low'));
       if (!item.fiveHour || !item.weekly) identity.append(node('span', '额度未知', 'badge'));
       else if (!item.valid || !live) identity.append(node('span', '额度快照不可用于切换', 'badge'));
       identity.append(node('span', live && item.score != null ? `综合分 ${scoreText(item.score)}` : '暂无综合分', 'badge number'));
       if (!item.active && !item.switchable && state.source === 'cockpit') {
-        identity.append(node('span', '仅查额度', 'badge'));
+        const [text, tip] = unswitchableLabel(item.unswitchableReason);
+        const badge = node('span', text, 'badge');
+        badge.title = tip;
+        identity.append(badge);
       }
       heading.append(identity);
       if (!item.active && (state.source !== 'cockpit' || item.switchable)) {
@@ -316,17 +457,21 @@
   async function action(method, payload, success = '') {
     if (!host || busy) return;
     busy = true;
+    pendingAction = method;
+    const prevNoticeId = state?.lastSwitchNotice?.id ?? 0;
     message('');
     render();
     try {
       const result = await host.request(method, payload, { timeoutMs: 45_000 });
       if (method === 'accounts.refresh') receive(result);
       else if (!result?.success) message(result?.reason ?? '操作未完成。', true);
-      else message(success);
+      else if (result?.message) message(result.message);
+      else if (success && (state?.lastSwitchNotice?.id ?? 0) === prevNoticeId) message(success);
     } catch {
       message('无法与插件通信，请重试。', true);
     } finally {
       busy = false;
+      pendingAction = null;
       render();
     }
   }

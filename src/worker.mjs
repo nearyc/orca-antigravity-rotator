@@ -108,14 +108,40 @@ export function parseAccountResult(result) {
     (active !== null && !accounts.some((item) => item.id === active))) {
     throw new OrcaFailure('Orca 返回的账号数据格式不正确。');
   }
+  const selectedRaw = result.selectedAccountId;
+  const selectedAccountId = selectedRaw === undefined
+    ? active
+    : typeof selectedRaw === 'string' && accounts.some((item) => item.id === selectedRaw)
+      ? selectedRaw
+      : null;
+  let routeStatus;
+  if (result.chatKeyOnAgy === true) routeStatus = 'key-or-non-personal';
+  else if (result.agyInstalled === false) routeStatus = 'not-installed';
+  else if (result.chatAgySignedOut === true) routeStatus = 'signed-out';
+  else if (result.chatUsesAgy === true) routeStatus = 'ready';
+  else if (result.chatUsesAgy === false) routeStatus = 'unsupported';
+  else routeStatus = 'probing';
+  const runningSessions = result.runningSessions && typeof result.runningSessions === 'object'
+    ? {
+        restarting: Number.isInteger(result.runningSessions.restarting) ? result.runningSessions.restarting : 0,
+        notMoved: Number.isInteger(result.runningSessions.notMoved) ? result.runningSessions.notMoved : 0,
+        fresh: Number.isInteger(result.runningSessions.fresh) ? result.runningSessions.fresh : 0,
+      }
+    : null;
   return {
     accounts: accounts.map(({ id, email, usage }) => ({ id, email: cleanText(email) || null, usage })),
     activeAccountId: active,
+    selectedAccountId,
     currentEmail: result.currentAccount?.identityKnown === true
       ? normalizedEmail(result.currentAccount.email) || null : null,
+    currentUnread: result.currentAccount?.unread === true,
+    tokenExpired: Number.isFinite(result.currentAccount?.expiredAt),
+    cannotRefresh: result.currentAccount?.cannotRefresh === true,
     chatUsesAgy: result.chatUsesAgy === true && result.chatKeyOnAgy !== true,
     chatHostUsesAgy: result.chatUsesAgy === true,
     chatKeyOnAgy: result.chatKeyOnAgy === true,
+    routeStatus,
+    runningSessions,
   };
 }
 
@@ -204,31 +230,140 @@ const explain = (err, fallback) => err instanceof OrcaFailure ? err.message : fa
 
 function withOrcaIdentity(cockpit, orca) {
   const unique = new Map();
+  const orcaCounts = new Map();
+  const orcaLabels = new Map();
   for (const { id, email } of orca?.accounts ?? []) {
     const key = normalizedEmail(email);
-    if (key) unique.set(key, unique.has(key) ? null : id);
+    orcaLabels.set(id, key || null);
+    if (key) {
+      orcaCounts.set(key, (orcaCounts.get(key) ?? 0) + 1);
+      unique.set(key, unique.has(key) ? null : id);
+    }
   }
   const counts = new Map();
   for (const { email } of cockpit.accounts) if (email) counts.set(email, (counts.get(email) ?? 0) + 1);
   const accounts = cockpit.accounts.map((account) => {
-    const unambiguous = counts.get(account.email) === 1;
-    const orcaId = unambiguous ? unique.get(account.email) ?? null : null;
+    let unswitchableReason = null;
+    if (!orca) unswitchableReason = 'orca_unavailable';
+    else if (!account.email) unswitchableReason = 'missing_email';
+    else if (counts.get(account.email) > 1) unswitchableReason = 'duplicate_cockpit';
+    else if ((orcaCounts.get(account.email) ?? 0) > 1) unswitchableReason = 'duplicate_orca';
+    else if (!unique.get(account.email)) unswitchableReason = 'not_in_orca';
+    const orcaId = unswitchableReason === null ? unique.get(account.email) ?? null : null;
     // Only use the actual login, never Cockpit's selected row or a saved-but-inactive Orca account.
-    const active = unambiguous && account.email === orca?.currentEmail;
-    return { ...account, active, orcaId, switchable: Boolean(orcaId) };
+    const active = unswitchableReason === null && account.email === orca?.currentEmail;
+    const selected = unswitchableReason === null && orcaId !== null && orcaId === orca?.selectedAccountId;
+    return { ...account, active, selected, orcaId, switchable: Boolean(orcaId), unswitchableReason };
   });
   const activeAccountId = accounts.find(({ active }) => active)?.id ?? null;
+  const orcaActiveId = orca?.activeAccountId ?? null;
+  const orcaSelectedId = orca?.selectedAccountId ?? null;
   return {
     accounts,
     activeAccountId,
+    selectedAccountId: accounts.find(({ selected }) => selected)?.id ?? null,
+    orcaAvailable: Boolean(orca),
+    orcaActiveId,
+    orcaSelectedId,
+    orcaActiveEmail: orca?.currentEmail ?? (orcaActiveId ? orcaLabels.get(orcaActiveId) ?? null : null),
+    orcaSelectedEmail: orcaSelectedId ? orcaLabels.get(orcaSelectedId) ?? null : null,
+    selectionMismatch: Boolean(orcaActiveId && orcaSelectedId !== orcaActiveId),
+    currentUnread: orca?.currentUnread === true,
+    tokenExpired: orca?.tokenExpired === true,
+    cannotRefresh: orca?.cannotRefresh === true,
     chatUsesAgy: orca?.chatUsesAgy === true,
     chatHostUsesAgy: orca?.chatHostUsesAgy === true,
     chatKeyOnAgy: orca?.chatKeyOnAgy === true,
+    routeStatus: orca?.routeStatus ?? null,
     identityUnavailable: !activeAccountId,
   };
 }
 
+function maskableLabel(masked, email, fallback) {
+  return masked ? fallback : email || fallback;
+}
+
+function buildSyncIssue(raw, source, masked) {
+  if (!raw) return null;
+  const activeId = source === 'cockpit' ? raw.orcaActiveId : raw.activeAccountId;
+  const selectedId = source === 'cockpit' ? raw.orcaSelectedId : raw.selectedAccountId;
+  const activeEmail = source === 'cockpit' ? raw.orcaActiveEmail : raw.currentEmail;
+  const selectedEmail = source === 'cockpit'
+    ? raw.orcaSelectedEmail
+    : raw.accounts.find((account) => account.id === selectedId)?.email ?? null;
+  if (activeId && selectedId !== activeId) {
+    return {
+      kind: 'orca_desynced',
+      canSync: true,
+      activeId,
+      activeLabel: maskableLabel(masked, activeEmail, '本机当前账号'),
+      selectedLabel: maskableLabel(masked, selectedEmail, 'Orca 原选中账号'),
+    };
+  }
+  if ((source !== 'cockpit' || raw.orcaAvailable) && !activeId && activeEmail) {
+    return {
+      kind: 'active_not_in_orca',
+      canSync: false,
+      activeLabel: maskableLabel(masked, activeEmail, '当前登录账号'),
+    };
+  }
+  if (raw.tokenExpired && raw.cannotRefresh) {
+    return {
+      kind: 'token_expired',
+      canSync: false,
+      activeLabel: maskableLabel(masked, activeEmail, '当前登录账号'),
+    };
+  }
+  if (source === 'cockpit' && raw.orcaAvailable && raw.identityUnavailable && activeEmail) {
+    return {
+      kind: 'active_not_in_cockpit',
+      canSync: false,
+      activeLabel: maskableLabel(masked, activeEmail, '本机当前账号'),
+    };
+  }
+  return null;
+}
+
+function routePausePolicy(routeStatus) {
+  switch (routeStatus) {
+    case 'key-or-non-personal':
+      return '未确认本机聊天使用这组账号（Orca 当前为 API 密钥或非 Google 个人登录），自动轮换暂停';
+    case 'signed-out':
+      return '未确认本机聊天使用这组账号（本机 agy 尚未登录），自动轮换暂停';
+    case 'not-installed':
+      return '未确认本机聊天使用这组账号（未检测到 agy CLI），自动轮换暂停';
+    case 'probing':
+      return '未确认本机聊天使用这组账号（Orca 正在探测 agy 状态，稍后自动重试），自动轮换暂停';
+    default:
+      return '未确认本机聊天使用这组账号，自动轮换暂停';
+  }
+}
+
+function routeSummaryText(routeStatus, source, raw, providerMode) {
+  if (!raw) return null;
+  if (providerMode === 'api') return 'API 保底模式（使用 GEMINI_API_KEY，不消耗账号池额度）';
+  if (source === 'cockpit' && !raw.orcaAvailable) return '未连接到 Orca，仅展示 Cockpit 额度';
+  switch (routeStatus) {
+    case 'ready': return 'Google 账户 · agy 聊天与终端可跟随切号';
+    case 'probing': return 'Orca 正在冷探测 agy 聊天状态（冷启动可能需数秒）';
+    case 'key-or-non-personal': return 'Orca 当前使用 API 密钥或非个人 Google 登录';
+    case 'signed-out': return '本机 agy 尚未登录';
+    case 'not-installed': return '未检测到 agy CLI';
+    case 'unsupported': return '未确认本机聊天使用 agy Google 账号';
+    default: return null;
+  }
+}
+
+function formatSwitchOutcome(targetLabel, selection) {
+  const sessions = selection?.runningSessions;
+  const parts = [`已切换至 ${targetLabel}。空闲聊天会在下次发消息（如“继续”）时自动以新账号恢复对话`];
+  if (sessions?.restarting > 0) parts.push(`已安排重启 ${sessions.restarting} 个终端会话`);
+  if (sessions?.notMoved > 0) parts.push(`另有 ${sessions.notMoved} 个终端保持原账号`);
+  return `${parts.join('；')}。`;
+}
+
 export function createWorker(orca, { run = runOrca, now = Date.now, schedule = setInterval, cancel = clearInterval,
+  scheduleOnce = setTimeout, cancelOnce = clearTimeout, probeRetryMs = 4000,
   readCockpit = createCockpitSource({ now }), settingsPath = defaultAgySettingsPath() } = {}) {
   let prefs = { auto: false, masked: false, source: 'orca', apiFallback: false, autoFallbackActive: false };
   let raw = null;
@@ -245,7 +380,18 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
   let history = [];
   let trippedUntil = 0;
   let statusQueue = Promise.resolve();
+  let probeTimer = null;
+  let probeRetries = 0;
+  let lastSwitchNotice = null;
+  let noticeSeq = 0;
   const telemetry = createTelemetry(now);
+
+  function clearProbeRetry() {
+    if (probeTimer !== null) {
+      cancelOnce(probeTimer);
+      probeTimer = null;
+    }
+  }
 
   const ready = Promise.resolve().then(() => orca.storage.get(PREF_KEY)).then((saved) => {
     // A previously enabled Claude/GPT policy must not silently enable Gemini rotation.
@@ -297,6 +443,9 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
     const limit = limitation(at);
     const inApiMode = providerState.mode === 'api';
     const autoFallbackActive = inApiMode && prefs.autoFallbackActive;
+    const syncIssue = buildSyncIssue(raw, prefs.source, prefs.masked);
+    const unswitchableCount = prefs.source === 'cockpit'
+      ? accounts.filter((account) => !account.switchable).length : 0;
     let policy;
     if (providerState.error) policy = providerState.error;
     else if (inApiMode) {
@@ -312,7 +461,8 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
     } else if (!prefs.auto) policy = '自动轮换未开启';
     else if (paused) policy = '上次切换未确认；关闭后重新开启可恢复自动轮换';
     else if (error || !raw) policy = '等待成功读取账号';
-    else if (raw.identityUnavailable || !raw.chatUsesAgy) policy = '未确认本机聊天使用这组账号，自动轮换暂停';
+    else if (raw.identityUnavailable) policy = '未确认本机聊天使用这组账号，自动轮换暂停';
+    else if (!raw.chatUsesAgy) policy = routePausePolicy(raw.routeStatus);
     else if (!current?.valid) policy = '等待当前账号的有效额度';
     else if (limit) policy = limit;
     else if (current.low && !alternative) {
@@ -333,19 +483,28 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
       : raw.identityUnavailable ? '无法确认本机 agy 登录身份，暂停切换。'
       : limit ?? (!best ? '暂无可切换且额度充足的账号。'
         : best.active ? '当前账号评分最高，无需立即切换。' : null);
+    const selectedAccountId = raw?.selectedAccountId ?? null;
     return {
       revision, syncedAt, error, switching, auto: prefs.auto, masked: prefs.masked,
       source: prefs.source, apiFallback: prefs.apiFallback,
       autoFallbackActive,
       providerMode: providerState.mode, providerError: providerState.error, allLow,
       identityUnavailable: raw?.identityUnavailable === true,
+      routeStatus: raw?.routeStatus ?? null,
+      routeSummary: routeSummaryText(raw?.routeStatus ?? null, prefs.source, raw, providerState.mode),
+      syncIssue, unswitchableCount, selectedAccountId, lastSwitchNotice,
       intervalSeconds: POLL_SECONDS, lowQuota: LOW_QUOTA, upgradeMinutes: UPGRADE_INTERVAL_MINUTES,
       policy, model: null, recommendedId, recommendation,
       nextId: !error && !raw?.identityUnavailable && current ? alternative?.id ?? null : null,
-      accounts: accounts.map(({ id, email, index, active, updatedAt, fiveHour, weekly, valid, low, score, switchable }) => ({
-        id, label: prefs.masked ? `账号 ${index + 1}` : email || `账号 ${index + 1}（邮箱未提供）`,
-        active, updatedAt, fiveHour, weekly, valid, low, score, switchable,
-      })),
+      accounts: accounts.map(({ id, email, index, active, updatedAt, fiveHour, weekly, valid, low, score, switchable }) => {
+        const rawEntry = raw?.accounts.find((item) => item.id === id);
+        return {
+          id, label: prefs.masked ? `账号 ${index + 1}` : email || `账号 ${index + 1}（邮箱未提供）`,
+          active, selected: rawEntry?.selected ?? active,
+          updatedAt, fiveHour, weekly, valid, low, score, switchable,
+          unswitchableReason: rawEntry?.unswitchableReason ?? null,
+        };
+      }),
     };
   }
 
@@ -358,17 +517,21 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
       if (disposed || state.revision !== revision) return;
       const current = state.accounts.find((account) => account.active);
       const inApiMode = state.providerMode === 'api';
+      const desynced = state.syncIssue?.kind === 'orca_desynced';
       const label = state.error ? '读取失败'
         : inApiMode ? 'API 保底模式'
         : state.syncedAt === null ? '读取中' : current?.label ?? '无当前账号';
       const quota = !inApiMode && !state.error && current?.fiveHour?.valid ? ` · 5 小时余 ${current.fiveHour.remaining}%` : '';
-      const text = `Antigravity：${label.slice(0, 32)}${quota}`.slice(0, 64);
-      const tooltip = `Antigravity：${label.slice(0, 80)}${quota} · ${state.policy}`.slice(0, 256);
+      const text = desynced && !inApiMode
+        ? `Antigravity：需对齐 Orca · ${label.slice(0, 20)}`.slice(0, 64)
+        : `Antigravity：${label.slice(0, 32)}${quota}`.slice(0, 64);
+      const tooltipExtra = desynced && !inApiMode ? '检测到外部切号与 Orca 不一致，点击打开面板一键对齐' : state.policy;
+      const tooltip = `Antigravity：${label.slice(0, 80)}${quota} · ${tooltipExtra}`.slice(0, 256);
       await orca.host.call('statusBar.update', {
         id: 'agy-status',
         text,
         tooltip,
-        tone: state.error || current?.low || inApiMode ? 'warning' : 'neutral',
+        tone: state.error || desynced || current?.low || inApiMode ? 'warning' : 'neutral',
       });
     }).catch(() => orca.log('无法更新 Antigravity 状态栏。'));
   }
@@ -389,18 +552,37 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
     catch { return null; }
   }
 
-  async function readAccounts(refreshQuota = false) {
+  function scheduleProbeRetryIfNeeded() {
+    if (disposed || !raw || raw.accounts.length === 0 || raw.routeStatus !== 'probing' || probeRetries >= 2) {
+      return;
+    }
+    clearProbeRetry();
+    probeTimer = scheduleOnce(() => {
+      probeTimer = null;
+      if (disposed) return;
+      probeRetries++;
+      void refresh(prefs.auto, false);
+    }, probeRetryMs);
+    probeTimer?.unref?.();
+  }
+
+  async function readAccounts(refreshQuota = false, forceQuota = false) {
+    clearProbeRetry();
     try {
       let result;
       if (prefs.source === 'cockpit') {
         const orcaIdentity = await readOrcaIdentity();
         if (disposed) return false;
-        const cockpit = await readCockpit({ activeEmail: orcaIdentity?.currentEmail, refresh: refreshQuota });
+        const cockpit = await readCockpit({ activeEmail: orcaIdentity?.currentEmail, refresh: refreshQuota, force: forceQuota });
         result = withOrcaIdentity(cockpit, orcaIdentity);
       } else {
         result = parseAccountResult(await run(LIST));
       }
-      if (!disposed) accept(result);
+      if (!disposed) {
+        accept(result);
+        if (result.routeStatus !== 'probing') probeRetries = 0;
+        scheduleProbeRetryIfNeeded();
+      }
       return !disposed;
     } catch (err) {
       if (disposed) return false;
@@ -468,8 +650,12 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
       }
       accept(result);
       recordSwitch(now());
+      const targetIndex = raw.accounts.findIndex((item) => item.id === targetId);
+      const targetLabel = prefs.masked ? `账号 ${targetIndex + 1}` : target.email || `账号 ${targetIndex + 1}`;
+      const message = formatSwitchOutcome(targetLabel, verified);
+      lastSwitchNotice = { id: ++noticeSeq, text: message };
       if (automatically && !skipNotify) {
-        notify('已自动切换 Antigravity 账号', 'Orca 已确认新的当前账号。插件不会重新发送当前回合。');
+        notify('已自动切换 Antigravity 账号', message);
       }
       return { success: true };
     } catch (err) {
@@ -535,13 +721,41 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
     return { success: true };
   }
 
-  function refresh(checkAuto) {
+  function syncOrca() {
+    if (operation || saving) return refusal('正在读取或切换，请稍后再试。');
+    return exclusive(async () => {
+      await ready;
+      syncProviderState();
+      if (disposed) return refusal('插件已停止。');
+      const identity = await readOrcaIdentity();
+      if (!identity) return refusal('无法读取 Orca 当前登录状态。');
+      if (!identity.activeAccountId) {
+        return refusal('本机当前登录账号尚未保存到 Orca，请先在 Orca「设置 → Antigravity」添加账户。');
+      }
+      switching = true;
+      publish();
+      try {
+        const selection = await run(['account', 'select', '--agent', 'antigravity', '--account', identity.activeAccountId, '--json']);
+        if (disposed) return refusal('插件已停止。');
+        const verified = parseAccountResult(selection);
+        await readAccounts(false, false);
+        const label = maskableLabel(prefs.masked, verified.currentEmail, '当前登录账号');
+        return { success: true, message: formatSwitchOutcome(label, verified), runningSessions: verified.runningSessions };
+      } catch (err) {
+        return refusal(explain(err, '无法将当前账号对齐给 Orca。'));
+      } finally {
+        switching = false;
+      }
+    });
+  }
+
+  function refresh(checkAuto, forceQuota = false) {
     if (operation) return operation.then(snapshot);
     if (saving || disposed) return Promise.resolve(snapshot());
     return exclusive(async () => {
       await ready;
       syncProviderState();
-      if (disposed || !(await readAccounts(true)) || !checkAuto || !prefs.auto ||
+      if (disposed || !(await readAccounts(true, forceQuota)) || !checkAuto || !prefs.auto ||
         paused || saving || providerState.error || limitation(now())) return;
       const at = now();
       const ranked = rankAccounts(raw, at);
@@ -565,7 +779,8 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
     return exclusive(async () => {
       await ready;
       syncProviderState();
-      if (disposed || !(await readAccounts())) return refusal(error ?? '插件已停止。');
+      const force = mode === 'recommended' && prefs.source === 'cockpit';
+      if (disposed || !(await readAccounts(force, force))) return refusal(error ?? '插件已停止。');
       if (saving) return refusal('正在更新偏好，请稍后再试。');
       const limit = limitation(now());
       if (limit) return refusal(limit);
@@ -620,6 +835,9 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
       if (next.auto && !prefs.auto) activeSince = raw?.activeAccountId ? now() : null;
       prefs = next;
       if (changeSource) {
+        clearProbeRetry();
+        probeRetries = 0;
+        lastSwitchNotice = null;
         raw = null;
         activeSince = null;
         syncedAt = null;
@@ -629,7 +847,7 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
     } catch {
       return refusal('无法保存面板偏好。');
     } finally { saving = false; }
-    if (changeSource && !disposed) await refresh(false);
+    if (changeSource && !disposed) await refresh(false, false);
     return { success: true };
   }
 
@@ -638,19 +856,21 @@ export function createWorker(orca, { run = runOrca, now = Date.now, schedule = s
     // This contribution wakes the worker; it does not start another polling path.
     orca.events.on('workspace.changed', () => {}),
     orca.panels.handle('accounts.read', async () => { await ready; syncProviderState(); return snapshot(); }),
-    orca.panels.handle('accounts.refresh', () => refresh(false)),
+    orca.panels.handle('accounts.refresh', () => refresh(false, true)),
     orca.panels.handle('accounts.rotateNow', () => manualSelect('recommended')),
     orca.panels.handle('accounts.selectTarget', (input) => manualSelect('explicit', input?.id)),
+    orca.panels.handle('accounts.syncOrca', syncOrca),
     orca.panels.handle('provider.set', (input) => manualSetProvider(input?.mode)),
     orca.panels.handle('preferences.set', setPreferences),
     orca.panels.handle('telemetry.read', telemetry),
   ];
 
-  void refresh(false);
-  const timer = schedule(() => refresh(true), POLL_SECONDS * 1000);
+  void refresh(false, false);
+  const timer = schedule(() => refresh(true, false), POLL_SECONDS * 1000);
   return {
     dispose() {
       disposed = true;
+      clearProbeRetry();
       cancel(timer);
       for (const subscription of subscriptions) subscription?.dispose();
     },

@@ -621,3 +621,136 @@ test('manual provider.set toggles settings.json cleanly and rejects corrupt JSON
   assert.throws(() => writeProviderMode(h.settingsPath, 'api'));
   assert.equal(readProviderState(h.settingsPath).mode, 'unknown');
 });
+
+test('manual force refresh bypasses active account cooldown in Cockpit source', async () => {
+  let at = NOW;
+  const refreshes = [];
+  const seen = new Map([
+    ['a', cockpitQuota('a', { at: NOW, five: 80 })],
+    ['b', cockpitQuota('b', { at: NOW, five: 70 })],
+  ]);
+  const read = createCockpitSource({
+    now: () => at,
+    discover: async () => ({}),
+    request: async (_server, cmd) => {
+      if (cmd.operation === 'list') return ['a', 'b'].map((id) => ({ id, email: `${id}@example.test` }));
+      if (!cmd.refresh) return seen.get(cmd.accountId);
+      refreshes.push(cmd.accountId);
+      const updated = cockpitQuota(cmd.accountId, { at, five: 15 });
+      seen.set(cmd.accountId, updated);
+      return updated;
+    },
+  });
+  await read({ activeEmail: 'a@example.test', refresh: true, force: false });
+  assert.deepEqual(refreshes, []);
+  at += 10_000;
+  const forced = await read({ activeEmail: 'a@example.test', refresh: true, force: true });
+  assert.deepEqual(refreshes, ['a']);
+  assert.equal(forced.accounts[0].usage.buckets[0].usedPercent, 85);
+});
+
+test('detects Cockpit/Orca desync, masks emails, and aligns via accounts.syncOrca', async (t) => {
+  let selected = 'a';
+  const active = 'b';
+  const calls = [];
+  const h = harness(t, {
+    prefs: { ...cockpitPrefs, masked: true },
+    readCockpit: async () => cockpitRoster(),
+    run: async (args) => {
+      calls.push(args);
+      if (args[1] === 'select') selected = args[5];
+      return {
+        ...roster(active, 90),
+        selectedAccountId: selected,
+        currentAccount: { email: `${active}@example.test`, identityKnown: true },
+        runningSessions: { restarting: 2, notMoved: 0, fresh: 0 },
+      };
+    },
+  });
+  const state = await h.handlers.get('accounts.refresh')();
+  assert.equal(state.syncIssue?.kind, 'orca_desynced');
+  assert.equal(state.syncIssue?.canSync, true);
+  assert.doesNotMatch(JSON.stringify(state), /@example\.test/);
+  assert.equal(h.calls.at(-1)?.params?.tone, 'warning');
+  assert.match(h.calls.at(-1)?.params?.text, /需对齐/);
+
+  const synced = await h.handlers.get('accounts.syncOrca')();
+  assert.equal(synced.success, true);
+  assert.match(synced.message, /已安排重启 2 个终端会话/);
+  assert.equal(selected, 'b');
+  const after = await h.handlers.get('accounts.read')();
+  assert.equal(after.syncIssue, null);
+});
+
+test('distinguishes cold-probe timeout, retries automatically, and explains routeStatus and unswitchableReason', async (t) => {
+  const hHandlers = new Map();
+  const posts = [];
+  let scheduledRetry = null;
+  let phase = 'probing';
+  let listCount = 0;
+  let onReadyPost;
+  const readyPosted = new Promise((resolve) => { onReadyPost = resolve; });
+  const worker = createWorker({
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+    storage: { get: async () => ({ pool: 'gemini', auto: true }), set: async () => {} },
+    panels: {
+      handle: (name, fn) => { hHandlers.set(name, fn); return { dispose() {} }; },
+      post: (_name, state) => {
+        posts.push(state);
+        if (state.routeStatus === 'ready') onReadyPost?.(state);
+      },
+    },
+    host: { call: async () => {} },
+    log: () => {},
+  }, {
+    now: () => NOW,
+    schedule: () => 1,
+    cancel: () => {},
+    scheduleOnce: (fn) => { scheduledRetry = fn; return 99; },
+    cancelOnce: () => {},
+    run: async () => {
+      listCount++;
+      if (phase === 'probing') {
+        const { chatUsesAgy: _omit, ...probing } = roster('a', 50);
+        return probing;
+      }
+      if (phase === 'key') return { ...roster('a', 50), chatKeyOnAgy: true };
+      return roster('a', 50);
+    },
+  });
+  t.after(worker.dispose);
+
+  const initial = await hHandlers.get('accounts.refresh')();
+  assert.equal(initial.routeStatus, 'probing');
+  assert.match(initial.policy, /正在探测/);
+  assert.equal(typeof scheduledRetry, 'function');
+
+  phase = 'ready';
+  scheduledRetry();
+  const retried = await readyPosted;
+  assert.equal(retried.routeStatus, 'ready');
+  assert.match(retried.policy, /监控中/);
+
+  phase = 'key';
+  const keyState = await hHandlers.get('accounts.refresh')();
+  assert.equal(keyState.routeStatus, 'key-or-non-personal');
+  assert.match(keyState.policy, /API 密钥/);
+  assert.ok(listCount >= 3);
+
+  const h2 = harness(t, {
+    prefs: cockpitPrefs,
+    readCockpit: async () => cockpitRoster(),
+    run: async () => ({
+      ...orcaIdentity('a'),
+      accounts: [
+        ...orcaIdentity('a').accounts,
+        { ...account('dup', 50, 50), email: 'b@example.test' },
+      ],
+    }),
+  });
+  const cockpitState = await h2.handlers.get('accounts.refresh')();
+  assert.equal(cockpitState.accounts.find((x) => x.id === 'cockpit-only').unswitchableReason, 'not_in_orca');
+  assert.equal(cockpitState.accounts.find((x) => x.id === 'cpt-b').unswitchableReason, 'duplicate_orca');
+  assert.equal(cockpitState.unswitchableCount, 2);
+});
