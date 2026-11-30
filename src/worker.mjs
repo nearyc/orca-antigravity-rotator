@@ -20,7 +20,7 @@ function loadConfig() {
 
 const config = loadConfig();
 const positive = (value, fallback) => Number.isFinite(value) && value > 0 ? value : fallback;
-const POLL_SECONDS = Math.max(60, Math.min(3600, positive(config.native_refresh_seconds, 120)));
+const POLL_SECONDS = Math.max(60, Math.min(3600, positive(config.native_refresh_seconds, 60)));
 const COOLDOWN = positive(config.cooldown_seconds, 30) * 1000;
 const CIRCUIT_WINDOW = positive(config.circuit_breaker_window_seconds, 180) * 1000;
 const CIRCUIT_MAX = Math.ceil(positive(config.circuit_breaker_max_switches, 5));

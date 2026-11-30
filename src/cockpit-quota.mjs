@@ -9,8 +9,10 @@ const PLATFORM = 'antigravity';
 const MAX_FRAME = 256 * 1024;
 const MINUTE = 60_000;
 const RETRY_MS = 5 * MINUTE;
+const ACTIVE_REFRESH_MS = 55_000;
+const RESERVE_REFRESH_MS = 175_000;
 const REFRESH_TIMEOUT = 18_000;
-const REFRESH_INTERVAL = MINUTE;
+const REFRESH_INTERVAL = 50_000;
 const WINDOWS = [['gemini-5h', 300], ['gemini-weekly', 10080]];
 
 export class CockpitError extends Error {}
@@ -165,32 +167,42 @@ export function createCockpitSource({ discover = discoverCockpit, request = requ
         account.usage = usage?.buckets.length ? usage : null;
       }
     }
-    // Refresh at most one account per pass. Manual refresh bypasses cooldowns for the active account.
+    // Refresh up to 1 active account (60s cadence) and 1 due reserve account (180s cadence) per pass.
     if (refresh && (force || now() >= refreshBlockedUntil)) {
       const at = now();
       const { accounts: ranked } = rankAccounts({ accounts, activeAccountId }, at);
-      const due = force
-        ? ranked.filter((row) => row.active || !row.valid || at - row.updatedAt >= 240 * MINUTE)
-        : ranked.filter((row) => (!row.valid || at - row.updatedAt >= (row.active ? 5 : 240) * MINUTE) &&
-            (!lastAttempts.has(row.id) || at - lastAttempts.get(row.id) >= RETRY_MS));
-      due.sort((a, b) => Number(b.active) - Number(a.active) || (lastAttempts.get(a.id) ?? 0) - (lastAttempts.get(b.id) ?? 0));
-      if (due.length) {
-        const account = accounts.find(({ id }) => id === due[0].id);
-        lastAttempts.set(account.id, at);
+      const failureBlocked = (id) => !force && lastAttempts.has(id) && at - lastAttempts.get(id) < RETRY_MS;
+      const isDue = (row) => !failureBlocked(row.id) &&
+        (row.active
+          ? force || !row.valid || at - row.updatedAt >= ACTIVE_REFRESH_MS
+          : !row.valid || at - row.updatedAt >= RESERVE_REFRESH_MS);
+      const activeDue = ranked.find((row) => row.active && isDue(row));
+      const reserveDue = ranked
+        .filter((row) => !row.active && isDue(row))
+        .sort((a, b) => Number(a.valid) - Number(b.valid) || (a.updatedAt ?? 0) - (b.updatedAt ?? 0))[0];
+      const targets = [activeDue, reserveDue].filter(Boolean);
+      if (targets.length) {
         refreshBlockedUntil = at + REFRESH_INTERVAL;
-        try {
-          const updated = await quota(account.id, true, REFRESH_TIMEOUT);
-          // Cockpit timestamps have second precision. A refresh must not make an old snapshot eligible again.
-          const startedSecond = Math.floor(at / 1000) * 1000;
-          if (updated?.status !== 'ok' || updated.updatedAt < startedSecond ||
-            updated.updatedAt < (account.usage?.updatedAt ?? 0)) throw new Error();
-          failedRefreshes.delete(account.id);
-          account.usage = updated;
-        } catch {
-          failedRefreshes.set(account.id, at);
-          // Cockpit may still be completing a request after our socket timed out.
-          refreshBlockedUntil = at + 2 * MINUTE;
-          if (account.usage) account.usage = { ...account.usage, status: 'error' };
+        for (const row of targets) {
+          const account = accounts.find(({ id }) => id === row.id);
+          const attemptAt = now();
+          try {
+            const updated = await quota(account.id, true, REFRESH_TIMEOUT);
+            // Cockpit timestamps have second precision. A refresh must not make an old snapshot eligible again.
+            const startedSecond = Math.floor(attemptAt / 1000) * 1000;
+            if (updated?.status !== 'ok' || updated.updatedAt < startedSecond ||
+              updated.updatedAt < (account.usage?.updatedAt ?? 0)) throw new Error();
+            lastAttempts.delete(account.id);
+            failedRefreshes.delete(account.id);
+            account.usage = updated;
+          } catch {
+            lastAttempts.set(account.id, attemptAt);
+            failedRefreshes.set(account.id, attemptAt);
+            // Cockpit may still be completing a request after our socket timed out.
+            refreshBlockedUntil = attemptAt + 2 * MINUTE;
+            if (account.usage) account.usage = { ...account.usage, status: 'error' };
+            break;
+          }
         }
       }
     }

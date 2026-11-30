@@ -363,7 +363,7 @@
         : '账号额度模式';
     $('toggle-provider').textContent = inApiMode ? '切回账号模式' : '切至 API 模式';
     $('source-detail').textContent = cockpit
-      ? '来源：Cockpit 桌面版 · 后台每次最多刷新一个需更新的账号；点击「刷新」优先更新当前账号。仅与 Orca 唯一匹配的账号可切换。'
+      ? '来源：Cockpit 桌面版 · 当前账号每 60 秒刷新，备用账号每轮顺带刷新 1 个（约 180 秒周期）；仅与 Orca 唯一匹配的账号可切换。'
       : '来源：Orca · 只读取已保存的额度快照，不刷新备用账号。';
     $('sync').textContent = state.switching ? '正在切换账号…' : hasData
       ? `${state.error ? '上次成功同步' : '同步于'} ${stamp.format(state.syncedAt)} · 每 ${state.intervalSeconds} 秒检查`

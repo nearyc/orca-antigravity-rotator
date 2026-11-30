@@ -198,14 +198,14 @@ test('parsing separates empty data from unsupported or malformed replies', () =>
   assert.throws(() => parseAccountResult(roster('wrong')));
 });
 
-test('one 120-second timer, cached reads, masking and deduplication', async (t) => {
+test('one 60-second timer, cached reads, masking and deduplication', async (t) => {
   let complete;
   let reads = 0;
   const h = harness(t, { run: () => {
     reads++;
     return new Promise((resolve) => { complete = resolve; });
   } });
-  assert.equal(h.interval, 120_000);
+  assert.equal(h.interval, 60_000);
   assert.equal((await h.handlers.get('accounts.read')()).syncedAt, null);
   const pending = h.handlers.get('accounts.refresh')();
   const second = h.handlers.get('accounts.refresh')();
@@ -753,4 +753,44 @@ test('distinguishes cold-probe timeout, retries automatically, and explains rout
   assert.equal(cockpitState.accounts.find((x) => x.id === 'cockpit-only').unswitchableReason, 'not_in_orca');
   assert.equal(cockpitState.accounts.find((x) => x.id === 'cpt-b').unswitchableReason, 'duplicate_orca');
   assert.equal(cockpitState.unswitchableCount, 2);
+});
+
+test('Cockpit refreshes active account every 60s and rotates one due reserve account at 180s cadence', async () => {
+  let at = NOW;
+  const writes = [];
+  const seen = new Map([
+    ['a', cockpitQuota('a', { at: NOW - 60_000, five: 80 })],
+    ['b', cockpitQuota('b', { at: NOW - 180_000, five: 70 })],
+    ['c', cockpitQuota('c', { at: NOW - 180_000, five: 60 })],
+  ]);
+  const read = createCockpitSource({
+    now: () => at,
+    discover: async () => ({}),
+    request: async (_server, cmd) => {
+      if (cmd.operation === 'list') return ['a', 'b', 'c'].map((id) => ({ id, email: `${id}@example.test` }));
+      if (!cmd.refresh) return seen.get(cmd.accountId);
+      writes.push(`${at - NOW}:${cmd.accountId}`);
+      const fresh = cockpitQuota(cmd.accountId, { at, five: 75 });
+      seen.set(cmd.accountId, fresh);
+      return fresh;
+    },
+  });
+  await read({ activeEmail: 'a@example.test', refresh: true });
+  // Pass 1 (t=0): active 'a' (60s old) + oldest reserve 'b' (180s old) refresh; 'c' waits for next pass.
+  assert.deepEqual(writes, ['0:a', '0:b']);
+
+  at += 60_000;
+  await read({ activeEmail: 'a@example.test', refresh: true });
+  // Pass 2 (t=60s): 'a' refreshes again + 'c' (now 240s old) refreshes; 'b' (60s old) is skipped.
+  assert.deepEqual(writes, ['0:a', '0:b', '60000:a', '60000:c']);
+
+  at += 60_000;
+  await read({ activeEmail: 'a@example.test', refresh: true });
+  // Pass 3 (t=120s): only 'a' refreshes; 'b' (120s) and 'c' (60s) are both under 180s.
+  assert.deepEqual(writes, ['0:a', '0:b', '60000:a', '60000:c', '120000:a']);
+
+  at += 60_000;
+  await read({ activeEmail: 'a@example.test', refresh: true });
+  // Pass 4 (t=180s): 'a' refreshes + 'b' (180s old) is due again.
+  assert.deepEqual(writes, ['0:a', '0:b', '60000:a', '60000:c', '120000:a', '180000:a', '180000:b']);
 });
