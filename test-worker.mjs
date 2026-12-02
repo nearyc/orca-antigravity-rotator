@@ -112,13 +112,17 @@ const roster = (activeAccountId = 'a', short = 5, week = 75) => ({
   activeAccountId, chatUsesAgy: true,
 });
 
-function harness(t, { run, readCockpit, now = () => NOW, prefs = { pool: 'gemini', auto: true }, initialSettings = { model: 'Gemini 4 Hydrogen (High)', trustedWorkspaces: ['G:\\work'] } } = {}) {
+function harness(t, { run, readCockpit, now = () => NOW, prefs = { pool: 'gemini', auto: true }, initialHistory = [], initialSettings = { model: 'Gemini 4 Hydrogen (High)', trustedWorkspaces: ['G:\\work'] } } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'orca-rotator-test-'));
   const settingsPath = join(dir, 'settings.json');
   if (initialSettings !== null) {
     writeFileSync(settingsPath, `${JSON.stringify(initialSettings, null, 2)}\n`, 'utf8');
   }
   t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new Map([
+    ['account-panel-preferences', prefs],
+    ['account-switch-history', initialHistory],
+  ]);
   const handlers = new Map();
   const calls = [];
   const posts = [];
@@ -129,7 +133,7 @@ function harness(t, { run, readCockpit, now = () => NOW, prefs = { pool: 'gemini
   const subscription = () => ({ dispose() {} });
   const worker = createWorker({
     commands: { register: subscription }, events: { on: subscription },
-    storage: { get: async () => prefs, set: async () => {} },
+    storage: { get: async (key) => store.get(key), set: async (key, value) => { store.set(key, value); } },
     panels: {
       handle: (name, fn) => { handlers.set(name, fn); return subscription(); },
       post: (_name, state) => posts.push(state),
@@ -142,7 +146,7 @@ function harness(t, { run, readCockpit, now = () => NOW, prefs = { pool: 'gemini
     cancel: (id) => { assert.equal(id, 42); cleared = true; },
   });
   t.after(worker.dispose);
-  return { handlers, calls, posts, log, tick, interval, worker, settingsPath, isCleared: () => cleared };
+  return { handlers, calls, posts, log, store, tick, interval, worker, settingsPath, isCleared: () => cleared };
 }
 
 test('Windows replaces a .cmd override with the matching exe and searches the Windows PATH', () => {
@@ -173,7 +177,11 @@ test('only Gemini buckets affect the exact low threshold and composite ranking',
   assert.equal(result.alternative.id, 'c');
   assert.equal(rankAccounts(roster('a', 10), NOW).current.low, false);
   assert.equal(rankAccounts(roster('a', 9), NOW).current.low, true);
-  assert.equal(rankAccounts(roster('a', 99, 9), NOW).current.low, true);
+  assert.equal(rankAccounts(roster('a', 99, 9), NOW).current.low, false);
+  assert.equal(rankAccounts(roster('a', 99, 1), NOW).current.low, false);
+  const weeklyZero = rankAccounts(roster('a', 99, 0), NOW).current;
+  assert.equal(weeklyZero.low, true);
+  assert.equal(weeklyZero.lowReason, 'weekly');
   assert.ok(scoreQuota(81, 37, NOW + HOUR, NOW) > scoreQuota(81, 37, NOW + 100 * HOUR, NOW));
   assert.ok(scoreQuota(80, 10, null, NOW) < scoreQuota(80, 20, null, NOW) / 2);
   assert.equal(scoreQuota(0, 100, NOW + HOUR, NOW), 0);
@@ -285,8 +293,8 @@ test('low-quota rotation runs on a poll below 10%, not at 10%, and confirms the 
 });
 
 for (const source of ['orca', 'cockpit']) {
-  test(`${source}: periodic rotation waits 30 minutes, skips ties, and restarts after a confirmed switch`, async (t) => {
-    const period = 30 * 60_000;
+  test(`${source}: periodic rotation waits 60 minutes, skips ties, and restarts after a confirmed switch`, async (t) => {
+    const period = 60 * 60_000;
     let at = NOW;
     let active = 'a';
     let remaining = { a: 40, b: 40 };
@@ -308,7 +316,8 @@ for (const source of ['orca', 'cockpit']) {
     });
     const initial = await h.handlers.get('accounts.refresh')();
     assert.equal(initial.lowQuota, 10);
-    assert.equal(initial.upgradeMinutes, 30);
+    assert.equal(initial.weeklyLow, 1);
+    assert.equal(initial.upgradeMinutes, 60);
 
     remaining.b = 80;
     at = NOW + period - 1;
@@ -846,4 +855,90 @@ test('recovery removes modelProvider before account select, rolls back on select
   assert.equal(recovered.providerMode, 'account');
   assert.equal(recovered.autoFallbackActive, false);
   assert.equal(recovered.accounts.find((x) => x.active).id, 'b');
+});
+
+test('switchNext switches to alternative candidate even when current has highest score, and toggleSkip excludes from rotation', async (t) => {
+  let at = NOW;
+  let active = 'a';
+  const writes = [];
+  const buildAccounts = () => [account('a', 95, 90, at), account('b', 80, 70, at), account('c', 60, 70, at)];
+  const h = harness(t, {
+    now: () => at,
+    prefs: { pool: 'gemini', auto: true, apiFallback: true },
+    run: async (args) => {
+      if (args[1] === 'select') {
+        active = args[5];
+        writes.push(active);
+      }
+      return {
+        accounts: buildAccounts(),
+        activeAccountId: active,
+        chatUsesAgy: true,
+        currentAccount: { identityKnown: true, email: `${active}@example.test` },
+      };
+    },
+  });
+
+  const initial = await h.handlers.get('accounts.refresh')();
+  assert.equal(initial.recommendedId, null);
+  assert.equal(initial.nextId, 'b');
+  assert.equal(initial.poolSummary.eligibleCount, 3);
+  assert.equal(initial.poolSummary.usableCount, 3);
+
+  // Skip 'b' from rotation -> nextId falls back to 'c', eligibleCount becomes 2, explicit select still works.
+  const skipped = await h.handlers.get('accounts.toggleSkip')({ id: 'b' });
+  assert.deepEqual(skipped, { success: true, excluded: true });
+  const afterSkip = await h.handlers.get('accounts.read')();
+  assert.equal(afterSkip.nextId, 'c');
+  assert.equal(afterSkip.poolSummary.eligibleCount, 2);
+  assert.equal(afterSkip.accounts.find((x) => x.id === 'b').excluded, true);
+
+  // switchNext picks 'c' (non-skipped alternative) despite 'a' having the highest score.
+  const nextRes = await h.handlers.get('accounts.switchNext')();
+  assert.equal(nextRes.success, true);
+  assert.deepEqual(writes, ['c']);
+
+  const afterSwitch = await h.handlers.get('accounts.read')();
+  assert.equal(afterSwitch.switchHistory.length, 1);
+  assert.equal(afterSwitch.switchHistory[0].kind, 'manual');
+  assert.equal(afterSwitch.switchHistory[0].fromLabel, 'a@example.test');
+  assert.equal(afterSwitch.switchHistory[0].toLabel, 'c@example.test');
+
+  // Toggle skip off for 'b' and confirm masking hides emails in switchHistory and poolSummary.
+  at += 31_000;
+  await h.handlers.get('accounts.toggleSkip')({ id: 'b' });
+  await h.handlers.get('preferences.set')({ masked: true });
+  const maskedState = await h.handlers.get('accounts.read')();
+  assert.doesNotMatch(JSON.stringify(maskedState), /@example\.test/);
+
+  const cleared = await h.handlers.get('history.clear')();
+  assert.equal(cleared.success, true);
+  assert.deepEqual((await h.handlers.get('accounts.read')()).switchHistory, []);
+});
+
+test('poolSummary tracks fastest recovery countdown and adc-auth sets routeStatus to adc-auth', async (t) => {
+  const at = NOW;
+  const lowA = account('a', 0, 50, at);
+  lowA.usage.buckets[0].resetsAt = at + 40 * 60_000;
+  const lowB = account('b', 5, 0, at);
+  lowB.usage.buckets[0].resetsAt = at + 2 * HOUR;
+  lowB.usage.buckets[1].resetsAt = at + 15 * 60_000;
+  const ranked = rankAccounts({ accounts: [lowA, lowB], activeAccountId: 'a', chatUsesAgy: true }, at);
+  assert.equal(ranked.nextRecovery?.id, 'b');
+  assert.equal(ranked.nextRecovery?.at, at + 15 * 60_000);
+
+  const h = harness(t, {
+    now: () => at,
+    run: async () => ({
+      accounts: [lowA, lowB],
+      activeAccountId: 'a',
+      chatUsesAgy: false,
+      agyAdcAuth: true,
+      currentAccount: { identityKnown: true, email: 'a@example.test' },
+    }),
+  });
+  const state = await h.handlers.get('accounts.refresh')();
+  assert.equal(state.routeStatus, 'adc-auth');
+  assert.equal(state.poolSummary.nextRecoveryAt, at + 15 * 60_000);
+  assert.match(state.policy, /ADC/);
 });

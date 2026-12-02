@@ -1,11 +1,13 @@
-export const LOW_QUOTA = 10;
-export const UPGRADE_INTERVAL_MINUTES = 30;
-const UPGRADE_INTERVAL_MS = UPGRADE_INTERVAL_MINUTES * 60_000;
+export const FIVE_HOUR_LOW = 10;
+export const WEEKLY_LOW = 1;
+export const LOW_QUOTA = FIVE_HOUR_LOW;
+export const UPGRADE_INTERVAL_MINUTES = 60;
 
-export function chooseAutomaticTarget({ current, alternative }, activeSince, now) {
+export function chooseAutomaticTarget({ current, alternative }, activeSince, now, upgradeMinutes = UPGRADE_INTERVAL_MINUTES) {
   if (!current?.valid || !alternative) return null;
   if (current.low) return alternative;
-  return activeSince !== null && now - activeSince >= UPGRADE_INTERVAL_MS && alternative.score > current.score
+  const upgradeMs = upgradeMinutes * 60_000;
+  return activeSince !== null && now - activeSince >= upgradeMs && alternative.score > current.score
     ? alternative : null;
 }
 export const ACTIVE_MAX_AGE = 10 * 60_000;
@@ -30,7 +32,22 @@ export function scoreQuota(fiveHour, weekly, resetsAt, now) {
   return (fiveHour / 100) * Math.max(0.35, Math.min(1.15, factor)) * Math.min(1, weekly / 20);
 }
 
-export function rankAccounts(result, now) {
+function nextWindowReset(account, fiveHourLow, weeklyLow, now) {
+  const candidates = [];
+  if (account.fiveHour && (!account.fiveHour.valid || account.fiveHour.remaining < fiveHourLow)) {
+    if (Number.isFinite(account.fiveHour.resetsAt) && account.fiveHour.resetsAt > now) {
+      candidates.push(account.fiveHour.resetsAt);
+    }
+  }
+  if (account.weekly && (!account.weekly.valid || account.weekly.remaining < weeklyLow)) {
+    if (Number.isFinite(account.weekly.resetsAt) && account.weekly.resetsAt > now) {
+      candidates.push(account.weekly.resetsAt);
+    }
+  }
+  return candidates.length ? Math.min(...candidates) : null;
+}
+
+export function rankAccounts(result, now, { fiveHourLow = FIVE_HOUR_LOW, weeklyLow = WEEKLY_LOW, excludedKeys } = {}) {
   const accounts = result.accounts.map(({ id, email, usage, switchable = true }, index) => {
     const active = id === result.activeAccountId;
     const updatedAt = Number.isFinite(usage?.updatedAt) && usage.updatedAt > 0 ? usage.updatedAt : null;
@@ -40,20 +57,34 @@ export function rankAccounts(result, now) {
     const fiveHour = readWindow(buckets, 300, now, fresh);
     const weekly = readWindow(buckets, 10080, now, fresh);
     const valid = !!(fiveHour?.valid && weekly?.valid);
-    const low = valid && Math.min(fiveHour.remaining, weekly.remaining) < LOW_QUOTA;
+    const low = valid && (fiveHour.remaining < fiveHourLow || weekly.remaining < weeklyLow);
+    const lowReason = !valid ? null : fiveHour.remaining < fiveHourLow ? 'five_hour' : weekly.remaining < weeklyLow ? 'weekly' : null;
     const score = valid ? scoreQuota(fiveHour.remaining, weekly.remaining, weekly.resetsAt, now) : null;
-    return { id, email, index, active, updatedAt, fiveHour, weekly, valid, low, score, switchable };
+    const normalized = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const excluded = Boolean(excludedKeys && (excludedKeys.has(id) || (normalized && excludedKeys.has(normalized))));
+    return { id, email, index, active, updatedAt, fiveHour, weekly, valid, low, lowReason, score, switchable, excluded };
   });
-  const usable = accounts.filter((account) => account.active || account.switchable);
+  const usable = accounts.filter((account) => !account.excluded && (account.active || account.switchable));
   const allLow = usable.length > 0 && usable.every((account) => account.valid && account.low);
   const ranked = usable.filter((account) => account.valid && !account.low).sort((a, b) =>
     b.score - a.score || b.fiveHour.remaining - a.fiveHour.remaining ||
     (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  let nextRecovery = null;
+  for (const account of usable) {
+    if (!account.low && account.valid) continue;
+    const at = nextWindowReset(account, fiveHourLow, weeklyLow, now);
+    if (at !== null && (!nextRecovery || at < nextRecovery.at)) {
+      nextRecovery = { id: account.id, email: account.email, index: account.index, at };
+    }
+  }
   return {
     accounts,
     current: accounts.find((account) => account.active) ?? null,
     best: ranked[0] ?? null,
     alternative: ranked.find((account) => !account.active) ?? null,
     allLow,
+    eligibleCount: ranked.length,
+    usableCount: usable.length,
+    nextRecovery,
   };
 }
