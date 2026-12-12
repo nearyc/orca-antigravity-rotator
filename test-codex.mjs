@@ -534,3 +534,80 @@ test('dual-platform worker updates both agy-status and codex-status independentl
   assert.ok(statusIds.has('agy-status'));
   assert.ok(statusIds.has('codex-status'));
 });
+
+test('Codex custom-provider auto-selects single provider, avoids pausing when unconfigured, and activates immediately once armed', async (t) => {
+  let at = NOW;
+  let active = 'a';
+  const runCodex = async (args) => {
+    if (args[1] === 'select') {
+      active = args[5];
+      return {
+        accounts: [codexAccountRow('a', 'a@example.test'), codexAccountRow('b', 'b@example.test')],
+        activeAccountId: active,
+        activeAccountIdsByRuntime: { host: active, wsl: {} },
+      };
+    }
+    return {
+      codex: {
+        accounts: [codexAccountRow('a', 'a@example.test'), codexAccountRow('b', 'b@example.test')],
+        activeAccountId: active,
+        activeAccountIdsByRuntime: { host: active, wsl: {} },
+        systemDefault: { hasAuth: false, authKind: 'none' },
+      },
+      rateLimits: {
+        codex: codexRateLimit(96, 10, { updatedAt: at }),
+        inactiveCodexAccounts: [{ accountId: 'b', rateLimits: codexRateLimit(98, 10, { updatedAt: at }) }],
+      },
+    };
+  };
+
+  // Case 1: two providers in config.toml and none picked yet -> must NOT trip paused during allLow poll.
+  const twoProvidersToml = [
+    'model = "gpt-6.3-astra"',
+    'model_provider = "openai"',
+    '',
+    '[model_providers.gw_a]',
+    'name = "GW A"',
+    'base_url = "https://a.test/v1"',
+    'requires_openai_auth = false',
+    'env_key = "COMPANY_CODEX_API_KEY"',
+    '',
+    '[model_providers.gw_b]',
+    'name = "GW B"',
+    'base_url = "https://b.test/v1"',
+    'requires_openai_auth = false',
+    'env_key = "COMPANY_CODEX_API_KEY"',
+    '',
+  ].join('\n');
+  const hUnconfigured = codexHarness(t, {
+    now: () => at,
+    runCodex,
+    initialCodexToml: twoProvidersToml,
+    codexPrefs: { auto: true, automationMode: 'plugin', source: 'orca', fallbackMode: 'custom-provider', fallbackProvider: '', apiFallback: true },
+  });
+  await hUnconfigured.handlers.get('codex.refresh')();
+  await hUnconfigured.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const stUnconfigured = await hUnconfigured.handlers.get('codex.read')();
+  assert.equal(stUnconfigured.paused, false);
+  assert.equal(stUnconfigured.providerMode, 'account');
+  assert.match(stUnconfigured.policy, /选定自定义保底 Provider/);
+
+  // Selecting gw_a immediately saves AND enters API fallback without waiting for next timer tick.
+  await hUnconfigured.handlers.get('codex.preferencesSet')({ fallbackProvider: 'gw_a' });
+  const stAfterPick = await hUnconfigured.handlers.get('codex.read')();
+  assert.equal(stAfterPick.fallbackProvider, 'gw_a');
+  assert.equal(stAfterPick.providerMode, 'api');
+  assert.equal(stAfterPick.autoFallbackActive, true);
+  assert.equal(readCodexConfigState(hUnconfigured.codexConfigPath).modelProvider, 'gw_a');
+
+  // Case 2: single provider in config.toml -> switching fallbackMode to custom-provider auto-fills it.
+  const hSingle = codexHarness(t, {
+    now: () => at,
+    runCodex,
+    codexPrefs: { auto: true, automationMode: 'plugin', source: 'orca', fallbackMode: 'off', fallbackProvider: '', apiFallback: false },
+  });
+  await hSingle.handlers.get('codex.preferencesSet')({ fallbackMode: 'custom-provider' });
+  const stAutoFilled = await hSingle.handlers.get('codex.read')();
+  assert.equal(stAutoFilled.fallbackProvider, 'company_fallback');
+});

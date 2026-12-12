@@ -255,6 +255,16 @@ export function createCodexController(orca, {
     return items;
   }
 
+  function isFallbackReady() {
+    if (prefs.fallbackMode === 'custom-provider') {
+      return Boolean(prefs.fallbackProvider && configState.customProviders.some((p) => p.id === prefs.fallbackProvider));
+    }
+    if (prefs.fallbackMode === 'system-default-api') {
+      return Boolean(raw?.systemDefaultApiKey);
+    }
+    return false;
+  }
+
   function snapshot() {
     const at = now();
     const ranked = raw
@@ -307,9 +317,19 @@ export function createCodexController(orca, {
     else if (!current?.valid) policy = current?.monthlyOnly ? '当前为月度额度账号，暂不参与双窗口自动轮换' : '等待当前账号的有效双窗口额度';
     else if (limit) policy = limit;
     else if (current.low && !alternative) {
-      policy = prefs.apiFallback && prefs.fallbackMode !== 'off'
-        ? (allLow ? `所有可用账号额度均低于阈值（5h < ${FIVE_HOUR_THRESHOLD}% 或周 < ${WEEKLY_THRESHOLD}%），等待切 API 保底` : '当前额度低，但仍有账号额度未知或过期，暂不切 API 保底')
-        : '当前额度低，暂无可切换且额度充足的备用账号';
+      if (prefs.apiFallback && prefs.fallbackMode !== 'off') {
+        if (!allLow) {
+          policy = '当前额度低，但仍有账号额度未知或过期，暂不切 API 保底';
+        } else if (!isFallbackReady()) {
+          policy = prefs.fallbackMode === 'custom-provider'
+            ? '所有可用账号已低于阈值，请先在上方选定自定义保底 Provider'
+            : '所有可用账号已低于阈值，但 System Default 当前不是 API Key 登录';
+        } else {
+          policy = `所有可用账号额度均低于阈值（5h < ${FIVE_HOUR_THRESHOLD}% 或周 < ${WEEKLY_THRESHOLD}%），等待切 API 保底`;
+        }
+      } else {
+        policy = '当前额度低，暂无可切换且额度充足的备用账号';
+      }
     } else if (chooseAutomaticTarget({ current, alternative }, activeSince, at, UPGRADE_MINUTES)) {
       policy = '已找到符合轮换条件的账号，等待下一次自动检查';
     } else {
@@ -340,6 +360,7 @@ export function createCodexController(orca, {
       refreshPolicy: refreshPolicyText(),
       error,
       switching,
+      paused,
       auto: prefs.auto,
       automationMode: prefs.automationMode,
       masked: prefs.masked,
@@ -818,7 +839,7 @@ export function createCodexController(orca, {
       const target = chooseAutomaticTarget(ranked, activeSince, at, UPGRADE_MINUTES);
       if (target) {
         await select(target.id, true, { reason: describeAutoReason(ranked, target) });
-      } else if (prefs.apiFallback && prefs.fallbackMode !== 'off' && ranked.allLow) {
+      } else if (prefs.apiFallback && prefs.fallbackMode !== 'off' && ranked.allLow && isFallbackReady()) {
         await switchToApiMode(true);
       }
     }).then(snapshot);
@@ -927,6 +948,12 @@ export function createCodexController(orca, {
     if (typeof input?.fallbackProvider === 'string') next.fallbackProvider = cleanText(input.fallbackProvider);
     if (typeof input?.fallbackModel === 'string') next.fallbackModel = cleanText(input.fallbackModel);
     if (typeof input?.apiFallback === 'boolean') next.apiFallback = input.apiFallback;
+    if (next.fallbackMode === 'custom-provider' && !next.fallbackProvider) {
+      configState = readCodexConfigState(codexConfigPath);
+      if (configState.customProviders.length === 1) {
+        next.fallbackProvider = configState.customProviders[0].id;
+      }
+    }
 
     const changeSource = (input?.source === 'orca' || input?.source === 'cockpit') && input.source !== prefs.source;
     if (changeSource) {
@@ -934,10 +961,16 @@ export function createCodexController(orca, {
       next.source = input.source;
       next.auto = false;
     }
+    const shouldResume = input?.resume === true;
+    const clearPause = shouldResume || !next.auto || !prefs.auto ||
+      input?.fallbackProvider !== undefined || input?.fallbackMode !== undefined || input?.apiFallback === true;
+    const fallbackJustArmed = !changeSource && next.auto && next.automationMode === 'plugin' &&
+      next.apiFallback && next.fallbackMode !== 'off' &&
+      (input?.fallbackProvider !== undefined || input?.apiFallback === true || input?.fallbackMode !== undefined);
     saving = true;
     try {
       await orca.storage.set(PREF_KEY, next);
-      if (!next.auto || !prefs.auto) paused = false;
+      if (clearPause) paused = false;
       if (next.auto && !prefs.auto) activeSince = raw?.activeAccountId ? now() : null;
       prefs = next;
       if (changeSource) {
@@ -952,6 +985,7 @@ export function createCodexController(orca, {
       return refusal('无法保存 Codex 面板偏好。');
     } finally { saving = false; }
     if (changeSource && !disposed) await refresh(false, false);
+    else if ((shouldResume || (fallbackJustArmed && isFallbackReady())) && !disposed) await refresh(true, false);
     return { success: true };
   }
 

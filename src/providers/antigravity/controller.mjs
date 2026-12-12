@@ -207,7 +207,7 @@ export function createAntigravityController(orca, {
         : best.active ? '当前账号评分最高，无需立即切换。' : null);
     const selectedAccountId = raw?.selectedAccountId ?? null;
     return {
-      revision, syncedAt, error, switching, auto: prefs.auto, masked: prefs.masked,
+      revision, syncedAt, error, switching, paused, auto: prefs.auto, masked: prefs.masked,
       source: prefs.source, apiFallback: prefs.apiFallback,
       autoFallbackActive,
       providerMode: providerState.mode, providerError: providerState.error, allLow,
@@ -714,10 +714,11 @@ export function createAntigravityController(orca, {
       next.source = input.source;
       next.auto = false;
     }
+    const shouldResume = input?.resume === true;
     saving = true;
     try {
       await orca.storage.set(PREF_KEY, next);
-      if (!next.auto || !prefs.auto) paused = false;
+      if (shouldResume || !next.auto || !prefs.auto) paused = false;
       if (next.auto && !prefs.auto) activeSince = raw?.activeAccountId ? now() : null;
       prefs = next;
       if (changeSource) {
@@ -734,6 +735,7 @@ export function createAntigravityController(orca, {
       return refusal('无法保存面板偏好。');
     } finally { saving = false; }
     if (changeSource && !disposed) await refresh(false, false);
+    else if (shouldResume && !disposed) await refresh(true, false);
     return { success: true };
   }
 
