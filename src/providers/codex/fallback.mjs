@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { OrcaFailure } from '../../clients/orca-cli.mjs';
@@ -6,6 +6,15 @@ import { cleanText } from '../../core/switch-history.mjs';
 
 export function defaultCodexConfigPath(home = homedir()) {
   return join(home, '.codex', 'config.toml');
+}
+
+export function codexAuthPaths(configPath = defaultCodexConfigPath()) {
+  const dir = dirname(configPath);
+  return {
+    authPath: join(dir, 'auth.json'),
+    fallbackAuthPath: join(dir, 'auth.api-fallback.json'),
+    backupAuthPath: join(dir, 'auth.json.rotator-backup'),
+  };
 }
 
 function unquoteTomlString(raw) {
@@ -91,6 +100,7 @@ export function parseCodexTomlSummary(rawText) {
   let currentProvider = null;
   let multiline = null;
   let modelProvider = null;
+  let openaiBaseUrl = null;
   let model = null;
   const customProviders = new Map();
 
@@ -118,6 +128,7 @@ export function parseCodexTomlSummary(rawText) {
     if (!assign) continue;
     if (inPreamble) {
       if (assign.key === 'model_provider') modelProvider = unquoteTomlString(assign.value);
+      else if (assign.key === 'openai_base_url') openaiBaseUrl = unquoteTomlString(assign.value);
       else if (assign.key === 'model') model = unquoteTomlString(assign.value);
     } else if (currentProvider) {
       const entry = customProviders.get(currentProvider);
@@ -130,26 +141,82 @@ export function parseCodexTomlSummary(rawText) {
       }
     }
   }
-  return { modelProvider, model, customProviders: [...customProviders.values()] };
+  return { modelProvider, openaiBaseUrl, model, customProviders: [...customProviders.values()] };
+}
+
+function inspectAuthFileMode(filePath) {
+  let text;
+  try {
+    text = readFileSync(filePath, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { mode: 'missing', hasApiKey: false };
+    return { mode: 'corrupt', hasApiKey: false };
+  }
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { mode: 'corrupt', hasApiKey: false };
+    }
+    const rawMode = typeof parsed.auth_mode === 'string' ? parsed.auth_mode.trim().toLowerCase() : '';
+    const hasApiKey = typeof parsed.OPENAI_API_KEY === 'string' && parsed.OPENAI_API_KEY.trim().length > 0;
+    if (rawMode === 'apikey' || rawMode === 'api_key' || rawMode === 'api-key' || (!rawMode && hasApiKey && !parsed.tokens)) {
+      return { mode: 'apikey', hasApiKey };
+    }
+    if (rawMode === 'chatgpt' || parsed.tokens) {
+      return { mode: 'chatgpt', hasApiKey };
+    }
+    return { mode: 'other', hasApiKey };
+  } catch {
+    return { mode: 'corrupt', hasApiKey: false };
+  }
 }
 
 export function readCodexConfigState(configPath = defaultCodexConfigPath()) {
+  const { authPath, fallbackAuthPath, backupAuthPath } = codexAuthPaths(configPath);
+  const currentAuth = inspectAuthFileMode(authPath);
+  const fallbackAuth = inspectAuthFileMode(fallbackAuthPath);
+  const authMeta = {
+    currentAuthMode: currentAuth.mode,
+    fallbackAuthReady: fallbackAuth.mode === 'apikey' && fallbackAuth.hasApiKey,
+    authBackupPresent: existsSync(backupAuthPath),
+  };
+
   let rawText;
   try {
     rawText = readFileSync(configPath, 'utf8');
   } catch (error) {
     if (error?.code === 'ENOENT') {
-      return { exists: false, rawText: '', modelProvider: null, model: null, customProviders: [], error: null };
+      return {
+        exists: false,
+        rawText: '',
+        modelProvider: null,
+        openaiBaseUrl: null,
+        model: null,
+        customProviders: [],
+        ...authMeta,
+        error: null,
+      };
     }
-    return { exists: false, rawText: '', modelProvider: null, model: null, customProviders: [], error: '无法读取 ~/.codex/config.toml。' };
+    return {
+      exists: false,
+      rawText: '',
+      modelProvider: null,
+      openaiBaseUrl: null,
+      model: null,
+      customProviders: [],
+      ...authMeta,
+      error: '无法读取 ~/.codex/config.toml。',
+    };
   }
   const summary = parseCodexTomlSummary(rawText);
-  return { exists: true, rawText, ...summary, error: null };
+  return { exists: true, rawText, ...summary, ...authMeta, error: null };
 }
 
 function tomlQuote(value) {
   return JSON.stringify(String(value));
 }
+
+const PATCHABLE_PREAMBLE_KEYS = new Set(['model_provider', 'openai_base_url', 'model']);
 
 export function patchCodexConfigPreamble(rawText, patch) {
   const eol = rawText.includes('\r\n') ? '\r\n' : '\n';
@@ -172,7 +239,7 @@ export function patchCodexConfigPreamble(rawText, patch) {
       break;
     }
     const assign = parseAssignment(line);
-    if (assign && (assign.key === 'model_provider' || assign.key === 'model')) {
+    if (assign && PATCHABLE_PREAMBLE_KEYS.has(assign.key)) {
       keyIndices.set(assign.key, idx);
     }
   }
@@ -205,31 +272,173 @@ export function patchCodexConfigPreamble(rawText, patch) {
   return result.length ? `${result.join(eol)}${eol}` : '';
 }
 
-export function writeCodexConfigAtomically(configPath, content) {
-  const dir = dirname(configPath);
-  const tmpPath = join(dir, `.config.toml.rotator-${process.pid}-${Date.now()}.tmp`);
+function writeFileAtomically(filePath, content, label, mode = 0o600) {
+  const dir = dirname(filePath);
+  const tmpPath = join(dir, `.rotator-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.tmp`);
   try {
     mkdirSync(dir, { recursive: true });
-    writeFileSync(tmpPath, content, 'utf8');
-    renameSync(tmpPath, configPath);
+    writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
+    renameSync(tmpPath, filePath);
   } catch {
     try { unlinkSync(tmpPath); } catch { /* Best-effort cleanup. */ }
-    throw new OrcaFailure('无法原子写入 ~/.codex/config.toml。');
+    throw new OrcaFailure(`无法原子写入 ${label}。`);
   }
+}
+
+export function writeCodexConfigAtomically(configPath, content) {
+  writeFileAtomically(configPath, content, '~/.codex/config.toml');
 }
 
 export function sanitizeFallbackOrigin(value) {
   if (!value || typeof value !== 'object') return null;
-  const appliedProvider = cleanText(value.appliedProvider);
-  if (!appliedProvider) return null;
+  const kind = value.kind === 'openai-relay' ? 'openai-relay' : 'custom-provider';
+  const appliedProvider = cleanText(value.appliedProvider) || (kind === 'openai-relay' ? 'openai' : '');
+  const appliedBaseUrl = cleanText(value.appliedBaseUrl) || null;
+  if (kind === 'openai-relay' && !appliedBaseUrl) return null;
+  if (kind === 'custom-provider' && !appliedProvider) return null;
   return {
+    kind,
     originalProvider: cleanText(value.originalProvider) || null,
+    originalBaseUrl: cleanText(value.originalBaseUrl) || null,
     originalModel: cleanText(value.originalModel) || null,
     appliedProvider,
+    appliedBaseUrl,
     appliedModel: cleanText(value.appliedModel) || null,
+    hadOriginalAuth: value.hadOriginalAuth !== false,
     appliedAt: Number.isFinite(value.appliedAt) ? value.appliedAt : null,
     previousAccountId: cleanText(value.previousAccountId) || null,
   };
+}
+
+export function validateRelayBaseUrl(rawUrl) {
+  const cleaned = cleanText(rawUrl);
+  if (!cleaned) return null;
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return cleaned;
+  } catch {
+    return null;
+  }
+}
+
+export function applyOpenAiRelayFallback(configPath, {
+  fallbackBaseUrl,
+  fallbackModel = null,
+  savedOrigin = null,
+  previousAccountId = null,
+  now = Date.now,
+}) {
+  const baseUrl = validateRelayBaseUrl(fallbackBaseUrl);
+  if (!baseUrl) {
+    throw new OrcaFailure('请先配置有效的 API 网关地址（以 http:// 或 https:// 开头）。');
+  }
+  const { authPath, fallbackAuthPath, backupAuthPath } = codexAuthPaths(configPath);
+  let fallbackAuthPayload;
+  try {
+    const parsed = JSON.parse(readFileSync(fallbackAuthPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+      typeof parsed.OPENAI_API_KEY !== 'string' || !parsed.OPENAI_API_KEY.trim()) {
+      throw new Error('invalid');
+    }
+    fallbackAuthPayload = `${JSON.stringify({ ...parsed, auth_mode: 'apikey' }, null, 2)}\n`;
+  } catch {
+    throw new OrcaFailure('请先在 ~/.codex/auth.api-fallback.json 中配置 {"auth_mode":"apikey","OPENAI_API_KEY":"..."}。');
+  }
+
+  const state = readCodexConfigState(configPath);
+  if (state.error) throw new OrcaFailure(state.error);
+
+  // Back up the original OAuth auth.json once; never clobber an existing backup during crash recovery/retries.
+  let hadOriginalAuth = savedOrigin?.hadOriginalAuth ?? true;
+  let createdBackupNow = false;
+  if (!existsSync(backupAuthPath)) {
+    if (existsSync(authPath)) {
+      let currentAuthRaw;
+      try {
+        currentAuthRaw = readFileSync(authPath, 'utf8');
+      } catch {
+        throw new OrcaFailure('无法读取现有 ~/.codex/auth.json 以创建备份。');
+      }
+      writeFileAtomically(backupAuthPath, currentAuthRaw, '~/.codex/auth.json.rotator-backup');
+      hadOriginalAuth = true;
+      createdBackupNow = true;
+    } else {
+      hadOriginalAuth = false;
+    }
+  }
+
+  writeFileAtomically(authPath, fallbackAuthPayload, '~/.codex/auth.json');
+
+  const modelName = cleanText(fallbackModel) || null;
+  const existingOrigin = sanitizeFallbackOrigin(savedOrigin);
+  const origin = existingOrigin?.kind === 'openai-relay'
+    ? existingOrigin
+    : {
+        kind: 'openai-relay',
+        originalProvider: state.modelProvider,
+        originalBaseUrl: state.openaiBaseUrl,
+        originalModel: state.model,
+        appliedProvider: 'openai',
+        appliedBaseUrl: baseUrl,
+        appliedModel: modelName,
+        hadOriginalAuth,
+        appliedAt: now(),
+        previousAccountId: cleanText(previousAccountId) || null,
+      };
+
+  const patch = { model_provider: 'openai', openai_base_url: baseUrl };
+  if (modelName) patch.model = modelName;
+  const nextText = patchCodexConfigPreamble(state.rawText, patch);
+  try {
+    writeCodexConfigAtomically(configPath, nextText);
+  } catch (err) {
+    // Roll back auth.json immediately if config.toml write failed.
+    try {
+      if (createdBackupNow && existsSync(backupAuthPath)) {
+        writeFileAtomically(authPath, readFileSync(backupAuthPath, 'utf8'), '~/.codex/auth.json');
+        unlinkSync(backupAuthPath);
+      } else if (!hadOriginalAuth) {
+        unlinkSync(authPath);
+      }
+    } catch { /* Preserve primary config write error. */ }
+    throw err;
+  }
+
+  return { state: readCodexConfigState(configPath), origin };
+}
+
+export function restoreOpenAiRelayFallback(configPath, origin) {
+  const state = readCodexConfigState(configPath);
+  if (state.error) throw new OrcaFailure(state.error);
+  const cleanOrigin = sanitizeFallbackOrigin(origin);
+  if (cleanOrigin?.kind === 'openai-relay' && state.openaiBaseUrl !== cleanOrigin.appliedBaseUrl) {
+    return { restored: false, userModified: true, state };
+  }
+  const { authPath, backupAuthPath } = codexAuthPaths(configPath);
+  const originalProvider = cleanOrigin?.originalProvider;
+  const targetProvider = !originalProvider || originalProvider === 'openai' ? originalProvider ?? 'openai' : 'openai';
+  const patch = {
+    model_provider: targetProvider,
+    openai_base_url: cleanOrigin ? cleanOrigin.originalBaseUrl : null,
+  };
+  if (cleanOrigin?.appliedModel && state.model === cleanOrigin.appliedModel) {
+    patch.model = cleanOrigin.originalModel;
+  }
+  const nextText = patchCodexConfigPreamble(state.rawText, patch);
+  writeCodexConfigAtomically(configPath, nextText);
+
+  if (existsSync(backupAuthPath)) {
+    const backupRaw = readFileSync(backupAuthPath, 'utf8');
+    writeFileAtomically(authPath, backupRaw, '~/.codex/auth.json');
+    try { unlinkSync(backupAuthPath); } catch { /* Best-effort cleanup after restore. */ }
+  } else if (cleanOrigin?.hadOriginalAuth === false) {
+    const authNow = inspectAuthFileMode(authPath);
+    if (authNow.mode === 'apikey') {
+      try { unlinkSync(authPath); } catch { /* Best-effort cleanup. */ }
+    }
+  }
+  return { restored: true, userModified: false, state: readCodexConfigState(configPath) };
 }
 
 export function applyCustomProviderFallback(configPath, {
@@ -250,14 +459,21 @@ export function applyCustomProviderFallback(configPath, {
     throw new OrcaFailure(`未在 ~/.codex/config.toml 中找到 [model_providers.${providerId}] 配置段。`);
   }
   const modelName = cleanText(fallbackModel) || null;
-  const origin = sanitizeFallbackOrigin(savedOrigin) ?? {
-    originalProvider: state.modelProvider,
-    originalModel: state.model,
-    appliedProvider: providerId,
-    appliedModel: modelName,
-    appliedAt: now(),
-    previousAccountId: cleanText(previousAccountId) || null,
-  };
+  const existingOrigin = sanitizeFallbackOrigin(savedOrigin);
+  const origin = existingOrigin?.kind === 'custom-provider'
+    ? existingOrigin
+    : {
+        kind: 'custom-provider',
+        originalProvider: state.modelProvider,
+        originalBaseUrl: state.openaiBaseUrl,
+        originalModel: state.model,
+        appliedProvider: providerId,
+        appliedBaseUrl: null,
+        appliedModel: modelName,
+        hadOriginalAuth: true,
+        appliedAt: now(),
+        previousAccountId: cleanText(previousAccountId) || null,
+      };
   const patch = { model_provider: providerId };
   if (modelName) patch.model = modelName;
   const nextText = patchCodexConfigPreamble(state.rawText, patch);

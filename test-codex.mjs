@@ -11,11 +11,14 @@ import {
 import { extractCodexWindows, rankAccounts } from './src/core/quota-policy.mjs';
 import {
   applyCustomProviderFallback,
+  applyOpenAiRelayFallback,
+  codexAuthPaths,
   createWorker,
   parseCodexOrcaSnapshot,
   patchCodexConfigPreamble,
   readCodexConfigState,
   restoreCustomProviderFallback,
+  restoreOpenAiRelayFallback,
   withCodexOrcaIdentity,
 } from './src/worker.mjs';
 
@@ -624,4 +627,143 @@ test('Codex custom-provider auto-selects single provider, avoids pausing when un
   await hSingle.handlers.get('codex.preferencesSet')({ fallbackMode: 'custom-provider' });
   const stAutoFilled = await hSingle.handlers.get('codex.read')();
   assert.equal(stAutoFilled.fallbackProvider, 'company_fallback');
+});
+
+test('Codex openai-relay keeps model_provider=openai, swaps auth.json with backup, survives crash, and restores byte-for-byte', async (t) => {
+  let at = NOW;
+  let active = 'a';
+  let selectBehavior = 'ok';
+  let cockpitQuotas = { a: [4, 50], b: [3, 60] };
+  const sharedStore = new Map([
+    ['account-panel-preferences', { pool: 'gemini', auto: false }],
+    ['account-switch-history', []],
+    ['codex-panel-preferences', {
+      auto: true,
+      automationMode: 'plugin',
+      source: 'cockpit',
+      fallbackMode: 'off',
+      fallbackProvider: '',
+      fallbackBaseUrl: '',
+      fallbackModel: '',
+      apiFallback: false,
+    }],
+    ['codex-switch-history', []],
+  ]);
+
+  const runCodex = async (args) => {
+    if (args[1] === 'select') {
+      if (selectBehavior === 'fail-uncommitted') throw new Error('orca busy');
+      active = args[5] === 'system' ? null : args[5];
+      return {
+        accounts: [codexAccountRow('a', 'a@example.test'), codexAccountRow('b', 'b@example.test')],
+        activeAccountId: active,
+        activeAccountIdsByRuntime: { host: active, wsl: {} },
+      };
+    }
+    return {
+      codex: {
+        accounts: [codexAccountRow('a', 'a@example.test'), codexAccountRow('b', 'b@example.test')],
+        activeAccountId: active,
+        activeAccountIdsByRuntime: { host: active, wsl: {} },
+        systemDefault: active === null
+          ? { hasAuth: true, authKind: 'api-key', email: null }
+          : { hasAuth: true, authKind: 'oauth', email: 'a@example.test', providerAccountId: 'pid-a' },
+      },
+      rateLimits: {},
+    };
+  };
+
+  const readCockpitCodex = async () => ({
+    accounts: ['a', 'b'].map((id) => ({
+      id: `cpt-${id}`,
+      email: `${id}@example.test`,
+      workspaceLabel: 'Personal',
+      planType: 'plus',
+      usage: {
+        status: 'ok',
+        updatedAt: at,
+        session: { usedPercent: 100 - cockpitQuotas[id][0], windowMinutes: 300, resetsAt: at + HOUR },
+        weekly: { usedPercent: 100 - cockpitQuotas[id][1], windowMinutes: 10080, resetsAt: at + 100 * HOUR },
+        monthly: null,
+        resetCredits: null,
+      },
+    })),
+    activeAccountId: active ? `cpt-${active}` : null,
+  });
+
+  const h = codexHarness(t, { now: () => at, runCodex, readCockpitCodex, store: sharedStore });
+  const { authPath, fallbackAuthPath, backupAuthPath } = codexAuthPaths(h.codexConfigPath);
+  const originalOAuthJson = JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: 'oauth-secret-a' } }, null, 2) + '\n';
+  writeFileSync(authPath, originalOAuthJson, 'utf8');
+
+  // Switching to openai-relay auto-fills fallbackBaseUrl from [model_providers.company_fallback].
+  await h.handlers.get('codex.preferencesSet')({ fallbackMode: 'openai-relay', apiFallback: true });
+  const beforeAuth = await h.handlers.get('codex.read')();
+  assert.equal(beforeAuth.fallbackBaseUrl, 'https://api.company.test/v1');
+  assert.equal(beforeAuth.fallbackAuthReady, false);
+
+  // Without auth.api-fallback.json, all-low poll must NOT trip paused and must refuse manual switch cleanly.
+  await h.handlers.get('codex.refresh')();
+  await h.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal((await h.handlers.get('codex.read')()).paused, false);
+  const missingKeyRes = await h.handlers.get('codex.providerSet')({ mode: 'api' });
+  assert.equal(missingKeyRes.success, false);
+  assert.match(missingKeyRes.reason, /auth\.api-fallback\.json/);
+
+  // Place auth.api-fallback.json -> next poll immediately enters openai-relay fallback!
+  writeFileSync(fallbackAuthPath, JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: 'sk-relay-test' }), 'utf8');
+  await h.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  const inRelay = await h.handlers.get('codex.read')();
+  assert.equal(active, null);
+  assert.equal(inRelay.providerMode, 'api');
+  assert.equal(inRelay.activeFallbackKind, 'openai-relay');
+  assert.equal(inRelay.autoFallbackActive, true);
+  assert.equal(inRelay.providerLabel, 'api.company.test');
+
+  const cfgInRelay = readCodexConfigState(h.codexConfigPath);
+  assert.equal(cfgInRelay.modelProvider, 'openai');
+  assert.equal(cfgInRelay.openaiBaseUrl, 'https://api.company.test/v1');
+  assert.equal(cfgInRelay.currentAuthMode, 'apikey');
+  assert.equal(cfgInRelay.authBackupPresent, true);
+  assert.equal(readFileSync(backupAuthPath, 'utf8'), originalOAuthJson);
+  assert.equal(JSON.parse(readFileSync(authPath, 'utf8')).OPENAI_API_KEY, 'sk-relay-test');
+
+  // Re-applying while already active must NEVER overwrite the original OAuth backup with the API key!
+  applyOpenAiRelayFallback(h.codexConfigPath, { fallbackBaseUrl: 'https://api.company.test/v1', now: () => at });
+  assert.equal(readFileSync(backupAuthPath, 'utf8'), originalOAuthJson);
+
+  // Recovery failure without commit rolls back openai_base_url + API auth.json and keeps OAuth backup safe!
+  cockpitQuotas.b = [92, 85];
+  selectBehavior = 'fail-uncommitted';
+  at += 31_000;
+  await h.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(readCodexConfigState(h.codexConfigPath).openaiBaseUrl, 'https://api.company.test/v1');
+  assert.equal(readFileSync(backupAuthPath, 'utf8'), originalOAuthJson);
+  assert.equal(JSON.parse(readFileSync(authPath, 'utf8')).OPENAI_API_KEY, 'sk-relay-test');
+
+  // Clear pause and let recovery succeed -> restores OAuth auth.json byte-for-byte, removes openai_base_url, selects 'b'.
+  selectBehavior = 'ok';
+  at += 31_000;
+  await h.handlers.get('codex.preferencesSet')({ resume: true });
+  const recovered = await h.handlers.get('codex.read')();
+  assert.equal(active, 'b');
+  assert.equal(recovered.providerMode, 'account');
+  assert.equal(recovered.autoFallbackActive, false);
+  const cfgRecovered = readCodexConfigState(h.codexConfigPath);
+  assert.equal(cfgRecovered.modelProvider, 'openai');
+  assert.equal(cfgRecovered.openaiBaseUrl, null);
+  assert.equal(cfgRecovered.authBackupPresent, false);
+  assert.equal(readFileSync(authPath, 'utf8'), originalOAuthJson);
+
+  // User-edit protection: manually modifying openai_base_url prevents overwrite on restore.
+  const appliedAgain = applyOpenAiRelayFallback(h.codexConfigPath, { fallbackBaseUrl: 'https://api.company.test/v1', now: () => at });
+  writeFileSync(h.codexConfigPath, patchCodexConfigPreamble(readFileSync(h.codexConfigPath, 'utf8'), { openai_base_url: 'https://custom-user.test/v1' }), 'utf8');
+  const modRes = restoreOpenAiRelayFallback(h.codexConfigPath, appliedAgain.origin);
+  assert.equal(modRes.restored, false);
+  assert.equal(modRes.userModified, true);
+  assert.equal(readCodexConfigState(h.codexConfigPath).openaiBaseUrl, 'https://custom-user.test/v1');
 });

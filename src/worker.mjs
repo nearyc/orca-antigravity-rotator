@@ -8,14 +8,19 @@ import { parseCodexOrcaSnapshot, parseCodexSelectResult, withCodexOrcaIdentity }
 import { createCodexController } from './providers/codex/controller.mjs';
 import {
   applyCustomProviderFallback,
+  applyOpenAiRelayFallback,
+  codexAuthPaths,
   defaultCodexConfigPath,
   patchCodexConfigPreamble,
   readCodexConfigState,
   restoreCustomProviderFallback,
+  restoreOpenAiRelayFallback,
 } from './providers/codex/fallback.mjs';
 
 export {
   applyCustomProviderFallback,
+  applyOpenAiRelayFallback,
+  codexAuthPaths,
   createCodexController,
   defaultAgySettingsPath,
   defaultCodexConfigPath,
@@ -28,6 +33,7 @@ export {
   readProviderState,
   resolveOrcaBinary,
   restoreCustomProviderFallback,
+  restoreOpenAiRelayFallback,
   withCodexOrcaIdentity,
   writeProviderMode,
 };

@@ -411,9 +411,20 @@
           </div>
           <select id="codex-fallback-mode" aria-label="API 保底方式" disabled>
             <option value="off">API 保底：关闭</option>
-            <option value="custom-provider">API 保底：自定义 Provider (config.toml)</option>
+            <option value="openai-relay">API 保底：API 网关（兼容老会话 · 推荐）</option>
+            <option value="custom-provider">API 保底：自定义 Provider（仅新会话）</option>
             <option value="system-default-api">API 保底：System Default API Key</option>
           </select>
+        </div>
+
+        <div id="codex-relay-box" class="stack" hidden>
+          <div class="field">
+            <div class="field-head">
+              <label for="codex-fallback-baseurl">网关地址（回车/失焦自动保存）</label>
+              <span id="codex-relay-auth-pill" class="badge">检查凭据…</span>
+            </div>
+            <input id="codex-fallback-baseurl" type="text" placeholder="例如 https://chat-test.q1.com/v1">
+          </div>
         </div>
 
         <div id="codex-custom-provider-box" class="stack" hidden>
@@ -428,12 +439,13 @@
               <button id="codex-save-provider" class="compact" type="button" disabled>应用</button>
             </div>
           </div>
-          <div class="field">
-            <div class="field-head">
-              <label for="codex-fallback-model">保底模型（可选，回车/失焦自动保存）</label>
-            </div>
-            <input id="codex-fallback-model" type="text" placeholder="留空保持当前模型">
+        </div>
+
+        <div id="codex-fallback-model-box" class="field" hidden>
+          <div class="field-head">
+            <label for="codex-fallback-model">保底模型（可选，回车/失焦自动保存）</label>
           </div>
+          <input id="codex-fallback-model" type="text" placeholder="留空保持当前模型">
         </div>
       </div>
     </details>
@@ -470,7 +482,7 @@
         <ul class="rules">
           <li>5h &lt; <span id="codex-five-hour-floor"></span>% 或周 &lt; <span id="codex-weekly-floor"></span>% 提前切换；用满 <span id="codex-upgrade-minutes"></span> 分钟择优切换。</li>
           <li>System Default 同号自动去重，WSL 账号自动隔离；月度席位与重置券仅展示。</li>
-          <li>自定义 Provider 保底仅原子改 <code>~/.codex/config.toml</code> 顶层 <code>model_provider</code>，回血自动还原。</li>
+          <li>API 网关保底保持 <code>model_provider = "openai"</code>，临时写入 <code>openai_base_url</code> 并原子切换 <code>auth.json</code>（备份原 OAuth），新老会话与回血还原全双向无缝。</li>
         </ul>
       </div>
     </details>
@@ -505,6 +517,7 @@
   let codexPending = null;
   let codexNoticeId = 0;
   let lastSyncedFallbackProvider = null;
+  let lastSyncedFallbackBaseUrl = null;
   let lastSyncedFallbackModel = null;
   let manualProviderEntry = false;
 
@@ -1031,6 +1044,13 @@
           $('codex-fallback-provider').value = lastSyncedFallbackProvider;
         }
       }
+      const nextBaseUrl = state.fallbackBaseUrl || state.resolvedRelayBaseUrl || '';
+      if (lastSyncedFallbackBaseUrl !== nextBaseUrl) {
+        lastSyncedFallbackBaseUrl = nextBaseUrl;
+        if (document.activeElement !== $('codex-fallback-baseurl')) {
+          $('codex-fallback-baseurl').value = lastSyncedFallbackBaseUrl;
+        }
+      }
       if (lastSyncedFallbackModel !== (state.fallbackModel || '')) {
         lastSyncedFallbackModel = state.fallbackModel || '';
         if (document.activeElement !== $('codex-fallback-model')) {
@@ -1044,10 +1064,23 @@
     $('codex-mode-plugin').setAttribute('aria-pressed', String(!isNativeMode));
     $('codex-mode-native').setAttribute('aria-pressed', String(isNativeMode));
     $('codex-cockpit-refresh-wrap').hidden = !cockpit;
+    $('codex-relay-box').hidden = state.fallbackMode !== 'openai-relay';
     $('codex-custom-provider-box').hidden = state.fallbackMode !== 'custom-provider';
+    $('codex-fallback-model-box').hidden = state.fallbackMode !== 'openai-relay' && state.fallbackMode !== 'custom-provider';
     $('codex-fallback-model').placeholder = state.currentConfigModel
       ? `默认保持 ${state.currentConfigModel}`
       : '留空保持当前模型';
+
+    const relayAuthPill = $('codex-relay-auth-pill');
+    if (state.fallbackAuthReady) {
+      relayAuthPill.textContent = 'Key 就绪';
+      relayAuthPill.className = 'badge good';
+      relayAuthPill.title = '已检测到 ~/.codex/auth.api-fallback.json';
+    } else {
+      relayAuthPill.textContent = '缺 auth 文件';
+      relayAuthPill.className = 'badge warn';
+      relayAuthPill.title = '请先在 ~/.codex/auth.api-fallback.json 配置 {"auth_mode":"apikey","OPENAI_API_KEY":"..."}';
+    }
 
     const providerSelect = $('codex-provider-select');
     const manualRow = $('codex-provider-manual-row');
@@ -1111,7 +1144,13 @@
       : inApiMode ? `${state.providerLabel}` : 'ChatGPT OAuth';
     $('codex-toggle-provider').textContent = inApiMode ? '切回账号' : '切至 API';
 
+    let relayHost = '待配网关';
+    const rawRelay = state.fallbackBaseUrl || state.resolvedRelayBaseUrl || '';
+    if (rawRelay) {
+      try { relayHost = new URL(rawRelay).host || rawRelay; } catch { relayHost = rawRelay; }
+    }
     const fbSummary = state.fallbackMode === 'off' ? '保底关'
+      : state.fallbackMode === 'openai-relay' ? relayHost
       : state.fallbackMode === 'system-default-api' ? 'System API'
       : state.fallbackProvider || '待选 Provider';
     $('codex-settings-summary').textContent = `${cockpit ? 'Cockpit' : 'Orca'} · ${fbSummary}`;
@@ -1149,7 +1188,8 @@
     $('codex-resume').hidden = !state.paused;
     $('codex-resume').disabled = blocked;
 
-    if (state.fallbackMode === 'custom-provider' && !state.fallbackProvider) {
+    if ((state.fallbackMode === 'custom-provider' && !state.fallbackProvider) ||
+      (state.fallbackMode === 'openai-relay' && (!state.resolvedRelayBaseUrl || !state.fallbackAuthReady))) {
       $('codex-settings').open = true;
     }
 
@@ -1336,6 +1376,14 @@
   });
   $('codex-fallback-provider').addEventListener('keydown', (event) => {
     if (event.key === 'Enter') $('codex-save-provider').click();
+  });
+  $('codex-fallback-baseurl').addEventListener('change', (event) => {
+    const val = event.target.value.trim();
+    if (val === (codexState?.fallbackBaseUrl || '')) return;
+    void codexAction('codex.preferencesSet', { fallbackBaseUrl: val }, val ? `网关地址已保存：${val}` : '已清空网关地址');
+  });
+  $('codex-fallback-baseurl').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') event.target.blur();
   });
   $('codex-fallback-model').addEventListener('change', (event) => {
     const val = event.target.value.trim();

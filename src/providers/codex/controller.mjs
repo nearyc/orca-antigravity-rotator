@@ -17,15 +17,54 @@ import { cleanText, createHistoryStore, maskableLabel, sanitizeExcluded } from '
 import { parseCodexOrcaSnapshot, parseCodexSelectResult, withCodexOrcaIdentity } from './accounts.mjs';
 import {
   applyCustomProviderFallback,
+  applyOpenAiRelayFallback,
   defaultCodexConfigPath,
   readCodexConfigState,
   restoreCustomProviderFallback,
+  restoreOpenAiRelayFallback,
   sanitizeFallbackOrigin,
+  validateRelayBaseUrl,
 } from './fallback.mjs';
 
 const LIST_ALL = ['account', 'list', '--json'];
 const PREF_KEY = 'codex-panel-preferences';
 const HISTORY_KEY = 'codex-switch-history';
+
+function formatHostLabel(rawUrl) {
+  const cleaned = cleanText(rawUrl);
+  if (!cleaned) return 'API 网关';
+  try {
+    return new URL(cleaned).host || cleaned;
+  } catch {
+    return cleaned;
+  }
+}
+
+function isOriginStillActive(origin, cfg) {
+  if (!origin || cfg.error) return false;
+  if (origin.kind === 'openai-relay') {
+    return Boolean(
+      origin.appliedBaseUrl &&
+      cfg.openaiBaseUrl === origin.appliedBaseUrl &&
+      cfg.currentAuthMode === 'apikey' &&
+      (!cfg.modelProvider || cfg.modelProvider === 'openai'),
+    );
+  }
+  return cfg.modelProvider === origin.appliedProvider;
+}
+
+function resolveRelayBaseUrl(prefsObj, cfg) {
+  const direct = validateRelayBaseUrl(prefsObj?.fallbackBaseUrl);
+  if (direct) return direct;
+  const list = Array.isArray(cfg?.customProviders) ? cfg.customProviders : [];
+  if (prefsObj?.fallbackProvider) {
+    const matched = list.find((p) => p.id === prefsObj.fallbackProvider && validateRelayBaseUrl(p.baseUrl));
+    if (matched) return validateRelayBaseUrl(matched.baseUrl);
+  }
+  const withUrl = list.filter((p) => validateRelayBaseUrl(p.baseUrl));
+  if (withUrl.length === 1) return validateRelayBaseUrl(withUrl[0].baseUrl);
+  return null;
+}
 
 function accountDisplayFallback(index, isSystemDefault) {
   return isSystemDefault ? 'System Default' : `账号 ${index + 1}`;
@@ -51,6 +90,7 @@ export function createCodexController(orca, {
     cockpitActiveRefresh: false,
     fallbackMode: 'off',
     fallbackProvider: '',
+    fallbackBaseUrl: '',
     fallbackModel: '',
     apiFallback: false,
     autoFallbackActive: false,
@@ -96,12 +136,14 @@ export function createCodexController(orca, {
   ]).then(([saved, savedHistory]) => {
     configState = readCodexConfigState(codexConfigPath);
     const origin = sanitizeFallbackOrigin(saved?.fallbackOrigin);
-    const fallbackMode = saved?.fallbackMode === 'custom-provider' || saved?.fallbackMode === 'system-default-api'
+    const fallbackMode = saved?.fallbackMode === 'openai-relay' ||
+      saved?.fallbackMode === 'custom-provider' ||
+      saved?.fallbackMode === 'system-default-api'
       ? saved.fallbackMode
       : 'off';
-    const customStillActive = Boolean(origin && configState.modelProvider === origin.appliedProvider);
+    const originStillActive = isOriginStillActive(origin, configState);
     const autoFallbackActive = saved?.autoFallbackActive === true && (
-      fallbackMode === 'system-default-api' || customStillActive
+      fallbackMode === 'system-default-api' || originStillActive
     );
     prefs = {
       auto: saved?.auto === true,
@@ -111,10 +153,11 @@ export function createCodexController(orca, {
       cockpitActiveRefresh: saved?.cockpitActiveRefresh === true,
       fallbackMode,
       fallbackProvider: cleanText(saved?.fallbackProvider) || '',
+      fallbackBaseUrl: cleanText(saved?.fallbackBaseUrl) || '',
       fallbackModel: cleanText(saved?.fallbackModel) || '',
       apiFallback: saved?.apiFallback === true,
       autoFallbackActive,
-      fallbackOrigin: customStillActive ? origin : null,
+      fallbackOrigin: originStillActive ? origin : null,
       excludedKeys: sanitizeExcluded(saved?.excludedKeys),
     };
     historyStore.load(savedHistory);
@@ -159,7 +202,15 @@ export function createCodexController(orca, {
     if (configState.error) {
       return { mode: 'unknown', activeFallbackKind: null, providerLabel: null, error: configState.error };
     }
-    if (prefs.fallbackOrigin && configState.modelProvider === prefs.fallbackOrigin.appliedProvider) {
+    if (isOriginStillActive(prefs.fallbackOrigin, configState)) {
+      if (prefs.fallbackOrigin.kind === 'openai-relay') {
+        return {
+          mode: 'api',
+          activeFallbackKind: 'openai-relay',
+          providerLabel: formatHostLabel(configState.openaiBaseUrl),
+          error: null,
+        };
+      }
       return {
         mode: 'api',
         activeFallbackKind: 'custom-provider',
@@ -172,6 +223,14 @@ export function createCodexController(orca, {
         mode: 'api',
         activeFallbackKind: 'external-provider',
         providerLabel: configState.modelProvider,
+        error: null,
+      };
+    }
+    if (configState.openaiBaseUrl && configState.currentAuthMode === 'apikey') {
+      return {
+        mode: 'api',
+        activeFallbackKind: 'external-provider',
+        providerLabel: formatHostLabel(configState.openaiBaseUrl),
         error: null,
       };
     }
@@ -188,7 +247,7 @@ export function createCodexController(orca, {
 
   function syncConfigState() {
     configState = readCodexConfigState(codexConfigPath);
-    if (prefs.fallbackOrigin && !configState.error && configState.modelProvider !== prefs.fallbackOrigin.appliedProvider) {
+    if (prefs.fallbackOrigin && !configState.error && !isOriginStillActive(prefs.fallbackOrigin, configState)) {
       void savePrefs({ ...prefs, autoFallbackActive: false, fallbackOrigin: null });
     } else if (
       prefs.autoFallbackActive &&
@@ -256,6 +315,9 @@ export function createCodexController(orca, {
   }
 
   function isFallbackReady() {
+    if (prefs.fallbackMode === 'openai-relay') {
+      return Boolean(resolveRelayBaseUrl(prefs, configState) && configState.fallbackAuthReady);
+    }
     if (prefs.fallbackMode === 'custom-provider') {
       return Boolean(prefs.fallbackProvider && configState.customProviders.some((p) => p.id === prefs.fallbackProvider));
     }
@@ -321,9 +383,15 @@ export function createCodexController(orca, {
         if (!allLow) {
           policy = '当前额度低，但仍有账号额度未知或过期，暂不切 API 保底';
         } else if (!isFallbackReady()) {
-          policy = prefs.fallbackMode === 'custom-provider'
-            ? '所有可用账号已低于阈值，请先在上方选定自定义保底 Provider'
-            : '所有可用账号已低于阈值，但 System Default 当前不是 API Key 登录';
+          if (prefs.fallbackMode === 'openai-relay') {
+            policy = !configState.fallbackAuthReady
+              ? '所有可用账号已低于阈值，请先准备 ~/.codex/auth.api-fallback.json'
+              : '所有可用账号已低于阈值，请先在设置中填写 API 网关地址';
+          } else if (prefs.fallbackMode === 'custom-provider') {
+            policy = '所有可用账号已低于阈值，请先在上方选定自定义保底 Provider';
+          } else {
+            policy = '所有可用账号已低于阈值，但 System Default 当前不是 API Key 登录';
+          }
         } else {
           policy = `所有可用账号额度均低于阈值（5h < ${FIVE_HOUR_THRESHOLD}% 或周 < ${WEEKLY_THRESHOLD}%），等待切 API 保底`;
         }
@@ -368,9 +436,13 @@ export function createCodexController(orca, {
       cockpitActiveRefresh: prefs.cockpitActiveRefresh,
       fallbackMode: prefs.fallbackMode,
       fallbackProvider: prefs.fallbackProvider,
+      fallbackBaseUrl: prefs.fallbackBaseUrl,
+      resolvedRelayBaseUrl: resolveRelayBaseUrl(prefs, configState),
+      fallbackAuthReady: Boolean(configState.fallbackAuthReady),
       fallbackModel: prefs.fallbackModel,
       customProviders: configState.customProviders,
       currentConfigProvider: configState.modelProvider,
+      currentConfigBaseUrl: configState.openaiBaseUrl,
       currentConfigModel: configState.model,
       apiFallback: prefs.apiFallback,
       autoFallbackActive,
@@ -648,21 +720,30 @@ export function createCodexController(orca, {
         return { success: true };
       }
 
-      // custom-provider mode: surgical root-preamble update of ~/.codex/config.toml + switch Orca to `system`.
-      // Orca recognizes System Default (~/.codex) as `authKind: "api-key"` when model_provider skips OpenAI auth,
-      // and flipping CODEX_HOME (managed -> system, or bouncing via a managed home if already on system) causes
-      // Orca to retire idle `codex app-server` processes and migrate already-open chats on their next message.
+      // openai-relay or custom-provider mode: patch ~/.codex + switch Orca to `system`.
+      // `openai-relay` keeps model_provider="openai" + sets openai_base_url + swaps auth.json atomically so BOTH
+      // existing resumed chats (bound to openai) AND new chats route through the API gateway cleanly in both directions.
+      const isRelay = prefs.fallbackMode === 'openai-relay';
       const previousHostId = raw?.rawActiveHostId ?? null;
       const bounceArg = previousHostId === null
         ? (raw?.accounts?.find((item) => item.switchable && !item.isSystemDefault && item.orcaAccountArg)?.orcaAccountArg ?? null)
         : null;
-      const { state, origin } = applyCustomProviderFallback(codexConfigPath, {
-        fallbackProvider: prefs.fallbackProvider,
-        fallbackModel: prefs.fallbackModel,
-        savedOrigin: prefs.fallbackOrigin,
-        previousAccountId: previousHostId,
-        now,
-      });
+      const applied = isRelay
+        ? applyOpenAiRelayFallback(codexConfigPath, {
+            fallbackBaseUrl: resolveRelayBaseUrl(prefs, configState),
+            fallbackModel: prefs.fallbackModel,
+            savedOrigin: prefs.fallbackOrigin,
+            previousAccountId: previousHostId,
+            now,
+          })
+        : applyCustomProviderFallback(codexConfigPath, {
+            fallbackProvider: prefs.fallbackProvider,
+            fallbackModel: prefs.fallbackModel,
+            savedOrigin: prefs.fallbackOrigin,
+            previousAccountId: previousHostId,
+            now,
+          });
+      const { state, origin } = applied;
       configState = state;
 
       let switchedHome = false;
@@ -689,7 +770,9 @@ export function createCodexController(orca, {
             await readAccounts(false, false);
           } else {
             try {
-              const rolled = restoreCustomProviderFallback(codexConfigPath, origin);
+              const rolled = isRelay
+                ? restoreOpenAiRelayFallback(codexConfigPath, origin)
+                : restoreCustomProviderFallback(codexConfigPath, origin);
               configState = rolled.state;
             } catch { /* Preserve primary select error. */ }
           }
@@ -700,9 +783,14 @@ export function createCodexController(orca, {
       await savePrefs({ ...prefs, autoFallbackActive: automatically, fallbackOrigin: origin });
       if (switchedHome) await readAccounts(false, false);
       const modelNote = origin.appliedModel ? `（模型：${origin.appliedModel}）` : '';
-      const text = switchedHome
-        ? `已切至自定义 Provider「${origin.appliedProvider}」${modelNote}并将 Orca 切到「系统默认」；新会话立即生效，已打开的空闲聊天将在下次发消息时自动迁移并重启生效。`
-        : `已将 ~/.codex/config.toml 切至自定义 Provider「${origin.appliedProvider}」${modelNote}（暂无托管账号可触发热切换，已打开的会话请重开生效）。`;
+      const targetName = isRelay ? formatHostLabel(origin.appliedBaseUrl) : origin.appliedProvider;
+      const text = isRelay
+        ? (switchedHome
+          ? `已切至 API 网关保底（${targetName}）${modelNote}并切至 Orca「系统默认」；新老空闲会话将在下次发消息时自动迁移重启走 API。`
+          : `已切至 API 网关保底（${targetName}）${modelNote}（暂无托管账号可触发热切换，已打开的会话请重开生效）。`)
+        : (switchedHome
+          ? `已切至自定义 Provider「${targetName}」${modelNote}并将 Orca 切到「系统默认」；新会话立即生效，已打开的空闲聊天将在下次发消息时自动迁移并重启生效。`
+          : `已将 ~/.codex/config.toml 切至自定义 Provider「${targetName}」${modelNote}（暂无托管账号可触发热切换，已打开的会话请重开生效）。`);
       lastSwitchNotice = { id: ++noticeSeq, text };
       historyStore.append({
         kind: automatically ? 'api_fallback' : 'provider_manual',
@@ -711,13 +799,13 @@ export function createCodexController(orca, {
         toId: 'mode:api',
         toEmail: null,
         reason: reason || (automatically
-          ? `所有可用 Codex 账号低于阈值（5h < ${FIVE_HOUR_THRESHOLD}% 或周 < ${WEEKLY_THRESHOLD}%），切至自定义 Provider「${origin.appliedProvider}」`
-          : `手动切至自定义 Provider「${origin.appliedProvider}」`),
+          ? `所有可用 Codex 账号低于阈值（5h < ${FIVE_HOUR_THRESHOLD}% 或周 < ${WEEKLY_THRESHOLD}%），切至 ${isRelay ? `API 网关「${targetName}」` : `自定义 Provider「${targetName}」`}`
+          : `手动切至 ${isRelay ? `API 网关「${targetName}」` : `自定义 Provider「${targetName}」`}`),
         success: true,
       });
       if (automatically) {
         safety.recordSwitch(now());
-        notify('Codex 已自动切至自定义 Provider 保底', text);
+        notify(isRelay ? 'Codex 已自动切至 API 网关保底' : 'Codex 已自动切至自定义 Provider 保底', text);
       }
       return { success: true };
     } catch (err) {
@@ -775,18 +863,21 @@ export function createCodexController(orca, {
       return { success: true };
     }
 
-    // custom-provider restore path (with user-edit check & re-read-before-rollback safety!)
+    // openai-relay or custom-provider restore path (with user-edit check & re-read-before-rollback safety!)
     const originBefore = prefs.fallbackOrigin;
+    const isRelayOrigin = originBefore?.kind === 'openai-relay' || providerStatus.activeFallbackKind === 'openai-relay';
     switching = true;
     publish();
     let restored;
     try {
-      restored = restoreCustomProviderFallback(codexConfigPath, originBefore);
+      restored = isRelayOrigin
+        ? restoreOpenAiRelayFallback(codexConfigPath, originBefore)
+        : restoreCustomProviderFallback(codexConfigPath, originBefore);
       configState = restored.state;
     } catch (err) {
       switching = false;
       if (automatically) paused = true;
-      const message = explain(err, '无法恢复 ~/.codex/config.toml。');
+      const message = explain(err, '无法恢复 ~/.codex 配置。');
       historyStore.append({
         kind: 'error',
         fromId: 'mode:api',
@@ -802,7 +893,9 @@ export function createCodexController(orca, {
 
     if (restored.userModified) {
       await savePrefs({ ...prefs, autoFallbackActive: false, fallbackOrigin: null });
-      const text = `检测到 ~/.codex/config.toml 已被手动修改为「${configState.modelProvider ?? '默认'}」，已取消自动覆盖并清除插件保底状态。`;
+      const text = isRelayOrigin
+        ? '检测到 ~/.codex/config.toml 的 openai_base_url 已被手动修改，已取消自动覆盖并清除插件保底状态。'
+        : `检测到 ~/.codex/config.toml 已被手动修改为「${configState.modelProvider ?? '默认'}」，已取消自动覆盖并清除插件保底状态。`;
       lastSwitchNotice = { id: ++noticeSeq, text };
       return refusal(text);
     }
@@ -824,15 +917,22 @@ export function createCodexController(orca, {
     if (recoveryTarget) {
       const switched = await select(recoveryTarget.id, automatically, { skipNotify: true, recovering: true });
       if (!switched?.success) {
-        // Problem 5 fix: ONLY roll back config.toml if Orca did NOT commit the account switch!
+        // Problem 5 fix: ONLY roll back config/auth if Orca did NOT commit the account switch!
         if (!switched?.committed && originBefore) {
           try {
-            const rolled = applyCustomProviderFallback(codexConfigPath, {
-              fallbackProvider: originBefore.appliedProvider,
-              fallbackModel: originBefore.appliedModel,
-              savedOrigin: originBefore,
-              now,
-            });
+            const rolled = isRelayOrigin
+              ? applyOpenAiRelayFallback(codexConfigPath, {
+                  fallbackBaseUrl: originBefore.appliedBaseUrl,
+                  fallbackModel: originBefore.appliedModel,
+                  savedOrigin: originBefore,
+                  now,
+                })
+              : applyCustomProviderFallback(codexConfigPath, {
+                  fallbackProvider: originBefore.appliedProvider,
+                  fallbackModel: originBefore.appliedModel,
+                  savedOrigin: originBefore,
+                  now,
+                });
             configState = rolled.state;
           } catch { /* Preserve primary select error as refusal. */ }
         } else {
@@ -862,11 +962,13 @@ export function createCodexController(orca, {
       toId: targetAccount?.id ?? null,
       toEmail: targetAccount?.email ?? null,
       reason: automatically
-        ? `检测到 Codex 账号额度恢复（5h ≥ ${FIVE_HOUR_THRESHOLD}% 且周 ≥ ${WEEKLY_THRESHOLD}%），已还原 config.toml`
-        : '手动还原 ~/.codex/config.toml 并切回账号模式',
+        ? `检测到 Codex 账号额度恢复（5h ≥ ${FIVE_HOUR_THRESHOLD}% 且周 ≥ ${WEEKLY_THRESHOLD}%），已还原 ${isRelayOrigin ? 'openai_base_url 与 auth.json' : 'config.toml'}`
+        : `手动还原 ${isRelayOrigin ? '~/.codex 配置与 auth.json' : '~/.codex/config.toml'} 并切回账号模式`,
       success: true,
     });
-    const formatNotice = (name) => `已还原 ~/.codex/config.toml（model_provider: ${configState.modelProvider ?? '默认'}）并切回 Codex 账号模式${name ? `（${name}）` : ''}。`;
+    const formatNotice = (name) => isRelayOrigin
+      ? `已还原 ~/.codex/config.toml 与 OAuth auth.json 并切回 Codex 账号模式${name ? `（${name}）` : ''}。`
+      : `已还原 ~/.codex/config.toml（model_provider: ${configState.modelProvider ?? '默认'}）并切回 Codex 账号模式${name ? `（${name}）` : ''}。`;
     const rawName = targetAccount ? formatCodexLabel(targetAccount, idx, false) : '';
     const maskedName = targetAccount ? accountDisplayFallback(idx, targetAccount.isSystemDefault) : '';
     lastSwitchNotice = {
@@ -1004,11 +1106,15 @@ export function createCodexController(orca, {
       next.automationMode = input.automationMode;
     }
     if (typeof input?.cockpitActiveRefresh === 'boolean') next.cockpitActiveRefresh = input.cockpitActiveRefresh;
-    if (input?.fallbackMode === 'off' || input?.fallbackMode === 'custom-provider' || input?.fallbackMode === 'system-default-api') {
+    if (input?.fallbackMode === 'off' ||
+      input?.fallbackMode === 'openai-relay' ||
+      input?.fallbackMode === 'custom-provider' ||
+      input?.fallbackMode === 'system-default-api') {
       next.fallbackMode = input.fallbackMode;
       if (next.fallbackMode === 'off') next.apiFallback = false;
     }
     if (typeof input?.fallbackProvider === 'string') next.fallbackProvider = cleanText(input.fallbackProvider);
+    if (typeof input?.fallbackBaseUrl === 'string') next.fallbackBaseUrl = cleanText(input.fallbackBaseUrl);
     if (typeof input?.fallbackModel === 'string') next.fallbackModel = cleanText(input.fallbackModel);
     if (typeof input?.apiFallback === 'boolean') next.apiFallback = input.apiFallback;
     if (next.fallbackMode === 'custom-provider' && !next.fallbackProvider) {
@@ -1016,6 +1122,11 @@ export function createCodexController(orca, {
       if (configState.customProviders.length === 1) {
         next.fallbackProvider = configState.customProviders[0].id;
       }
+    }
+    if (next.fallbackMode === 'openai-relay' && !next.fallbackBaseUrl) {
+      configState = readCodexConfigState(codexConfigPath);
+      const inferredUrl = resolveRelayBaseUrl(next, configState);
+      if (inferredUrl) next.fallbackBaseUrl = inferredUrl;
     }
 
     const changeSource = (input?.source === 'orca' || input?.source === 'cockpit') && input.source !== prefs.source;
@@ -1026,10 +1137,12 @@ export function createCodexController(orca, {
     }
     const shouldResume = input?.resume === true;
     const clearPause = shouldResume || !next.auto || !prefs.auto ||
-      input?.fallbackProvider !== undefined || input?.fallbackMode !== undefined || input?.apiFallback === true;
+      input?.fallbackProvider !== undefined || input?.fallbackBaseUrl !== undefined ||
+      input?.fallbackMode !== undefined || input?.apiFallback === true;
     const fallbackJustArmed = !changeSource && next.auto && next.automationMode === 'plugin' &&
       next.apiFallback && next.fallbackMode !== 'off' &&
-      (input?.fallbackProvider !== undefined || input?.apiFallback === true || input?.fallbackMode !== undefined);
+      (input?.fallbackProvider !== undefined || input?.fallbackBaseUrl !== undefined ||
+        input?.apiFallback === true || input?.fallbackMode !== undefined);
     saving = true;
     try {
       await orca.storage.set(PREF_KEY, next);
