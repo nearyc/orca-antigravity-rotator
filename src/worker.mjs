@@ -16,14 +16,24 @@ import {
   restoreCustomProviderFallback,
   restoreOpenAiRelayFallback,
 } from './providers/codex/fallback.mjs';
+import {
+  AUTO_REDEEM_WINDOW_MS,
+  consumeCodexResetCredit,
+  findExpiringResetCreditCandidate,
+  resolveCodexAccountHome,
+  resolveCodexCliCommand,
+} from './providers/codex/reset-credits.mjs';
 
 export {
   applyCustomProviderFallback,
   applyOpenAiRelayFallback,
+  AUTO_REDEEM_WINDOW_MS,
   codexAuthPaths,
+  consumeCodexResetCredit,
   createCodexController,
   defaultAgySettingsPath,
   defaultCodexConfigPath,
+  findExpiringResetCreditCandidate,
   orcaCommandEnv,
   parseAccountResult,
   parseCodexOrcaSnapshot,
@@ -31,6 +41,8 @@ export {
   patchCodexConfigPreamble,
   readCodexConfigState,
   readProviderState,
+  resolveCodexAccountHome,
+  resolveCodexCliCommand,
   resolveOrcaBinary,
   restoreCustomProviderFallback,
   restoreOpenAiRelayFallback,
@@ -53,6 +65,8 @@ export function createWorker(orca, {
   codexConfigPath = defaultCodexConfigPath(),
   env = process.env,
   enableCodex = undefined,
+  redeemResetCredit = undefined,
+  resolveAccountHome = undefined,
 } = {}) {
   const antigravity = createAntigravityController(orca, {
     run,
@@ -71,6 +85,8 @@ export function createWorker(orca, {
     readCockpit: readCockpitCodex ?? createCockpitCodexSource({ now }),
     codexConfigPath,
     env,
+    ...(redeemResetCredit ? { redeemResetCredit } : {}),
+    ...(resolveAccountHome ? { resolveAccountHome } : {}),
   });
 
   // In production (`run === runOrca`) both platforms run concurrently on the shared timer.
@@ -99,6 +115,7 @@ export function createWorker(orca, {
     orca.panels.handle('codex.selectTarget', (input) => codex.manualSelect('explicit', input?.id)),
     orca.panels.handle('codex.toggleSkip', (input) => codex.toggleSkip(input?.id)),
     orca.panels.handle('codex.providerSet', (input) => codex.manualSetProvider(input?.mode)),
+    orca.panels.handle('codex.redeemResetCredit', (input) => codex.manualRedeemResetCredit(input?.id)),
     orca.panels.handle('codex.preferencesSet', (input) => codex.setPreferences(input)),
     orca.panels.handle('codex.historyClear', () => codex.clearSwitchHistory()),
   ];

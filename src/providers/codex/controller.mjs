@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { CockpitError, createCockpitCodexSource, normalizedEmail } from '../../clients/cockpit-client.mjs';
 import { explain, OrcaFailure, refusal, runOrca } from '../../clients/orca-cli.mjs';
 import {
@@ -25,10 +26,19 @@ import {
   sanitizeFallbackOrigin,
   validateRelayBaseUrl,
 } from './fallback.mjs';
+import {
+  AUTO_REDEEM_WINDOW_MS,
+  consumeCodexResetCredit,
+  findExpiringResetCreditCandidate,
+  resolveCodexAccountHome,
+} from './reset-credits.mjs';
 
 const LIST_ALL = ['account', 'list', '--json'];
 const PREF_KEY = 'codex-panel-preferences';
 const HISTORY_KEY = 'codex-switch-history';
+const RESET_LEDGER_KEY = 'codex-reset-credit-ledger';
+const RESET_LEDGER_LIMIT = 40;
+const MAX_AUTO_REDEEM_ATTEMPTS = 2;
 
 function formatHostLabel(rawUrl) {
   const cleaned = cleanText(rawUrl);
@@ -81,6 +91,8 @@ export function createCodexController(orca, {
   readCockpit = createCockpitCodexSource({ now }),
   codexConfigPath = defaultCodexConfigPath(),
   env = process.env,
+  redeemResetCredit = consumeCodexResetCredit,
+  resolveAccountHome = resolveCodexAccountHome,
 } = {}) {
   let prefs = {
     auto: false,
@@ -94,9 +106,11 @@ export function createCodexController(orca, {
     fallbackModel: '',
     apiFallback: false,
     autoFallbackActive: false,
+    autoRedeemExpiringCredit: false,
     fallbackOrigin: null,
     excludedKeys: [],
   };
+  let resetLedger = {};
   let raw = null;
   let configState = readCodexConfigState(codexConfigPath);
   let activeSince = null;
@@ -133,7 +147,8 @@ export function createCodexController(orca, {
   const ready = Promise.all([
     Promise.resolve().then(() => orca.storage.get(PREF_KEY)).catch(() => null),
     Promise.resolve().then(() => orca.storage.get(HISTORY_KEY)).catch(() => null),
-  ]).then(([saved, savedHistory]) => {
+    Promise.resolve().then(() => orca.storage.get(RESET_LEDGER_KEY)).catch(() => null),
+  ]).then(([saved, savedHistory, savedLedger]) => {
     configState = readCodexConfigState(codexConfigPath);
     const origin = sanitizeFallbackOrigin(saved?.fallbackOrigin);
     const fallbackMode = saved?.fallbackMode === 'openai-relay' ||
@@ -157,11 +172,25 @@ export function createCodexController(orca, {
       fallbackModel: cleanText(saved?.fallbackModel) || '',
       apiFallback: saved?.apiFallback === true,
       autoFallbackActive,
+      autoRedeemExpiringCredit: saved?.autoRedeemExpiringCredit === true,
       fallbackOrigin: originStillActive ? origin : null,
       excludedKeys: sanitizeExcluded(saved?.excludedKeys),
     };
+    if (savedLedger && typeof savedLedger === 'object' && !Array.isArray(savedLedger)) {
+      resetLedger = { ...savedLedger };
+    }
     historyStore.load(savedHistory);
   });
+
+  async function saveResetLedger(next) {
+    const entries = Object.entries(next)
+      .sort((a, b) => (b[1]?.at ?? 0) - (a[1]?.at ?? 0))
+      .slice(0, RESET_LEDGER_LIMIT);
+    resetLedger = Object.fromEntries(entries);
+    try {
+      await orca.storage.set(RESET_LEDGER_KEY, resetLedger);
+    } catch { /* Non-fatal; in-memory ledger still prevents duplicate attempts in this session. */ }
+  }
 
   function rankingOptions() {
     return {
@@ -446,6 +475,8 @@ export function createCodexController(orca, {
       currentConfigModel: configState.model,
       apiFallback: prefs.apiFallback,
       autoFallbackActive,
+      autoRedeemExpiringCredit: prefs.autoRedeemExpiringCredit,
+      autoRedeemWindowMinutes: Math.round(AUTO_REDEEM_WINDOW_MS / 60_000),
       providerMode: providerStatus.mode,
       activeFallbackKind: providerStatus.activeFallbackKind,
       providerLabel: providerStatus.providerLabel,
@@ -982,6 +1013,117 @@ export function createCodexController(orca, {
     return { success: true };
   }
 
+  async function executeRedeemResetCredit(account, { automatically = false, ledgerKey = null, reason = '' } = {}) {
+    if (!account) return refusal('找不到目标 Codex 账号。');
+    if (!account.switchable || !account.orcaAccountArg) {
+      return refusal('该 Codex 账号未绑定本机 Orca 目录，无法兑换重置券。');
+    }
+    if (!(account.resetCredits?.availableCount > 0)) {
+      return refusal('该 Codex 账号当前没有可用的重置券。');
+    }
+    const idx = Math.max(0, (raw?.accounts ?? []).findIndex((item) => item.id === account.id));
+    const rawName = formatCodexLabel(account, idx, false);
+    const maskedName = accountDisplayFallback(idx, account.isSystemDefault);
+    const displayName = prefs.masked ? maskedName : rawName;
+
+    let idempotencyKey = randomUUID();
+    let prevAttempts = 0;
+    if (ledgerKey) {
+      const existing = resetLedger[ledgerKey];
+      if (existing?.idempotencyKey) idempotencyKey = existing.idempotencyKey;
+      prevAttempts = Number.isFinite(existing?.attempts) ? existing.attempts : 0;
+      await saveResetLedger({
+        ...resetLedger,
+        [ledgerKey]: { idempotencyKey, status: 'pending', outcome: null, attempts: prevAttempts + 1, at: now() },
+      });
+    }
+
+    switching = true;
+    publish();
+    try {
+      const codexHomePath = resolveAccountHome(account.orcaAccountArg, { env, codexConfigPath });
+      const { outcome } = await redeemResetCredit({ codexHomePath, idempotencyKey, env });
+      if (disposed) return refusal('插件已停止。');
+      if (ledgerKey) {
+        await saveResetLedger({
+          ...resetLedger,
+          [ledgerKey]: { idempotencyKey, status: 'done', outcome, attempts: prevAttempts + 1, at: now() },
+        });
+      }
+      if (outcome === 'reset' || outcome === 'alreadyRedeemed') {
+        await readAccounts(true, true);
+        const verb = outcome === 'reset' ? '消耗 1 张重置券并重置额度' : '确认重置券已兑换';
+        const fmt = (name) => `${automatically ? '重置券即将过期，已自动' : '已'}为 ${name} ${verb}。`;
+        lastSwitchNotice = { id: ++noticeSeq, text: fmt(rawName), maskedText: fmt(maskedName) };
+        historyStore.append({
+          kind: 'reset_credit',
+          fromId: account.id,
+          fromEmail: account.email ?? null,
+          toId: account.id,
+          toEmail: account.email ?? null,
+          reason: reason || (automatically ? '重置券距过期不足 10 分钟且额度未满，自动兑换防浪费' : '手动点击确认兑换 1 张重置券'),
+          success: true,
+        });
+        if (automatically) notify('Codex 已自动兑换即将过期的重置券', fmt(displayName));
+        return { success: true, outcome, message: fmt(displayName) };
+      }
+      if (outcome === 'nothingToReset') {
+        const msg = `${displayName} 当前额度已满，无需重置（未消耗重置券）。`;
+        if (!automatically) {
+          lastSwitchNotice = {
+            id: ++noticeSeq,
+            text: `${rawName} 当前额度已满，无需重置（未消耗重置券）。`,
+            maskedText: `${maskedName} 当前额度已满，无需重置（未消耗重置券）。`,
+          };
+        }
+        return { success: true, outcome, message: msg };
+      }
+      return refusal(`${displayName} 当前没有可用的重置券。`);
+    } catch (err) {
+      const message = explain(err, '兑换 Codex 重置券失败。');
+      if (ledgerKey) {
+        const exhausted = prevAttempts + 1 >= MAX_AUTO_REDEEM_ATTEMPTS;
+        await saveResetLedger({
+          ...resetLedger,
+          [ledgerKey]: {
+            idempotencyKey,
+            status: exhausted ? 'failed' : 'pending',
+            outcome: null,
+            attempts: prevAttempts + 1,
+            at: now(),
+          },
+        });
+      }
+      if (!disposed) {
+        orca.log(message);
+        historyStore.append({
+          kind: 'error',
+          fromId: account.id,
+          fromEmail: account.email ?? null,
+          toId: account.id,
+          toEmail: account.email ?? null,
+          reason: message,
+          success: false,
+        });
+      }
+      return refusal(message);
+    } finally {
+      switching = false;
+    }
+  }
+
+  function manualRedeemResetCredit(targetId) {
+    if (operation || saving || switching || disposed) return refusal('正在读取或切换 Codex 账号，请稍后再试。');
+    return exclusive(async () => {
+      await ready;
+      syncConfigState();
+      if (!raw) await readAccounts(false, false);
+      if (disposed || !raw) return refusal(error ?? '无法读取 Codex 账号。');
+      const account = raw.accounts.find((item) => item.id === targetId);
+      return executeRedeemResetCredit(account, { automatically: false });
+    });
+  }
+
   function refresh(checkAuto, forceQuota = false) {
     if (operation) return operation.then(snapshot);
     if (saving || disposed) return Promise.resolve(snapshot());
@@ -989,6 +1131,30 @@ export function createCodexController(orca, {
       await ready;
       syncConfigState();
       if (disposed || !(await readAccounts(true, forceQuota))) return;
+      if (checkAuto && prefs.autoRedeemExpiringCredit && !saving && !disposed) {
+        const atRedeem = now();
+        const rankedForCredits = rankAccounts(raw, atRedeem, rankingOptions());
+        const enriched = rankedForCredits.accounts.map((item) => {
+          const rawEntry = raw.accounts.find((a) => a.id === item.id);
+          return { ...item, orcaAccountArg: rawEntry?.orcaAccountArg ?? null, resetCredits: rawEntry?.resetCredits ?? null };
+        });
+        const expiring = findExpiringResetCreditCandidate(enriched, {
+          now: atRedeem,
+          windowMs: AUTO_REDEEM_WINDOW_MS,
+          getKey: accountKey,
+          ledger: resetLedger,
+        });
+        if (expiring) {
+          const rawTarget = raw.accounts.find((a) => a.id === expiring.account.id);
+          const minsLeft = Math.max(1, Math.ceil(expiring.msLeft / 60_000));
+          await executeRedeemResetCredit(rawTarget, {
+            automatically: true,
+            ledgerKey: expiring.ledgerKey,
+            reason: `重置券将在约 ${minsLeft} 分钟内过期且当前非满额，自动兑换防浪费`,
+          });
+          if (disposed) return;
+        }
+      }
       if (!checkAuto || !prefs.auto || prefs.automationMode !== 'plugin' ||
         paused || saving || configState.error || safety.limitation(now())) return;
       const at = now();
@@ -1117,6 +1283,9 @@ export function createCodexController(orca, {
     if (typeof input?.fallbackBaseUrl === 'string') next.fallbackBaseUrl = cleanText(input.fallbackBaseUrl);
     if (typeof input?.fallbackModel === 'string') next.fallbackModel = cleanText(input.fallbackModel);
     if (typeof input?.apiFallback === 'boolean') next.apiFallback = input.apiFallback;
+    if (typeof input?.autoRedeemExpiringCredit === 'boolean') {
+      next.autoRedeemExpiringCredit = input.autoRedeemExpiringCredit;
+    }
     if (next.fallbackMode === 'custom-provider' && !next.fallbackProvider) {
       configState = readCodexConfigState(codexConfigPath);
       if (configState.customProviders.length === 1) {
@@ -1161,7 +1330,9 @@ export function createCodexController(orca, {
       return refusal('无法保存 Codex 面板偏好。');
     } finally { saving = false; }
     if (changeSource && !disposed) await refresh(false, false);
-    else if ((shouldResume || (fallbackJustArmed && isFallbackReady())) && !disposed) await refresh(true, false);
+    else if ((shouldResume || input?.autoRedeemExpiringCredit === true || (fallbackJustArmed && isFallbackReady())) && !disposed) {
+      await refresh(true, false);
+    }
     return { success: true };
   }
 
@@ -1170,6 +1341,7 @@ export function createCodexController(orca, {
     refresh,
     manualSelect,
     manualSetProvider,
+    manualRedeemResetCredit,
     toggleSkip,
     setPreferences,
     clearSwitchHistory,

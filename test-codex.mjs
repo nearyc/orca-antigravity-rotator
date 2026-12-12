@@ -12,11 +12,14 @@ import { extractCodexWindows, rankAccounts } from './src/core/quota-policy.mjs';
 import {
   applyCustomProviderFallback,
   applyOpenAiRelayFallback,
+  AUTO_REDEEM_WINDOW_MS,
   codexAuthPaths,
   createWorker,
+  findExpiringResetCreditCandidate,
   parseCodexOrcaSnapshot,
   patchCodexConfigPreamble,
   readCodexConfigState,
+  resolveCodexAccountHome,
   restoreCustomProviderFallback,
   restoreOpenAiRelayFallback,
   withCodexOrcaIdentity,
@@ -25,7 +28,7 @@ import {
 const NOW = 1_800_000_000_000;
 const HOUR = 3_600_000;
 
-function codexRateLimit(fiveUsed, weekUsed, { updatedAt = NOW, planType = 'plus', credits = 0, monthlyUsed = null, status = 'ok', failureKind = null, readingRuntime = 'host' } = {}) {
+function codexRateLimit(fiveUsed, weekUsed, { updatedAt = NOW, planType = 'plus', credits = 0, creditExpiresAt = null, monthlyUsed = null, status = 'ok', failureKind = null, readingRuntime = 'host' } = {}) {
   return {
     provider: 'codex',
     session: fiveUsed === null ? null : { usedPercent: fiveUsed, windowMinutes: 300, resetsAt: NOW + 3 * HOUR },
@@ -33,7 +36,7 @@ function codexRateLimit(fiveUsed, weekUsed, { updatedAt = NOW, planType = 'plus'
     monthly: monthlyUsed === null ? null : { usedPercent: monthlyUsed, windowMinutes: 43_200, resetsAt: NOW + 200 * HOUR },
     planType,
     rateLimitResetCredits: credits > 0
-      ? { availableCount: credits, nextExpiresAt: NOW + 24 * HOUR }
+      ? { availableCount: credits, nextExpiresAt: creditExpiresAt ?? (NOW + 24 * HOUR) }
       : { availableCount: 0, nextExpiresAt: null },
     updatedAt,
     error: status === 'ok' ? null : 'mock error',
@@ -70,6 +73,8 @@ function codexHarness(t, {
   initialCodexToml = `model = "gpt-6.3-astra"\nmodel_provider = "openai"\n\n[model_providers.company_fallback]\nname = "Company Gateway"\nbase_url = "https://api.company.test/v1"\nwire_api = "responses"\nrequires_openai_auth = false\nenv_key = "COMPANY_CODEX_API_KEY"\n\n[mcp_servers.demo]\ncommand = "node"\n`,
   env = { COMPANY_CODEX_API_KEY: 'sk-company-test' },
   store: externalStore = null,
+  redeemResetCredit = undefined,
+  resolveAccountHome = undefined,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'orca-codex-rotator-test-'));
   const settingsPath = join(dir, 'agy-settings.json');
@@ -121,6 +126,8 @@ function codexHarness(t, {
     codexConfigPath,
     env,
     enableCodex: true,
+    ...(redeemResetCredit ? { redeemResetCredit } : {}),
+    ...(resolveAccountHome ? { resolveAccountHome } : {}),
     schedule: (fn) => { tick = fn; return 99; },
     cancel: () => {},
   });
@@ -766,4 +773,98 @@ test('Codex openai-relay keeps model_provider=openai, swaps auth.json with backu
   assert.equal(modRes.restored, false);
   assert.equal(modRes.userModified, true);
   assert.equal(readCodexConfigState(h.codexConfigPath).openaiBaseUrl, 'https://custom-user.test/v1');
+});
+
+test('Codex reset credits: strict home validation, manual redeem, and 10-minute non-100% auto-redeem with idempotency ledger', async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'codex-credit-home-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const sysCfg = join(tmpDir, 'config.toml');
+  const sysAuth = join(tmpDir, 'auth.json');
+  writeFileSync(sysAuth, JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: 'sk-test' }), 'utf8');
+  assert.throws(() => resolveCodexAccountHome('../escape', { codexConfigPath: sysCfg }), /无效/);
+  assert.throws(() => resolveCodexAccountHome('system', { codexConfigPath: sysCfg }), /API Key/);
+
+  // Pure expiry matcher checks: >10m skipped, 100%/100% full skipped, <=10m & <100% selected!
+  const mkAcc = (id, fiveRem, weekRem, expOffsetMs) => ({
+    id,
+    identityKey: `id:${id}`,
+    switchable: true,
+    orcaAccountArg: id,
+    fiveHour: { valid: true, remaining: fiveRem },
+    weekly: { valid: true, remaining: weekRem },
+    resetCredits: { availableCount: 1, nextExpiresAt: NOW + expOffsetMs },
+  });
+  assert.equal(findExpiringResetCreditCandidate([mkAcc('far', 50, 80, 11 * 60_000)], { now: NOW }), null);
+  assert.equal(findExpiringResetCreditCandidate([mkAcc('full', 100, 100, 5 * 60_000)], { now: NOW }), null);
+  assert.equal(findExpiringResetCreditCandidate([mkAcc('expired', 50, 80, -1_000)], { now: NOW }), null);
+  const picked = findExpiringResetCreditCandidate([mkAcc('due', 100, 84, 8 * 60_000)], { now: NOW });
+  assert.equal(picked?.account.id, 'due');
+  assert.equal(AUTO_REDEEM_WINDOW_MS, 10 * 60_000);
+
+  // End-to-end manual + auto-redeem with durable idempotency ledger.
+  let at = NOW;
+  let bCredits = 2;
+  let bWeekUsed = 16; // 84% remaining (non-100%)
+  let bExp = NOW + 8 * 60_000; // 8 minutes left (< 10 minutes!)
+  const redeemCalls = [];
+
+  const runCodex = async () => ({
+    codex: {
+      accounts: [codexAccountRow('a', 'a@example.test'), codexAccountRow('b', 'b@example.test')],
+      activeAccountId: 'a',
+      activeAccountIdsByRuntime: { host: 'a', wsl: {} },
+      systemDefault: { hasAuth: false, authKind: 'none' },
+    },
+    rateLimits: {
+      codex: codexRateLimit(20, 10, { updatedAt: at, credits: 1, creditExpiresAt: at + 24 * HOUR }),
+      inactiveCodexAccounts: [{
+        accountId: 'b',
+        rateLimits: codexRateLimit(0, bWeekUsed, { updatedAt: at, credits: bCredits, creditExpiresAt: bExp }),
+      }],
+    },
+  });
+
+  const h = codexHarness(t, {
+    now: () => at,
+    runCodex,
+    codexPrefs: { auto: true, automationMode: 'plugin', source: 'orca', autoRedeemExpiringCredit: false },
+    resolveAccountHome: (arg) => `/mock/codex-accounts/${arg}/home`,
+    redeemResetCredit: async ({ codexHomePath, idempotencyKey }) => {
+      redeemCalls.push({ codexHomePath, idempotencyKey });
+      if (codexHomePath.includes('/b/')) {
+        bCredits = Math.max(0, bCredits - 1);
+        bWeekUsed = 0;
+        bExp = at + 14 * 24 * HOUR;
+      }
+      return { outcome: 'reset' };
+    },
+  });
+
+  // With autoRedeemExpiringCredit=false, ticking must NOT auto-redeem b even with 8m left.
+  await h.handlers.get('codex.refresh')();
+  await h.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(redeemCalls.length, 0);
+
+  // Manual redeem on 'a' works immediately and appends reset_credit to history.
+  const manualRes = await h.handlers.get('codex.redeemResetCredit')({ id: 'a' });
+  assert.equal(manualRes.success, true);
+  assert.equal(manualRes.outcome, 'reset');
+  assert.equal(redeemCalls.length, 1);
+  assert.equal(redeemCalls[0].codexHomePath, '/mock/codex-accounts/a/home');
+  assert.equal((await h.handlers.get('codex.read')()).switchHistory[0].kind, 'reset_credit');
+
+  // Enable autoRedeemExpiringCredit=true -> immediately auto-redeems 'b' (8m left & 84% weekly < 100%)!
+  await h.handlers.get('codex.preferencesSet')({ autoRedeemExpiringCredit: true });
+  assert.equal(redeemCalls.length, 2);
+  assert.equal(redeemCalls[1].codexHomePath, '/mock/codex-accounts/b/home');
+  assert.equal(bCredits, 1);
+  assert.equal(bWeekUsed, 0);
+
+  // Subsequent ticks must NOT double-spend even if expiry remained unchanged.
+  bExp = NOW + 8 * 60_000;
+  bWeekUsed = 5;
+  await h.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(redeemCalls.length, 2);
 });

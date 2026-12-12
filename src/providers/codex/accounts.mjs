@@ -317,6 +317,13 @@ export function withCodexOrcaIdentity(cockpit, orca) {
     const orcaAccountArg = matchedOrca?.orcaAccountArg ?? null;
     const active = Boolean(matchedOrca && orca && matchedOrca.id === orca.activeAccountId);
     const activeViaSystemDefault = Boolean(active && matchedOrca?.activeViaSystemDefault);
+    const cockpitCredits = account.usage?.resetCredits ?? null;
+    const orcaCredits = matchedOrca?.resetCredits ?? null;
+    let resetCredits = cockpitCredits ?? orcaCredits;
+    if (cockpitCredits && orcaCredits && cockpitCredits.availableCount > 0 &&
+      !Number.isFinite(cockpitCredits.nextExpiresAt) && Number.isFinite(orcaCredits.nextExpiresAt)) {
+      resetCredits = { ...cockpitCredits, nextExpiresAt: orcaCredits.nextExpiresAt };
+    }
     return {
       ...account,
       orcaId,
@@ -333,7 +340,7 @@ export function withCodexOrcaIdentity(cockpit, orca) {
         id: account.id,
       }),
       planType: account.planType || matchedOrca?.planType || null,
-      resetCredits: account.usage?.resetCredits ?? matchedOrca?.resetCredits ?? null,
+      resetCredits,
       isSystemDefault: Boolean(matchedOrca?.isSystemDefault),
       active,
       activeViaSystemDefault,

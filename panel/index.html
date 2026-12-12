@@ -48,7 +48,7 @@
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; width: 100%; overflow-x: hidden; background: var(--bg); color: var(--fg); font: 12.5px/1.45 var(--orca-font-sans, "Geist", system-ui, -apple-system, sans-serif); -webkit-font-smoothing: antialiased; }
-  main { width: 100%; max-width: 760px; margin-inline: auto; padding: 10px 10px 16px; display: grid; gap: 10px; }
+  main { width: 100%; max-width: 980px; margin-inline: auto; padding: 10px 12px 18px; display: grid; gap: 10px; }
   .tab-panel { display: grid; gap: 10px; min-width: 0; }
   h1, h2, p, ul { margin: 0; }
   code { font: 11px/1.3 var(--orca-font-mono, ui-monospace, SFMono-Regular, monospace); padding: 1px 4px; border-radius: 4px; background: var(--muted); }
@@ -154,17 +154,30 @@
   .badge.info { background: color-mix(in srgb, var(--info) 12%, transparent); color: var(--info); }
   .badge.outline { background: transparent; border-color: var(--border); }
 
-  /* Account list */
+  /* Account list (2-up grid on desktop/tab view, 1-up on narrow sidebars) */
   .section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-inline: 2px; }
   .section-title { font-size: 11.5px; font-weight: 650; color: var(--quiet); }
-  .list { list-style: none; padding: 0; margin: 0; display: grid; gap: 7px; min-width: 0; }
-  .account { position: relative; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); padding: 9px 11px; display: grid; gap: 7px; min-width: 0; overflow: hidden; }
+  .list { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; align-items: stretch; }
+  .account { position: relative; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); padding: 9px 10px; display: grid; gap: 7px; align-content: start; min-width: 0; overflow: hidden; }
   .account[data-active="true"] { border-color: color-mix(in srgb, var(--healthy) 42%, var(--border)); background: color-mix(in srgb, var(--healthy) 3.5%, var(--card)); box-shadow: inset 3px 0 0 var(--healthy); }
   .account[data-active="true"][data-low="true"] { border-color: color-mix(in srgb, var(--warning) 44%, var(--border)); background: color-mix(in srgb, var(--warning) 4%, var(--card)); box-shadow: inset 3px 0 0 var(--warning); }
   .account[data-excluded="true"] { opacity: .62; }
-  .account-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+  .account-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; min-width: 0; }
   .account-name { font-size: 12.5px; font-weight: 650; color: var(--fg); overflow-wrap: anywhere; line-height: 1.3; min-width: 0; flex: 1; }
-  .account-actions { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
+  .account-actions { display: flex; align-items: center; gap: 3px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
+  button.redeem { border-color: color-mix(in srgb, var(--healthy) 42%, var(--border)); color: var(--healthy); background: color-mix(in srgb, var(--healthy) 7%, var(--card)); }
+  button.redeem:not(:disabled):hover { background: color-mix(in srgb, var(--healthy) 14%, var(--card)); color: var(--healthy); }
+  button.redeem.urgent { border-color: color-mix(in srgb, var(--warning) 50%, var(--border)); color: var(--warning); background: color-mix(in srgb, var(--warning) 9%, var(--card)); }
+  button.redeem.urgent:not(:disabled):hover { background: color-mix(in srgb, var(--warning) 16%, var(--card)); color: var(--warning); }
+
+  /* Confirmation modal */
+  .modal-backdrop { position: fixed; inset: 0; z-index: 40; background: rgba(0, 0, 0, .42); display: flex; align-items: center; justify-content: center; padding: 14px; }
+  .modal-card { width: 100%; max-width: 360px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); color: var(--card-fg); padding: 14px; display: grid; gap: 10px; box-shadow: 0 12px 32px rgba(0, 0, 0, .24); }
+  .modal-title { font-size: 13.5px; font-weight: 650; color: var(--fg); }
+  .modal-grid { display: grid; gap: 5px; padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); font-size: 11.5px; }
+  .modal-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+  .modal-row strong { color: var(--fg); overflow-wrap: anywhere; text-align: right; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 6px; padding-top: 2px; }
 
   /* Meters */
   .meters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px; min-width: 0; }
@@ -188,6 +201,9 @@
   .rules { margin: 0; padding-inline-start: 16px; display: grid; gap: 4px; font-size: 11px; color: var(--quiet); }
   [hidden] { display: none !important; }
 
+  @media (max-width: 519px) {
+    .list { grid-template-columns: 1fr; }
+  }
   @media (max-width: 340px) {
     main { padding: 8px 8px 14px; }
     .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -370,6 +386,7 @@
       <div class="switch-strip">
         <label class="toggle"><input id="codex-auto" type="checkbox" disabled><span>自动轮换</span></label>
         <label class="toggle"><input id="codex-api-fallback" type="checkbox" disabled><span>全低切 API</span></label>
+        <label class="toggle" title="重置券距过期 ≤ 10 分钟且账号非 100% 满额时自动兑换，防止过期浪费"><input id="codex-auto-redeem" type="checkbox" disabled><span>到期前 10m 用券</span></label>
         <label class="toggle"><input id="codex-mask" type="checkbox" disabled><span>隐藏邮箱</span></label>
       </div>
     </section>
@@ -481,13 +498,30 @@
       <div class="details-body">
         <ul class="rules">
           <li>5h &lt; <span id="codex-five-hour-floor"></span>% 或周 &lt; <span id="codex-weekly-floor"></span>% 提前切换；用满 <span id="codex-upgrade-minutes"></span> 分钟择优切换。</li>
-          <li>System Default 同号自动去重，WSL 账号自动隔离；月度席位与重置券仅展示。</li>
+          <li>System Default 同号自动去重，WSL 账号自动隔离；重置券支持手动二次确认兑换，或开启「到期前 10m 用券」在非 100% 满额时自动防浪费。</li>
           <li>API 网关保底保持 <code>model_provider = "openai"</code>，临时写入 <code>openai_base_url</code> 并原子切换 <code>auth.json</code>（备份原 OAuth），新老会话与回血还原全双向无缝。</li>
         </ul>
       </div>
     </details>
   </div>
 </main>
+
+<div id="codex-redeem-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="codex-redeem-title" hidden>
+  <div class="modal-card">
+    <h2 id="codex-redeem-title" class="modal-title">确认消耗 1 张 Codex 重置券？</h2>
+    <div class="modal-grid">
+      <div class="modal-row"><span class="quiet">目标账号</span><strong id="codex-redeem-account">—</strong></div>
+      <div class="modal-row"><span class="quiet">当前额度</span><strong id="codex-redeem-quota" class="number">—</strong></div>
+      <div class="modal-row"><span class="quiet">可用重置券</span><strong id="codex-redeem-count" class="number">—</strong></div>
+      <div class="modal-row"><span class="quiet">最近过期</span><strong id="codex-redeem-expiry" class="number">—</strong></div>
+    </div>
+    <p id="codex-redeem-warn" class="message warn" hidden></p>
+    <div class="modal-actions">
+      <button id="codex-redeem-cancel" type="button">取消</button>
+      <button id="codex-redeem-confirm" class="primary" type="button">确认兑换</button>
+    </div>
+  </div>
+</div>
 <script>
   const $ = (id) => document.getElementById(id);
   const scoreFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
@@ -520,6 +554,7 @@
   let lastSyncedFallbackBaseUrl = null;
   let lastSyncedFallbackModel = null;
   let manualProviderEntry = false;
+  let pendingRedeemAccountId = null;
 
   function setActiveTab(tab) {
     activeTab = tab === 'codex' ? 'codex' : 'antigravity';
@@ -634,6 +669,7 @@
       case 'api_fallback': return ['保底', 'low'];
       case 'api_recover': return ['回血', 'good'];
       case 'provider_manual': return ['模式', ''];
+      case 'reset_credit': return ['重置券', 'info'];
       case 'sync': return ['对齐', ''];
       default: return ['记录', ''];
     }
@@ -1019,6 +1055,7 @@
     $('codex-mode-plugin').disabled = $('codex-mode-native').disabled = blocked || !state;
     $('codex-fallback-mode').disabled = blocked || !state;
     $('codex-cockpit-active-refresh').disabled = blocked || !state;
+    $('codex-auto-redeem').disabled = blocked || !state;
     $('codex-mask').disabled = blocked || !state;
     if (!state) return;
 
@@ -1037,6 +1074,7 @@
       $('codex-cockpit-active-refresh').checked = !!state.cockpitActiveRefresh;
       $('codex-auto').checked = !!state.auto;
       $('codex-api-fallback').checked = !!state.apiFallback;
+      $('codex-auto-redeem').checked = !!state.autoRedeemExpiringCredit;
       $('codex-mask').checked = !!state.masked;
       if (lastSyncedFallbackProvider !== (state.fallbackProvider || '')) {
         lastSyncedFallbackProvider = state.fallbackProvider || '';
@@ -1239,6 +1277,18 @@
       skipBtn.disabled = blocked || !hasData;
       skipBtn.addEventListener('click', () => codexAction('codex.toggleSkip', { id: item.id }));
       actions.append(skipBtn);
+      if (item.resetCredits?.availableCount > 0 && item.switchable) {
+        const expMs = Number.isFinite(item.resetCredits.nextExpiresAt) ? item.resetCredits.nextExpiresAt - now : null;
+        const urgent = expMs !== null && expMs > 0 && expMs <= 2 * 3_600_000;
+        const redeemBtn = node('button', '用重置券', `compact redeem${urgent ? ' urgent' : ''}`);
+        redeemBtn.type = 'button';
+        redeemBtn.disabled = blocked || !live;
+        redeemBtn.title = Number.isFinite(item.resetCredits.nextExpiresAt)
+          ? `最近过期：${stamp.format(item.resetCredits.nextExpiresAt)}（点击后需二次确认）`
+          : '消耗 1 张重置券重置额度（需二次确认）';
+        redeemBtn.addEventListener('click', () => openRedeemModal(item, now));
+        actions.append(redeemBtn);
+      }
       if (!item.active && item.switchable) {
         const button = node('button', '切换', 'compact');
         button.type = 'button';
@@ -1257,9 +1307,13 @@
         badges.append(node('span', text, 'badge'));
       }
       if (item.resetCredits?.availableCount > 0) {
-        const creditBadge = node('span', `重置券 ×${item.resetCredits.availableCount}`, 'badge good');
-        if (Number.isFinite(item.resetCredits.nextExpiresAt)) {
-          creditBadge.title = `最近过期：${stamp.format(item.resetCredits.nextExpiresAt)}`;
+        const expAt = item.resetCredits.nextExpiresAt;
+        const expMs = Number.isFinite(expAt) ? expAt - now : null;
+        const urgent = expMs !== null && expMs > 0 && expMs <= 2 * 3_600_000;
+        const expLabel = expMs !== null && expMs > 0 ? ` · ${resetCountdown(expAt, now)}到期` : '';
+        const creditBadge = node('span', `重置券 ×${item.resetCredits.availableCount}${expLabel}`, `badge ${urgent ? 'warn' : 'good'}`);
+        if (Number.isFinite(expAt)) {
+          creditBadge.title = `最近过期：${stamp.format(expAt)}`;
         }
         badges.append(creditBadge);
       }
@@ -1300,6 +1354,34 @@
     }
     list.replaceChildren(fragment);
     focusTarget?.focus();
+  }
+
+  function openRedeemModal(item, now = Date.now()) {
+    pendingRedeemAccountId = item.id;
+    $('codex-redeem-account').textContent = item.label;
+    const quotaText = item.monthlyOnly
+      ? (item.monthly ? `月度 ${item.monthly.remaining}%` : '未知')
+      : `5h ${item.fiveHour ? `${item.fiveHour.remaining}%` : '—'} · 周 ${item.weekly ? `${item.weekly.remaining}%` : '—'}`;
+    $('codex-redeem-quota').textContent = quotaText;
+    $('codex-redeem-count').textContent = `${item.resetCredits?.availableCount ?? 0} 张`;
+    const expAt = item.resetCredits?.nextExpiresAt;
+    $('codex-redeem-expiry').textContent = Number.isFinite(expAt)
+      ? `${resetCountdown(expAt, now)}（${stamp.format(expAt)}）`
+      : '未知';
+    const isFull = item.monthlyOnly
+      ? item.monthly?.remaining === 100
+      : (item.fiveHour?.remaining === 100 && item.weekly?.remaining === 100);
+    const warnEl = $('codex-redeem-warn');
+    warnEl.hidden = !isFull;
+    warnEl.textContent = isFull ? '当前 5h 与周额度均为 100%，立即兑换通常会返回“无需重置”。' : '';
+    $('codex-redeem-confirm').disabled = codexBusy || !!codexState?.switching;
+    $('codex-redeem-modal').hidden = false;
+    $('codex-redeem-cancel').focus();
+  }
+
+  function closeRedeemModal() {
+    pendingRedeemAccountId = null;
+    $('codex-redeem-modal').hidden = true;
   }
 
   async function codexAction(method, payload, success = '') {
@@ -1396,7 +1478,20 @@
   $('codex-cockpit-active-refresh').addEventListener('change', (event) => codexAction('codex.preferencesSet', { cockpitActiveRefresh: event.target.checked }));
   $('codex-auto').addEventListener('change', (event) => codexAction('codex.preferencesSet', { auto: event.target.checked }));
   $('codex-api-fallback').addEventListener('change', (event) => codexAction('codex.preferencesSet', { apiFallback: event.target.checked }));
+  $('codex-auto-redeem').addEventListener('change', (event) => codexAction('codex.preferencesSet', { autoRedeemExpiringCredit: event.target.checked }));
   $('codex-mask').addEventListener('change', (event) => codexAction('codex.preferencesSet', { masked: event.target.checked }));
+  $('codex-redeem-cancel').addEventListener('click', closeRedeemModal);
+  $('codex-redeem-modal').addEventListener('click', (event) => {
+    if (event.target === $('codex-redeem-modal')) closeRedeemModal();
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !$('codex-redeem-modal').hidden) closeRedeemModal();
+  });
+  $('codex-redeem-confirm').addEventListener('click', () => {
+    const id = pendingRedeemAccountId;
+    closeRedeemModal();
+    if (id) void codexAction('codex.redeemResetCredit', { id });
+  });
   $('codex-resume').addEventListener('click', () => codexAction('codex.preferencesSet', { resume: true }, '已恢复自动轮换。'));
   $('codex-toggle-provider').addEventListener('click', () => {
     const targetMode = codexState?.providerMode === 'api' ? 'account' : 'api';
