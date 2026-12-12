@@ -648,13 +648,14 @@ export function createCodexController(orca, {
         return { success: true };
       }
 
-      // custom-provider mode: surgical root-preamble update of ~/.codex/config.toml + Orca accountHome change.
-      // Flipping Orca's selected Codex account (managed <-> system) changes CODEX_HOME so Orca automatically
-      // retires live idle `codex app-server` children and migrates already-open chats on their next message.
+      // custom-provider mode: surgical root-preamble update of ~/.codex/config.toml + switch Orca to `system`.
+      // Orca recognizes System Default (~/.codex) as `authKind: "api-key"` when model_provider skips OpenAI auth,
+      // and flipping CODEX_HOME (managed -> system, or bouncing via a managed home if already on system) causes
+      // Orca to retire idle `codex app-server` processes and migrate already-open chats on their next message.
       const previousHostId = raw?.rawActiveHostId ?? null;
-      const fallbackHomeArg = previousHostId !== null
-        ? 'system'
-        : (raw?.accounts?.find((item) => item.switchable && !item.isSystemDefault && item.orcaAccountArg)?.orcaAccountArg ?? null);
+      const bounceArg = previousHostId === null
+        ? (raw?.accounts?.find((item) => item.switchable && !item.isSystemDefault && item.orcaAccountArg)?.orcaAccountArg ?? null)
+        : null;
       const { state, origin } = applyCustomProviderFallback(codexConfigPath, {
         fallbackProvider: prefs.fallbackProvider,
         fallbackModel: prefs.fallbackModel,
@@ -665,20 +666,23 @@ export function createCodexController(orca, {
       configState = state;
 
       let switchedHome = false;
-      if (fallbackHomeArg) {
-        const expectedHostId = fallbackHomeArg === 'system' ? null : fallbackHomeArg;
+      if (previousHostId !== null || bounceArg) {
         try {
-          const selection = await run(['account', 'select', '--agent', 'codex', '--account', fallbackHomeArg, '--json']);
+          if (bounceArg) {
+            await run(['account', 'select', '--agent', 'codex', '--account', bounceArg, '--json']);
+            if (disposed) return refusal('插件已停止。');
+          }
+          const selection = await run(['account', 'select', '--agent', 'codex', '--account', 'system', '--json']);
           if (disposed) return refusal('插件已停止。');
           const verified = parseCodexSelectResult(selection);
-          if (verified.activeHostId !== expectedHostId) {
-            throw new OrcaFailure('Orca 未确认切换 Codex 运行目录。');
+          if (verified.activeHostId !== null) {
+            throw new OrcaFailure('Orca 未确认切至系统默认（API）目录。');
           }
           switchedHome = true;
         } catch (selectErr) {
           let committed = false;
           try {
-            committed = parseCodexOrcaSnapshot(await run(LIST_ALL)).rawActiveHostId === expectedHostId;
+            committed = parseCodexOrcaSnapshot(await run(LIST_ALL)).rawActiveHostId === null;
           } catch { /* Treat unreadable state as uncommitted for rollback safety. */ }
           if (committed) {
             await savePrefs({ ...prefs, autoFallbackActive: automatically, fallbackOrigin: origin });
@@ -697,8 +701,8 @@ export function createCodexController(orca, {
       if (switchedHome) await readAccounts(false, false);
       const modelNote = origin.appliedModel ? `（模型：${origin.appliedModel}）` : '';
       const text = switchedHome
-        ? `已切至自定义 Provider「${origin.appliedProvider}」${modelNote}并切换 Orca 运行目录；新会话立即生效，已打开的空闲聊天将在下次发消息时自动迁移并重启生效。`
-        : `已将 ~/.codex/config.toml 切至自定义 Provider「${origin.appliedProvider}」${modelNote}（暂无其他账号目录可触发热切换，已打开的会话请重开生效）。`;
+        ? `已切至自定义 Provider「${origin.appliedProvider}」${modelNote}并将 Orca 切到「系统默认」；新会话立即生效，已打开的空闲聊天将在下次发消息时自动迁移并重启生效。`
+        : `已将 ~/.codex/config.toml 切至自定义 Provider「${origin.appliedProvider}」${modelNote}（暂无托管账号可触发热切换，已打开的会话请重开生效）。`;
       lastSwitchNotice = { id: ++noticeSeq, text };
       historyStore.append({
         kind: automatically ? 'api_fallback' : 'provider_manual',
@@ -805,7 +809,6 @@ export function createCodexController(orca, {
 
     const currentHostId = raw?.rawActiveHostId ?? null;
     let recoveryTarget = (best && best.switchable && best.orcaId !== currentHostId) ? best : null;
-    let recoverToSystem = false;
     if (!recoveryTarget) {
       const prevId = originBefore?.previousAccountId;
       const prevMatch = prevId
@@ -815,8 +818,6 @@ export function createCodexController(orca, {
         recoveryTarget = prevMatch;
       } else if (currentHostId === null) {
         recoveryTarget = raw?.accounts?.find((item) => item.switchable && !item.isSystemDefault) ?? null;
-      } else if (originBefore && originBefore.previousAccountId === null) {
-        recoverToSystem = true;
       }
     }
 
@@ -840,39 +841,13 @@ export function createCodexController(orca, {
         }
         return switched;
       }
-    } else if (recoverToSystem) {
-      switching = true;
-      publish();
+    } else if (currentHostId) {
+      // Already on a managed account (e.g. upgraded from older plugin): re-select it so Orca mirrors restored config.toml.
       try {
-        const selection = await run(['account', 'select', '--agent', 'codex', '--account', 'system', '--json']);
-        if (disposed) return refusal('插件已停止。');
-        const verified = parseCodexSelectResult(selection);
-        if (verified.activeHostId !== null) throw new OrcaFailure('Orca 未确认切回 System Default。');
+        await run(['account', 'select', '--agent', 'codex', '--account', currentHostId, '--json']);
         await readAccounts(false, false);
-        if (automatically) safety.recordSwitch(now());
-      } catch (err) {
-        let committed = false;
-        try {
-          committed = parseCodexOrcaSnapshot(await run(LIST_ALL)).rawActiveHostId === null;
-        } catch { /* Treat unreadable state as uncommitted for rollback safety. */ }
-        if (!committed && originBefore) {
-          try {
-            const rolled = applyCustomProviderFallback(codexConfigPath, {
-              fallbackProvider: originBefore.appliedProvider,
-              fallbackModel: originBefore.appliedModel,
-              savedOrigin: originBefore,
-              now,
-            });
-            configState = rolled.state;
-          } catch { /* Preserve primary error. */ }
-        } else {
-          await savePrefs({ ...prefs, autoFallbackActive: false, fallbackOrigin: null });
-        }
-        if (automatically) paused = true;
-        return refusal(explain(err, '无法切回 Codex System Default 账号。'));
-      } finally {
-        switching = false;
-      }
+      } catch { /* Config is already restored; next launch mirrors it as well. */ }
+      if (automatically) safety.recordSwitch(now());
     } else if (automatically) {
       safety.recordSwitch(now());
     }
