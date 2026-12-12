@@ -228,10 +228,17 @@ export function sanitizeFallbackOrigin(value) {
     appliedProvider,
     appliedModel: cleanText(value.appliedModel) || null,
     appliedAt: Number.isFinite(value.appliedAt) ? value.appliedAt : null,
+    previousAccountId: cleanText(value.previousAccountId) || null,
   };
 }
 
-export function applyCustomProviderFallback(configPath, { fallbackProvider, fallbackModel = null, savedOrigin = null, now = Date.now }) {
+export function applyCustomProviderFallback(configPath, {
+  fallbackProvider,
+  fallbackModel = null,
+  savedOrigin = null,
+  previousAccountId = null,
+  now = Date.now,
+}) {
   const providerId = cleanText(fallbackProvider);
   if (!providerId || providerId === 'openai') {
     throw new OrcaFailure('请先配置有效的自定义保底 Provider ID（不能为 openai）。');
@@ -249,6 +256,7 @@ export function applyCustomProviderFallback(configPath, { fallbackProvider, fall
     appliedProvider: providerId,
     appliedModel: modelName,
     appliedAt: now(),
+    previousAccountId: cleanText(previousAccountId) || null,
   };
   const patch = { model_provider: providerId };
   if (modelName) patch.model = modelName;

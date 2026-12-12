@@ -426,10 +426,10 @@ test('Codex custom-provider TOML surgical patch, crash recovery, user-edit prote
     if (args[1] === 'select') {
       if (selectBehavior === 'fail-uncommitted') throw new Error('network error');
       if (selectBehavior === 'fail-after-commit') {
-        active = args[5];
+        active = args[5] === 'system' ? null : args[5];
         throw new Error('config mirror warning');
       }
-      active = args[5];
+      active = args[5] === 'system' ? null : args[5];
       return {
         accounts: [codexAccountRow('a', 'a@example.test'), codexAccountRow('b', 'b@example.test')],
         activeAccountId: active,
@@ -441,7 +441,9 @@ test('Codex custom-provider TOML surgical patch, crash recovery, user-edit prote
         accounts: [codexAccountRow('a', 'a@example.test'), codexAccountRow('b', 'b@example.test')],
         activeAccountId: active,
         activeAccountIdsByRuntime: { host: active, wsl: {} },
-        systemDefault: { hasAuth: false, authKind: 'none' },
+        systemDefault: active === null
+          ? { hasAuth: true, authKind: 'api-key', email: null }
+          : { hasAuth: false, authKind: 'none' },
       },
       rateLimits: {},
     };
@@ -462,7 +464,7 @@ test('Codex custom-provider TOML surgical patch, crash recovery, user-edit prote
         resetCredits: null,
       },
     })),
-    activeAccountId: `cpt-${active}`,
+    activeAccountId: active ? `cpt-${active}` : null,
   });
 
   const h1 = codexHarness(t, { now: () => at, runCodex, readCockpitCodex, store: sharedStore });
@@ -470,10 +472,11 @@ test('Codex custom-provider TOML surgical patch, crash recovery, user-edit prote
   await h1.tick();
   await new Promise((resolve) => setTimeout(resolve, 25));
 
-  // Entered custom-provider API fallback and persisted origin!
+  // Entered custom-provider API fallback, switched Orca to 'system' (CODEX_HOME flip), and persisted origin!
   const cfgInFallback = readCodexConfigState(h1.codexConfigPath);
   assert.equal(cfgInFallback.modelProvider, 'company_fallback');
   assert.equal(cfgInFallback.model, 'gpt-5-fallback');
+  assert.equal(active, null);
   assert.equal((await h1.handlers.get('codex.read')()).autoFallbackActive, true);
 
   // Case A: account 'b' recovers, select fails WITHOUT committing -> config.toml rolls back to company_fallback!
@@ -540,7 +543,7 @@ test('Codex custom-provider auto-selects single provider, avoids pausing when un
   let active = 'a';
   const runCodex = async (args) => {
     if (args[1] === 'select') {
-      active = args[5];
+      active = args[5] === 'system' ? null : args[5];
       return {
         accounts: [codexAccountRow('a', 'a@example.test'), codexAccountRow('b', 'b@example.test')],
         activeAccountId: active,
@@ -552,11 +555,15 @@ test('Codex custom-provider auto-selects single provider, avoids pausing when un
         accounts: [codexAccountRow('a', 'a@example.test'), codexAccountRow('b', 'b@example.test')],
         activeAccountId: active,
         activeAccountIdsByRuntime: { host: active, wsl: {} },
-        systemDefault: { hasAuth: false, authKind: 'none' },
+        systemDefault: active === null
+          ? { hasAuth: true, authKind: 'api-key', email: null }
+          : { hasAuth: false, authKind: 'none' },
       },
       rateLimits: {
-        codex: codexRateLimit(96, 10, { updatedAt: at }),
-        inactiveCodexAccounts: [{ accountId: 'b', rateLimits: codexRateLimit(98, 10, { updatedAt: at }) }],
+        codex: active ? codexRateLimit(96, 10, { updatedAt: at }) : codexRateLimit(null, null, { status: 'unavailable', updatedAt: at }),
+        inactiveCodexAccounts: ['a', 'b']
+          .filter((id) => id !== active)
+          .map((id) => ({ accountId: id, rateLimits: codexRateLimit(98, 10, { updatedAt: at }) })),
       },
     };
   };
@@ -593,13 +600,20 @@ test('Codex custom-provider auto-selects single provider, avoids pausing when un
   assert.equal(stUnconfigured.providerMode, 'account');
   assert.match(stUnconfigured.policy, /选定自定义保底 Provider/);
 
-  // Selecting gw_a immediately saves AND enters API fallback without waiting for next timer tick.
+  // Selecting gw_a immediately saves AND enters API fallback (switching Orca to system) without waiting for next tick.
   await hUnconfigured.handlers.get('codex.preferencesSet')({ fallbackProvider: 'gw_a' });
   const stAfterPick = await hUnconfigured.handlers.get('codex.read')();
   assert.equal(stAfterPick.fallbackProvider, 'gw_a');
   assert.equal(stAfterPick.providerMode, 'api');
   assert.equal(stAfterPick.autoFallbackActive, true);
+  assert.equal(active, null);
   assert.equal(readCodexConfigState(hUnconfigured.codexConfigPath).modelProvider, 'gw_a');
+
+  // Manual switch back to account mode while all accounts remain low restores config.toml AND returns Orca to previousAccountId ('a').
+  const backRes = await hUnconfigured.handlers.get('codex.providerSet')({ mode: 'account' });
+  assert.equal(backRes.success, true);
+  assert.equal(active, 'a');
+  assert.equal(readCodexConfigState(hUnconfigured.codexConfigPath).modelProvider, 'openai');
 
   // Case 2: single provider in config.toml -> switching fallbackMode to custom-provider auto-fills it.
   const hSingle = codexHarness(t, {

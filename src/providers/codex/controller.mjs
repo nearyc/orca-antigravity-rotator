@@ -648,20 +648,57 @@ export function createCodexController(orca, {
         return { success: true };
       }
 
-      // custom-provider mode: surgical root-preamble update of ~/.codex/config.toml
-      const { state, origin, providerEntry } = applyCustomProviderFallback(codexConfigPath, {
+      // custom-provider mode: surgical root-preamble update of ~/.codex/config.toml + Orca accountHome change.
+      // Flipping Orca's selected Codex account (managed <-> system) changes CODEX_HOME so Orca automatically
+      // retires live idle `codex app-server` children and migrates already-open chats on their next message.
+      const previousHostId = raw?.rawActiveHostId ?? null;
+      const fallbackHomeArg = previousHostId !== null
+        ? 'system'
+        : (raw?.accounts?.find((item) => item.switchable && !item.isSystemDefault && item.orcaAccountArg)?.orcaAccountArg ?? null);
+      const { state, origin } = applyCustomProviderFallback(codexConfigPath, {
         fallbackProvider: prefs.fallbackProvider,
         fallbackModel: prefs.fallbackModel,
         savedOrigin: prefs.fallbackOrigin,
+        previousAccountId: previousHostId,
         now,
       });
       configState = state;
+
+      let switchedHome = false;
+      if (fallbackHomeArg) {
+        const expectedHostId = fallbackHomeArg === 'system' ? null : fallbackHomeArg;
+        try {
+          const selection = await run(['account', 'select', '--agent', 'codex', '--account', fallbackHomeArg, '--json']);
+          if (disposed) return refusal('插件已停止。');
+          const verified = parseCodexSelectResult(selection);
+          if (verified.activeHostId !== expectedHostId) {
+            throw new OrcaFailure('Orca 未确认切换 Codex 运行目录。');
+          }
+          switchedHome = true;
+        } catch (selectErr) {
+          let committed = false;
+          try {
+            committed = parseCodexOrcaSnapshot(await run(LIST_ALL)).rawActiveHostId === expectedHostId;
+          } catch { /* Treat unreadable state as uncommitted for rollback safety. */ }
+          if (committed) {
+            await savePrefs({ ...prefs, autoFallbackActive: automatically, fallbackOrigin: origin });
+            await readAccounts(false, false);
+          } else {
+            try {
+              const rolled = restoreCustomProviderFallback(codexConfigPath, origin);
+              configState = rolled.state;
+            } catch { /* Preserve primary select error. */ }
+          }
+          throw selectErr;
+        }
+      }
+
       await savePrefs({ ...prefs, autoFallbackActive: automatically, fallbackOrigin: origin });
-      const envKey = providerEntry.envKey;
-      const missingEnv = envKey && !env?.[envKey]?.trim();
-      const keyHint = missingEnv ? `（未在当前环境变量检测到 ${envKey}，请确认已在系统或 Orca 环境变量中配置）` : '';
-      const modelNote = origin.appliedModel ? `，模型已切至 ${origin.appliedModel}` : '';
-      const text = `已将 ~/.codex/config.toml 切至自定义 Provider「${origin.appliedProvider}」${modelNote}（注意：此修改为全局配置，也会影响 Orca 之外新启动的 Codex；已打开的会话请新建或重开生效）${keyHint}。`;
+      if (switchedHome) await readAccounts(false, false);
+      const modelNote = origin.appliedModel ? `（模型：${origin.appliedModel}）` : '';
+      const text = switchedHome
+        ? `已切至自定义 Provider「${origin.appliedProvider}」${modelNote}并切换 Orca 运行目录；新会话立即生效，已打开的空闲聊天将在下次发消息时自动迁移并重启生效。`
+        : `已将 ~/.codex/config.toml 切至自定义 Provider「${origin.appliedProvider}」${modelNote}（暂无其他账号目录可触发热切换，已打开的会话请重开生效）。`;
       lastSwitchNotice = { id: ++noticeSeq, text };
       historyStore.append({
         kind: automatically ? 'api_fallback' : 'provider_manual',
@@ -766,8 +803,25 @@ export function createCodexController(orca, {
       return refusal(text);
     }
 
-    if (best && !best.active && best.switchable) {
-      const switched = await select(best.id, automatically, { skipNotify: true, recovering: true });
+    const currentHostId = raw?.rawActiveHostId ?? null;
+    let recoveryTarget = (best && best.switchable && best.orcaId !== currentHostId) ? best : null;
+    let recoverToSystem = false;
+    if (!recoveryTarget) {
+      const prevId = originBefore?.previousAccountId;
+      const prevMatch = prevId
+        ? raw?.accounts?.find((item) => item.switchable && !item.isSystemDefault && (item.orcaId === prevId || item.id === prevId))
+        : null;
+      if (prevMatch && prevMatch.orcaId !== currentHostId) {
+        recoveryTarget = prevMatch;
+      } else if (currentHostId === null) {
+        recoveryTarget = raw?.accounts?.find((item) => item.switchable && !item.isSystemDefault) ?? null;
+      } else if (originBefore && originBefore.previousAccountId === null) {
+        recoverToSystem = true;
+      }
+    }
+
+    if (recoveryTarget) {
+      const switched = await select(recoveryTarget.id, automatically, { skipNotify: true, recovering: true });
       if (!switched?.success) {
         // Problem 5 fix: ONLY roll back config.toml if Orca did NOT commit the account switch!
         if (!switched?.committed && originBefore) {
@@ -786,12 +840,45 @@ export function createCodexController(orca, {
         }
         return switched;
       }
+    } else if (recoverToSystem) {
+      switching = true;
+      publish();
+      try {
+        const selection = await run(['account', 'select', '--agent', 'codex', '--account', 'system', '--json']);
+        if (disposed) return refusal('插件已停止。');
+        const verified = parseCodexSelectResult(selection);
+        if (verified.activeHostId !== null) throw new OrcaFailure('Orca 未确认切回 System Default。');
+        await readAccounts(false, false);
+        if (automatically) safety.recordSwitch(now());
+      } catch (err) {
+        let committed = false;
+        try {
+          committed = parseCodexOrcaSnapshot(await run(LIST_ALL)).rawActiveHostId === null;
+        } catch { /* Treat unreadable state as uncommitted for rollback safety. */ }
+        if (!committed && originBefore) {
+          try {
+            const rolled = applyCustomProviderFallback(codexConfigPath, {
+              fallbackProvider: originBefore.appliedProvider,
+              fallbackModel: originBefore.appliedModel,
+              savedOrigin: originBefore,
+              now,
+            });
+            configState = rolled.state;
+          } catch { /* Preserve primary error. */ }
+        } else {
+          await savePrefs({ ...prefs, autoFallbackActive: false, fallbackOrigin: null });
+        }
+        if (automatically) paused = true;
+        return refusal(explain(err, '无法切回 Codex System Default 账号。'));
+      } finally {
+        switching = false;
+      }
     } else if (automatically) {
       safety.recordSwitch(now());
     }
 
     await savePrefs({ ...prefs, autoFallbackActive: false, fallbackOrigin: null });
-    const targetAccount = best ?? raw?.accounts?.find((item) => item.id === raw?.activeAccountId) ?? null;
+    const targetAccount = recoveryTarget ?? best ?? raw?.accounts?.find((item) => item.id === raw?.activeAccountId) ?? null;
     const idx = targetAccount ? Math.max(0, raw.accounts.findIndex((item) => item.id === targetAccount.id)) : 0;
     historyStore.append({
       kind: 'api_recover',
@@ -883,6 +970,7 @@ export function createCodexController(orca, {
       await ready;
       syncConfigState();
       if (configState.error) return refusal(configState.error);
+      if (!raw) await readAccounts(false, false);
       if (targetMode === 'account') {
         const ranked = raw ? rankAccounts(raw, now(), rankingOptions()) : null;
         const best = ranked?.best ?? null;
