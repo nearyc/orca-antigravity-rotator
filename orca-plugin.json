@@ -3,9 +3,9 @@
   "manifestVersion": 2,
   "id": "antigravity-rotator",
   "publisher": "syharipf",
-  "name": "Antigravity 账号切换",
-  "version": "1.0.0",
-  "description": "查看本机 Antigravity 账号的 Gemini 剩余额度和综合评分，推荐候补账号，并可开启低额度自动轮换。",
+  "name": "Antigravity & Codex 账号切换",
+  "version": "1.1.0",
+  "description": "同时监控与自动轮换本机 Antigravity（Gemini）与 Codex 账号额度，支持综合评分、提前切号、独立切换历史与 API 保底。",
   "license": "MIT",
   "author": { "name": "syharipf" },
   "repository": "https://github.com/Syharipf/orca-agy-rotator",
@@ -18,14 +18,15 @@
     "panels": [
       {
         "id": "antigravity-switcher",
-        "title": "Antigravity 账号",
+        "title": "账号轮换",
         "icon": "refresh",
         "entry": "panel/index.html"
       }
     ],
     "commands": [
-      { "id": "toggle-panel", "title": "打开 Antigravity 账号面板", "action": "sidebar.right.toggle" },
-      { "id": "rotate-now", "title": "Antigravity：切换推荐账号" }
+      { "id": "toggle-panel", "title": "打开账号轮换面板", "action": "sidebar.right.toggle" },
+      { "id": "rotate-now", "title": "Antigravity：切换推荐账号" },
+      { "id": "rotate-codex-now", "title": "Codex：切换推荐账号" }
     ],
     "statusBarItems": [
       {
@@ -33,6 +34,13 @@
         "text": "Antigravity：读取中",
         "icon": "refresh",
         "tooltip": "查看本机 Antigravity 账号及剩余额度",
+        "command": "toggle-panel"
+      },
+      {
+        "id": "codex-status",
+        "text": "Codex：读取中",
+        "icon": "refresh",
+        "tooltip": "查看本机 Codex 账号及剩余额度",
         "command": "toggle-panel"
       }
     ],

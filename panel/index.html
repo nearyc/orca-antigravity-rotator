@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Antigravity 账号额度</title>
+<title>Antigravity &amp; Codex 账号轮换</title>
 <style>
   :root {
     color-scheme: light;
@@ -44,33 +44,44 @@
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.5 var(--orca-font-sans, system-ui, sans-serif); }
-  main { padding: 16px; max-width: 800px; margin-inline: auto; }
-  main > * + * { margin-top: 16px; }
+  main { padding: 14px 16px 16px; max-width: 820px; margin-inline: auto; }
+  .tab-panel > * + *, main > * + * { margin-top: 14px; }
   h1, h2, p, ul, dl, dd { margin: 0; }
   h1 { font-size: 17px; font-weight: 650; }
   h2, summary { font-size: 13px; font-weight: 650; }
   .quiet { color: var(--quiet); font-size: 12px; }
   .row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
   .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-  button { min-height: 30px; max-width: 100%; padding: 3px 9px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); color: var(--card-fg); font: inherit; }
-  button, summary { cursor: pointer; }
+  .tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 4px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--muted); }
+  .tab { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; border: 1px solid transparent; border-radius: calc(var(--radius) - 2px); background: transparent; color: var(--quiet); font-weight: 600; padding: 4px 8px; }
+  .tab[aria-selected="true"] { background: var(--card); color: var(--card-fg); border-color: var(--border); }
+  .tab:not([aria-selected="true"]):hover { background: var(--accent); color: var(--accent-fg); }
+  .tab-pill { font-size: 11px; font-weight: 500; padding: 0 5px; border-radius: 999px; border: 1px solid var(--border); color: var(--quiet); font-variant-numeric: tabular-nums; }
+  .tab-pill.good { color: var(--healthy); }
+  .tab-pill.warn { color: var(--warning); }
+  button, select, input[type="text"] { min-height: 30px; max-width: 100%; padding: 3px 9px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); color: var(--card-fg); font: inherit; }
+  button, summary, select { cursor: pointer; }
   button:not(:disabled):hover { background: var(--accent); color: var(--accent-fg); }
-  button:disabled { cursor: default; background: var(--muted); color: var(--quiet); }
+  button:disabled, select:disabled, input:disabled { cursor: default; background: var(--muted); color: var(--quiet); }
   .primary:not(:disabled) { background: var(--primary); color: var(--primary-fg); }
   .primary:not(:disabled):hover { filter: brightness(.9); }
   :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
-  input { accent-color: var(--primary); margin: 0; }
+  input[type="checkbox"] { accent-color: var(--primary); margin: 0; }
   .box { padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); color: var(--card-fg); }
   .box > * + * { margin-top: 8px; }
   .current { font-weight: 650; overflow-wrap: anywhere; }
-  .controls { padding-top: 8px; border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
-  .control { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; flex-wrap: wrap; }
+  .controls { padding-top: 8px; border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+  .control { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; flex-wrap: wrap; }
+  .field-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; }
+  .field-inline { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; flex: 1; justify-content: flex-end; min-width: 180px; }
+  .field-inline select, .field-inline input[type="text"] { flex: 1; min-width: 120px; font-size: 12px; }
+  .stack { display: grid; gap: 8px; }
   .message { padding: 8px 10px; border-radius: var(--radius); border: 1px solid var(--border); overflow-wrap: anywhere; }
   .message.error { color: var(--danger); }
   .message.warn { border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); background: color-mix(in srgb, var(--warning) 8%, var(--card)); }
   .message.info { border-color: color-mix(in srgb, var(--ring) 40%, var(--border)); background: color-mix(in srgb, var(--ring) 6%, var(--card)); }
   .alert-row { display: flex; align-items: start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-  .alert-body { flex: 1; min-width: 200px; }
+  .alert-body { flex: 1; min-width: 180px; }
   .alert-title { font-weight: 650; margin-bottom: 2px; }
   .route-ok { color: var(--healthy); }
   .route-warn { color: var(--warning); }
@@ -87,7 +98,9 @@
   .badge.low { color: var(--warning); }
   .badge.warn { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); }
   .badge.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
+  .badge.info { color: var(--ring); border-color: color-mix(in srgb, var(--ring) 40%, var(--border)); }
   .meters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; }
+  .meters.single { grid-template-columns: 1fr; }
   .meter-head { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; }
   .number { font-variant-numeric: tabular-nums; }
   .track { height: 5px; border-radius: 100px; background: var(--muted); overflow: hidden; margin-block: 4px; }
@@ -111,78 +124,212 @@
 </head>
 <body>
 <main>
-  <header>
-    <div class="row">
-      <h1>Gemini 账号额度</h1>
-      <div class="actions">
-        <button id="refresh" type="button" disabled>刷新</button>
-        <button id="switch-next" type="button" title="切换到当前最优备用候选账号" disabled>换下一号</button>
-        <button id="recommend" class="primary" type="button" aria-describedby="recommendation" disabled>切换推荐账号</button>
+  <nav class="tabs" role="tablist" aria-label="切换平台">
+    <button id="tab-btn-antigravity" class="tab" type="button" role="tab" aria-selected="true" aria-controls="tab-antigravity">
+      <span>Antigravity</span>
+      <span id="tab-pill-antigravity" class="tab-pill">—</span>
+    </button>
+    <button id="tab-btn-codex" class="tab" type="button" role="tab" aria-selected="false" aria-controls="tab-codex">
+      <span>Codex</span>
+      <span id="tab-pill-codex" class="tab-pill">—</span>
+    </button>
+  </nav>
+
+  <!-- ==================== Antigravity Tab ==================== -->
+  <div id="tab-antigravity" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-antigravity">
+    <header>
+      <div class="row">
+        <h1>Gemini 账号额度</h1>
+        <div class="actions">
+          <button id="refresh" type="button" disabled>刷新</button>
+          <button id="switch-next" type="button" title="切换到当前最优备用候选账号" disabled>换下一号</button>
+          <button id="recommend" class="primary" type="button" aria-describedby="recommendation" disabled>切换推荐账号</button>
+        </div>
       </div>
-    </div>
-    <p id="sync" class="quiet" role="status">正在连接 Orca…</p>
-    <p id="source-detail" class="quiet"></p>
-    <p id="recommendation" class="quiet" hidden></p>
-  </header>
+      <p id="sync" class="quiet" role="status">正在连接 Orca…</p>
+      <p id="source-detail" class="quiet"></p>
+      <p id="recommendation" class="quiet" hidden></p>
+    </header>
 
-  <div id="notice" class="message" role="status" aria-atomic="true" hidden></div>
-  <div id="error" class="message error" role="alert" hidden></div>
-  <div id="sync-alert" class="message" role="status" hidden></div>
-  <div id="route-alert" class="message" role="status" hidden></div>
+    <div id="notice" class="message" role="status" aria-atomic="true" hidden></div>
+    <div id="error" class="message error" role="alert" hidden></div>
+    <div id="sync-alert" class="message" role="status" hidden></div>
+    <div id="route-alert" class="message" role="status" hidden></div>
 
-  <section class="box" aria-labelledby="current-title">
-    <h2 id="current-title">本机当前账号</h2>
-    <p id="current" class="current">—</p>
-    <p class="quiet">聊天路由：<span id="route-summary">正在检查…</span></p>
-    <div class="row">
-      <p class="quiet">计费模式：<span id="provider-mode">—</span></p>
-      <button id="toggle-provider" type="button" disabled>切至 API 模式</button>
-    </div>
-    <p id="next" class="quiet" role="status">下一候选：等待读取账号</p>
-    <p id="pool-summary" class="quiet" hidden></p>
-    <div class="controls">
-      <label class="control"><input id="cockpit" type="checkbox" disabled> 从 Cockpit 读取额度</label>
-      <label class="control"><input id="auto" type="checkbox" disabled> 自动轮换</label>
-      <label class="control"><input id="api-fallback" type="checkbox" disabled> 全低切 API 保底</label>
-      <label class="control"><input id="mask" type="checkbox" disabled> 隐藏邮箱</label>
-    </div>
-    <p id="policy" class="quiet">等待账号数据</p>
-    <p id="cockpit-note" class="quiet" hidden></p>
-  </section>
+    <section class="box" aria-labelledby="current-title">
+      <h2 id="current-title">本机当前账号</h2>
+      <p id="current" class="current">—</p>
+      <p class="quiet">聊天路由：<span id="route-summary">正在检查…</span></p>
+      <div class="row">
+        <p class="quiet">计费模式：<span id="provider-mode">—</span></p>
+        <button id="toggle-provider" type="button" disabled>切至 API 模式</button>
+      </div>
+      <p id="next" class="quiet" role="status">下一候选：等待读取账号</p>
+      <p id="pool-summary" class="quiet" hidden></p>
+      <div class="controls">
+        <label class="control"><input id="cockpit" type="checkbox" disabled> 从 Cockpit 读取额度</label>
+        <label class="control"><input id="auto" type="checkbox" disabled> 自动轮换</label>
+        <label class="control"><input id="api-fallback" type="checkbox" disabled> 全低切 API 保底</label>
+        <label class="control"><input id="mask" type="checkbox" disabled> 隐藏邮箱</label>
+      </div>
+      <p id="policy" class="quiet">等待账号数据</p>
+      <p id="cockpit-note" class="quiet" hidden></p>
+    </section>
 
-  <section aria-labelledby="accounts-title">
-    <div class="row">
-      <h2 id="accounts-title">已保存账号</h2>
-      <span id="count" class="quiet"></span>
-    </div>
-    <ul id="accounts" class="list"></ul>
-    <p id="empty" class="quiet">正在读取账号…</p>
-  </section>
+    <section aria-labelledby="accounts-title">
+      <div class="row">
+        <h2 id="accounts-title">已保存账号</h2>
+        <span id="count" class="quiet"></span>
+      </div>
+      <ul id="accounts" class="list"></ul>
+      <p id="empty" class="quiet">正在读取账号…</p>
+    </section>
 
-  <details class="box">
-    <summary>账号切换规则与使用说明</summary>
-    <ul class="quiet rules">
-      <li>只看 Gemini 的 5 小时和每周额度。综合分以 5 小时剩余为基础，周额度越低扣分越多，临近周重置会减轻扣分；每周剩余低于 20% 额外扣分。</li>
-      <li>「下一候选」是未跳过自动轮换、额度有效、5 小时剩余 ≥ <span id="reserve-five-hour"></span>% 且每周剩余 ≥ <span id="reserve-weekly"></span>% 的最高分备用账号。同分时优先 5 小时剩余更多的账号。</li>
-      <li>开启自动轮换后，当前账号 5 小时 &lt; <span id="auto-five-hour"></span>% 或每周 &lt; <span id="auto-weekly"></span>% 时，有合格备用账号就提前切换。否则，当前账号使用满 <span id="upgrade-minutes"></span> 分钟后，若有综合分更高的备用账号，就在下一次检查时切换。同分不切。</li>
-      <li>同时开启「全低切 API 保底」后，若所有纳入轮换的可用账号额度有效且均低于阈值（5 小时 &lt; <span id="fallback-five-hour"></span>% 或每周 &lt; <span id="fallback-weekly"></span>%），插件会自动将 <code>~/.gemini/antigravity-cli/settings.json</code> 的 <code>modelProvider</code> 设为 <code>"gemini"</code>（需在系统环境变量或 Orca 全局环境变量中配置 <code>GEMINI_API_KEY</code>）。当任一可用账号恢复至 5 小时 ≥ <span id="recover-five-hour"></span>% 且每周 ≥ <span id="recover-weekly"></span>% 时自动切回账号模式。</li>
-      <li>无法确认本机聊天使用这组账号、额度未知或过期、处于冷却时，都不会自动切换。对单个账号点击「跳过轮换」可将其临时移出自动池（仍可点击该账号的「切换」手动切入）。</li>
-      <li>「换下一号」会直接切到当前最优备用候选（即使当前账号综合分最高）；「切换推荐账号」仅在有更优推荐时切走。</li>
-      <li>使用 Cockpit 数据源时，请勿在 Cockpit 桌面端直接切号；若不小心切过，点击顶部「立即对齐给 Orca」即可恢复同步。</li>
-    </ul>
-  </details>
+    <details class="box">
+      <summary>账号切换规则与使用说明</summary>
+      <ul class="quiet rules">
+        <li>只看 Gemini 的 5 小时和每周额度。综合分以 5 小时剩余为基础，周额度越低扣分越多，临近周重置会减轻扣分；每周剩余低于 20% 额外扣分。</li>
+        <li>「下一候选」是未跳过自动轮换、额度有效、5 小时剩余 ≥ <span id="reserve-five-hour"></span>% 且每周剩余 ≥ <span id="reserve-weekly"></span>% 的最高分备用账号。同分时优先 5 小时剩余更多的账号。</li>
+        <li>开启自动轮换后，当前账号 5 小时 &lt; <span id="auto-five-hour"></span>% 或每周 &lt; <span id="auto-weekly"></span>% 时，有合格备用账号就提前切换。否则，当前账号使用满 <span id="upgrade-minutes"></span> 分钟后，若有综合分更高的备用账号，就在下一次检查时切换。同分不切。</li>
+        <li>同时开启「全低切 API 保底」后，若所有纳入轮换的可用账号额度有效且均低于阈值（5 小时 &lt; <span id="fallback-five-hour"></span>% 或每周 &lt; <span id="fallback-weekly"></span>%），插件会自动将 <code>~/.gemini/antigravity-cli/settings.json</code> 的 <code>modelProvider</code> 设为 <code>"gemini"</code>（需在系统环境变量或 Orca 全局环境变量中配置 <code>GEMINI_API_KEY</code>）。当任一可用账号恢复至 5 小时 ≥ <span id="recover-five-hour"></span>% 且每周 ≥ <span id="recover-weekly"></span>% 时自动切回账号模式。</li>
+        <li>无法确认本机聊天使用这组账号、额度未知或过期、处于冷却时，都不会自动切换。对单个账号点击「跳过轮换」可将其临时移出自动池（仍可点击该账号的「切换」手动切入）。</li>
+        <li>「换下一号」会直接切到当前最优备用候选（即使当前账号综合分最高）；「切换推荐账号」仅在有更优推荐时切走。</li>
+        <li>使用 Cockpit 数据源时，请勿在 Cockpit 桌面端直接切号；若不小心切过，点击顶部「立即对齐给 Orca」即可恢复同步。</li>
+      </ul>
+    </details>
 
-  <details id="history" class="box">
-    <summary>切换历史（<span id="history-count">0</span>）</summary>
-    <div class="row">
-      <p class="quiet">记录最近 50 次账号或 API 模式切换的原因与结果（随「隐藏邮箱」开关同步脱敏）。</p>
-      <button id="clear-history" type="button" disabled>清空历史</button>
-    </div>
-    <p id="history-empty" class="quiet">暂无切换历史记录。</p>
-    <ul id="history-list" class="history-list" hidden></ul>
-  </details>
+    <details id="history" class="box">
+      <summary>切换历史（<span id="history-count">0</span>）</summary>
+      <div class="row">
+        <p class="quiet">记录最近 50 次账号或 API 模式切换的原因与结果（随「隐藏邮箱」开关同步脱敏）。</p>
+        <button id="clear-history" type="button" disabled>清空历史</button>
+      </div>
+      <p id="history-empty" class="quiet">暂无切换历史记录。</p>
+      <ul id="history-list" class="history-list" hidden></ul>
+    </details>
 
-  <footer class="quiet">请在本面板或 Orca 内切号（不要直接在 Cockpit 客户端切号）。切号后，空闲聊天会在下次发送（如输入“继续”）时自动以新账号恢复对话；建议在 Orca「设置 → Antigravity」将终端切换策略设为「总是重启」。</footer>
+    <footer class="quiet">请在本面板或 Orca 内切号（不要直接在 Cockpit 客户端切号）。切号后，空闲聊天会在下次发送（如输入“继续”）时自动以新账号恢复对话；建议在 Orca「设置 → Antigravity」将终端切换策略设为「总是重启」。</footer>
+  </div>
+
+  <!-- ==================== Codex Tab ==================== -->
+  <div id="tab-codex" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-codex" hidden>
+    <header>
+      <div class="row">
+        <h1>Codex 账号额度</h1>
+        <div class="actions">
+          <button id="codex-refresh" type="button" disabled>刷新</button>
+          <button id="codex-switch-next" type="button" title="切换到当前最优备用 Codex 候选账号" disabled>换下一号</button>
+          <button id="codex-recommend" class="primary" type="button" aria-describedby="codex-recommendation" disabled>切换推荐账号</button>
+        </div>
+      </div>
+      <p id="codex-sync" class="quiet" role="status">正在连接 Orca…</p>
+      <p id="codex-refresh-policy" class="quiet"></p>
+      <p id="codex-recommendation" class="quiet" hidden></p>
+    </header>
+
+    <div id="codex-notice" class="message" role="status" aria-atomic="true" hidden></div>
+    <div id="codex-error" class="message error" role="alert" hidden></div>
+    <div id="codex-diagnostics" class="stack" hidden></div>
+
+    <section class="box" aria-labelledby="codex-current-title">
+      <h2 id="codex-current-title">本机当前 Codex 账号（Host）</h2>
+      <div class="account-id">
+        <p id="codex-current" class="current">—</p>
+        <span id="codex-current-badges" class="actions"></span>
+      </div>
+
+      <div class="field-row">
+        <label class="quiet" for="codex-automation-mode">切换协作模式</label>
+        <div class="field-inline">
+          <select id="codex-automation-mode" disabled>
+            <option value="plugin">插件策略模式（5h&lt;10% / 周&lt;1% / 60m择优）</option>
+            <option value="orca-native">Orca 原生模式（仅监控推荐，由 Orca 自动切号）</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="row">
+        <p class="quiet">计费模式：<span id="codex-provider-mode">—</span></p>
+        <button id="codex-toggle-provider" type="button" disabled>切至 API 保底</button>
+      </div>
+
+      <div class="field-row">
+        <label class="quiet" for="codex-fallback-mode">API 保底方式</label>
+        <div class="field-inline">
+          <select id="codex-fallback-mode" disabled>
+            <option value="off">关闭（默认，不改动外部配置）</option>
+            <option value="custom-provider">自定义 Provider（改全局 ~/.codex/config.toml）</option>
+            <option value="system-default-api">System Default API（需 ~/.codex 为 API Key）</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="codex-custom-provider-box" class="stack" hidden>
+        <div class="field-row">
+          <label class="quiet" for="codex-fallback-provider">保底 Provider ID</label>
+          <div class="field-inline">
+            <select id="codex-provider-select" aria-label="从 config.toml 选择 Provider" hidden></select>
+            <input id="codex-fallback-provider" type="text" placeholder="如 company_fallback（需先在 config.toml 定义）">
+          </div>
+        </div>
+        <div class="field-row">
+          <label class="quiet" for="codex-fallback-model">保底模型（可选）</label>
+          <div class="field-inline">
+            <input id="codex-fallback-model" type="text" placeholder="留空则保持当前模型">
+            <button id="codex-save-fallback" type="button" disabled>保存配置</button>
+          </div>
+        </div>
+        <p id="codex-config-hint" class="quiet"></p>
+      </div>
+
+      <p id="codex-next" class="quiet" role="status">下一候选：等待读取账号</p>
+      <p id="codex-pool-summary" class="quiet" hidden></p>
+
+      <div class="controls">
+        <label class="control"><input id="codex-cockpit" type="checkbox" disabled> 从 Cockpit 读取额度</label>
+        <label id="codex-cockpit-refresh-wrap" class="control" hidden>
+          <input id="codex-cockpit-active-refresh" type="checkbox" disabled> 允许 Cockpit 主动刷新
+        </label>
+        <label class="control"><input id="codex-auto" type="checkbox" disabled> 自动轮换</label>
+        <label class="control"><input id="codex-api-fallback" type="checkbox" disabled> 全低切 API 保底</label>
+        <label class="control"><input id="codex-mask" type="checkbox" disabled> 隐藏邮箱</label>
+      </div>
+      <p id="codex-policy" class="quiet">等待 Codex 账号数据</p>
+    </section>
+
+    <section aria-labelledby="codex-accounts-title">
+      <div class="row">
+        <h2 id="codex-accounts-title">已保存 Codex 账号</h2>
+        <span id="codex-count" class="quiet"></span>
+      </div>
+      <ul id="codex-accounts" class="list"></ul>
+      <p id="codex-empty" class="quiet">正在读取 Codex 账号…</p>
+    </section>
+
+    <details class="box">
+      <summary>Codex 切换规则与协作说明</summary>
+      <ul class="quiet rules">
+        <li>采用与 Antigravity 一致的双窗口评分：5 小时 &lt; <span id="codex-five-hour-floor"></span>% 或每周 &lt; <span id="codex-weekly-floor"></span>% 时提前切号；否则使用满 <span id="codex-upgrade-minutes"></span> 分钟且存在更高综合分候选时择优切换。</li>
+        <li>Orca 原生数据源通过 <code>orca account list --json</code> 读取全量 Host 账号额度，受 Orca 内部 5 分钟当前号缓存节流；Cockpit 数据源默认只读缓存（<code>refresh: false</code>），避免触发 Cockpit 自身自动切号。</li>
+        <li>若同时开启 Orca 设置中的「Switch accounts automatically」，建议将上方切换协作模式设为「Orca 原生模式」，由 Orca 处理触限切换与终端自动续接，插件只负责监控与手动切号。</li>
+        <li>若 System Default（<code>~/.codex</code>）与已保存的托管账号是同一个 ChatGPT 账号，插件已按 <code>providerAccountId</code> 自动去重，避免无效切号；WSL 账号已自动隔离。</li>
+        <li>仅有月度额度（<code>monthly</code>）的席位单独展示，暂不参与双窗口综合评分；可用重置券（<code>重置券 ×N</code>）仅做展示提醒，绝不自动消费。</li>
+        <li>「自定义 Provider」保底会原子更新 <code>~/.codex/config.toml</code> 顶层 <code>model_provider</code>（不影响其他表与注释），但属于全局配置也会影响 Orca 外的 Codex；恢复前会校验是否被手动改动，并在切号异常时先重读 Orca 真实状态再决定是否回滚。</li>
+      </ul>
+    </details>
+
+    <details id="codex-history" class="box">
+      <summary>Codex 切换历史（<span id="codex-history-count">0</span>）</summary>
+      <div class="row">
+        <p class="quiet">独立记录最近 50 次 Codex 账号或 API 模式切换的原因与结果（随「隐藏邮箱」同步脱敏）。</p>
+        <button id="codex-clear-history" type="button" disabled>清空历史</button>
+      </div>
+      <p id="codex-history-empty" class="quiet">暂无 Codex 切换历史记录。</p>
+      <ul id="codex-history-list" class="history-list" hidden></ul>
+    </details>
+
+    <footer class="quiet">Codex 每个托管账号拥有独立的 <code>CODEX_HOME</code>。切号后新聊天/新终端立即生效；已打开的原生聊天会在下次发消息时自动迁移对话历史；已运行终端保持原账号，可按 Orca 提示条一键重启。</footer>
+  </div>
 </main>
 <script>
   const $ = (id) => document.getElementById(id);
@@ -190,26 +337,37 @@
   const scoreText = (score) => scoreFormat.format(score * 100) + ' 分';
   const stamp = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   const historyStamp = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+
   function node(tag, text, cls) {
     const el = document.createElement(tag);
     if (text != null) el.textContent = text;
     if (cls) el.className = cls;
     return el;
   }
-  let host;
-  let state;
-  let busy = false;
-  let pendingAction = null;
-  let lastShownNoticeId = 0;
 
-  function receive(next) {
-    if (!next || !Array.isArray(next.accounts) || next.revision < (state?.revision ?? -1)) return;
-    state = next;
-    if (next.lastSwitchNotice && next.lastSwitchNotice.id !== lastShownNoticeId) {
-      lastShownNoticeId = next.lastSwitchNotice.id;
-      message(next.lastSwitchNotice.text);
-    }
-    render();
+  let host;
+  let activeTab = 'antigravity';
+  try {
+    const savedTab = globalThis.localStorage?.getItem('orca-rotator-active-tab');
+    if (savedTab === 'codex' || savedTab === 'antigravity') activeTab = savedTab;
+  } catch { /* Ignore storage restrictions inside sandboxed webviews. */ }
+
+  let agyState = null;
+  let codexState = null;
+  let agyBusy = false;
+  let agyPending = null;
+  let agyNoticeId = 0;
+  let codexBusy = false;
+  let codexPending = null;
+  let codexNoticeId = 0;
+
+  function setActiveTab(tab) {
+    activeTab = tab === 'codex' ? 'codex' : 'antigravity';
+    try { globalThis.localStorage?.setItem('orca-rotator-active-tab', activeTab); } catch { /* ignore */ }
+    $('tab-btn-antigravity').setAttribute('aria-selected', String(activeTab === 'antigravity'));
+    $('tab-btn-codex').setAttribute('aria-selected', String(activeTab === 'codex'));
+    $('tab-antigravity').hidden = activeTab !== 'antigravity';
+    $('tab-codex').hidden = activeTab !== 'codex';
   }
 
   function resetCountdown(resetsAt, now) {
@@ -220,6 +378,15 @@
     const rest = String(minutes % 60).padStart(2, '0');
     if (days) return `${days}d${hours}h${rest}m`;
     return hours ? `${hours}h${rest}m` : `${minutes}m`;
+  }
+
+  function ageText(at, now) {
+    if (!Number.isFinite(at)) return '未知';
+    const sec = Math.max(0, Math.floor((now - at) / 1000));
+    if (sec < 60) return `${sec} 秒前`;
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min} 分 ${sec % 60} 秒前`;
+    return stamp.format(at);
   }
 
   function meter(title, quota, live, lowQuota, now) {
@@ -242,9 +409,11 @@
 
   function unswitchableLabel(reason) {
     switch (reason) {
-      case 'not_in_orca': return ['未入 Orca（仅查额度）', '该账号尚未保存到 Orca，无法切换；请到 Orca 设置 → Antigravity 添加对应账户'];
+      case 'not_in_orca': return ['未入 Orca（仅查额度）', '该账号尚未保存到 Orca，无法切换；请到 Orca 设置添加对应账户'];
       case 'duplicate_cockpit': return ['Cockpit 邮箱重复', 'Cockpit 中存在多个相同邮箱，无法唯一匹配'];
       case 'duplicate_orca': return ['Orca 邮箱重复', 'Orca 中存在多个相同邮箱，无法唯一匹配'];
+      case 'ambiguous_workspace': return ['多工作空间同名（仅查额度）', '同邮箱存在多个 Workspace 且无法唯一匹配，禁止模糊切换'];
+      case 'api_key_account': return ['API Key 账号', '该 Cockpit 账号为 API Key 类型，不参与 OAuth 账号池轮换'];
       case 'missing_email': return ['缺少邮箱（仅查额度）', '账号未提供邮箱，无法与 Orca 匹配'];
       case 'orca_unavailable': return ['Orca 未连接', '当前无法读取 Orca 账号列表'];
       default: return ['仅查额度', '当前不可切换'];
@@ -272,8 +441,96 @@
     el.replaceChildren(row);
   }
 
-  function renderDiagnostics(blocked) {
-    const issue = state.syncIssue;
+  function historyBadgeInfo(kind, success) {
+    if (!success || kind === 'error') return ['操作失败', 'danger'];
+    switch (kind) {
+      case 'auto': return ['自动轮换', 'good'];
+      case 'manual': return ['手动切换', ''];
+      case 'api_fallback': return ['自动切 API', 'low'];
+      case 'api_recover': return ['自动回账号', 'good'];
+      case 'provider_manual': return ['模式切换', ''];
+      case 'sync': return ['对齐 Orca', ''];
+      default: return ['切换记录', ''];
+    }
+  }
+
+  function renderHistoryList(items, { countEl, clearEl, emptyEl, listEl, blocked }) {
+    const rows = Array.isArray(items) ? items : [];
+    countEl.textContent = String(rows.length);
+    clearEl.disabled = blocked || !host || rows.length === 0;
+    emptyEl.hidden = rows.length > 0;
+    listEl.hidden = rows.length === 0;
+    if (!rows.length) {
+      listEl.replaceChildren();
+      return;
+    }
+    const fragment = document.createDocumentFragment();
+    for (const item of rows) {
+      const li = node('li', null, `history-item${item.success === false ? ' failed' : ''}`);
+      const head = node('div', null, 'history-head');
+      const [badgeText, badgeCls] = historyBadgeInfo(item.kind, item.success !== false);
+      const left = node('div', null, 'actions');
+      left.append(node('span', badgeText, `badge${badgeCls ? ` ${badgeCls}` : ''}`));
+      const routeText = item.fromLabel && item.toLabel
+        ? `${item.fromLabel} → ${item.toLabel}`
+        : (item.toLabel || item.fromLabel || '状态变更');
+      left.append(node('span', routeText, 'history-route'));
+      head.append(left, node('span', historyStamp.format(item.at), 'quiet number'));
+      li.append(head, node('p', item.reason || '—', 'quiet'));
+      fragment.append(li);
+    }
+    listEl.replaceChildren(fragment);
+  }
+
+  function updateTabPill(pillEl, state) {
+    if (!state) {
+      pillEl.textContent = '—';
+      pillEl.className = 'tab-pill';
+      return;
+    }
+    if (state.error) {
+      pillEl.textContent = '异常';
+      pillEl.className = 'tab-pill warn';
+      return;
+    }
+    if (state.providerMode === 'api') {
+      pillEl.textContent = 'API';
+      pillEl.className = 'tab-pill warn';
+      return;
+    }
+    const cur = state.accounts.find((item) => item.active);
+    if (cur?.fiveHour?.valid) {
+      pillEl.textContent = `${cur.fiveHour.remaining}%`;
+      pillEl.className = `tab-pill ${cur.low ? 'warn' : 'good'}`;
+    } else if (state.syncedAt != null) {
+      pillEl.textContent = `${state.accounts.length}号`;
+      pillEl.className = 'tab-pill';
+    } else {
+      pillEl.textContent = '…';
+      pillEl.className = 'tab-pill';
+    }
+  }
+
+  /* ==================== Antigravity Renderer ==================== */
+  function showAgyMessage(text, failed = false) {
+    $('notice').hidden = !text;
+    $('notice').classList.toggle('error', failed);
+    $('notice').textContent = text;
+  }
+
+  function receiveAgy(next) {
+    if (!next || !Array.isArray(next.accounts) || next.revision < (agyState?.revision ?? -1)) return;
+    agyState = next;
+    if (next.lastSwitchNotice && next.lastSwitchNotice.id !== agyNoticeId) {
+      agyNoticeId = next.lastSwitchNotice.id;
+      showAgyMessage(next.lastSwitchNotice.text);
+    }
+    updateTabPill($('tab-pill-antigravity'), agyState);
+    renderAgy();
+  }
+
+  function renderAgyDiagnostics(blocked) {
+    const issue = agyState.syncIssue;
     if (!issue) {
       renderAlertBox($('sync-alert'), { visible: false });
     } else if (issue.kind === 'orca_desynced') {
@@ -282,9 +539,9 @@
         tone: 'warn',
         title: '本机账号与 Orca 不一致（疑似在 Cockpit 或外部切换）',
         body: `本机当前登录为「${issue.activeLabel}」，但 Orca 仍选中「${issue.selectedLabel}」。不对齐可能导致已打开的聊天继续沿用旧账号。`,
-        actionLabel: pendingAction === 'accounts.syncOrca' ? '对齐中…' : '立即对齐给 Orca',
+        actionLabel: agyPending === 'accounts.syncOrca' ? '对齐中…' : '立即对齐给 Orca',
         disabled: blocked,
-        onAction: () => action('accounts.syncOrca', undefined, '已将本机当前账号对齐给 Orca。'),
+        onAction: () => agyAction('accounts.syncOrca', undefined, '已将本机当前账号对齐给 Orca。'),
       });
     } else if (issue.kind === 'active_not_in_orca') {
       renderAlertBox($('sync-alert'), {
@@ -311,26 +568,26 @@
       renderAlertBox($('sync-alert'), { visible: false });
     }
 
-    const rs = state.routeStatus;
+    const rs = agyState.routeStatus;
     if (rs === 'probing') {
       renderAlertBox($('route-alert'), {
         visible: true,
         tone: 'info',
         title: '正在等待 Orca 探测本机 agy 聊天后端',
         body: 'Windows 首次冷启动探针通常需要数秒，插件会自动重查；也可手动点右侧按钮立即重试。',
-        actionLabel: pendingAction === 'accounts.refresh' ? '检查中…' : '立即重试',
+        actionLabel: agyPending === 'accounts.refresh' ? '检查中…' : '立即重试',
         disabled: blocked,
-        onAction: () => action('accounts.refresh'),
+        onAction: () => agyAction('accounts.refresh'),
       });
-    } else if (rs === 'adc-auth' && state.providerMode !== 'api') {
+    } else if (rs === 'adc-auth' && agyState.providerMode !== 'api') {
       renderAlertBox($('route-alert'), {
         visible: true,
         tone: 'warn',
         title: '本机 agy 正在使用 Google Cloud ADC 凭据',
         body: '检测到 agy 当前走 Gemini Code Assist ADC 登录态，不属于个人 Google OAuth 账号池，因此无法通过此面板切号。请切回 Google 个人账号登录后重试。',
-        actionLabel: pendingAction === 'accounts.refresh' ? '检查中…' : '立即重试',
+        actionLabel: agyPending === 'accounts.refresh' ? '检查中…' : '立即重试',
         disabled: blocked,
-        onAction: () => action('accounts.refresh'),
+        onAction: () => agyAction('accounts.refresh'),
       });
     } else if (rs === 'unsupported') {
       renderAlertBox($('route-alert'), {
@@ -338,11 +595,11 @@
         tone: 'info',
         title: '当前 agy 版本或宿主暂不支持读取聊天路由',
         body: '无法确认本机聊天是否使用 Google 账号池，自动轮换与自动 API 保底已暂停；请升级 agy CLI 或 Orca 后重试。',
-        actionLabel: pendingAction === 'accounts.refresh' ? '检查中…' : '立即重试',
+        actionLabel: agyPending === 'accounts.refresh' ? '检查中…' : '立即重试',
         disabled: blocked,
-        onAction: () => action('accounts.refresh'),
+        onAction: () => agyAction('accounts.refresh'),
       });
-    } else if (rs === 'key-or-non-personal' && state.providerMode !== 'api') {
+    } else if (rs === 'key-or-non-personal' && agyState.providerMode !== 'api') {
       renderAlertBox($('route-alert'), {
         visible: true,
         tone: 'warn',
@@ -368,24 +625,25 @@
     }
   }
 
-  function render() {
-    const blocked = busy || !!state?.switching;
+  function renderAgy() {
+    const state = agyState;
+    const blocked = agyBusy || !!state?.switching;
     const hasData = state?.syncedAt != null;
     const live = hasData && !state?.error;
     const fiveHourLow = state?.fiveHourLow ?? state?.lowQuota ?? 10;
     const weeklyLow = state?.weeklyLow ?? 1;
     $('refresh').disabled = blocked || !host;
-    $('refresh').textContent = pendingAction === 'accounts.refresh' ? '刷新中…' : '刷新';
+    $('refresh').textContent = agyPending === 'accounts.refresh' ? '刷新中…' : '刷新';
     $('switch-next').disabled = blocked || !live || !!state?.identityUnavailable || !state?.nextId;
-    $('switch-next').textContent = pendingAction === 'accounts.switchNext' ? '切换中…' : '换下一号';
+    $('switch-next').textContent = agyPending === 'accounts.switchNext' ? '切换中…' : '换下一号';
     $('recommend').disabled = blocked || !live || !state?.recommendedId;
-    $('recommend').textContent = state?.switching || pendingAction === 'accounts.rotateNow' ? '切换中…' : '切换推荐账号';
+    $('recommend').textContent = state?.switching || agyPending === 'accounts.rotateNow' ? '切换中…' : '切换推荐账号';
     $('auto').disabled = $('mask').disabled = $('cockpit').disabled = $('api-fallback').disabled = blocked || !state;
     $('toggle-provider').disabled = blocked || !state || !!state?.providerError;
     if (!state) return;
     const cockpit = state.source === 'cockpit';
     const inApiMode = state.providerMode === 'api';
-    if (!busy) {
+    if (!agyBusy) {
       $('auto').checked = state.auto;
       $('api-fallback').checked = !!state.apiFallback;
       $('mask').checked = state.masked;
@@ -404,7 +662,7 @@
       : state.error ? '尚未成功同步' : '正在读取账号…';
     $('error').hidden = !state.error;
     $('error').textContent = state.error ? `${state.error}${hasData ? ' 下方是上次成功读取的数据。' : ''}` : '';
-    renderDiagnostics(blocked);
+    renderAgyDiagnostics(blocked);
     $('current').textContent = state.accounts.find((item) => item.active)?.label ??
       (live ? '未识别到当前账号' : '—');
     const routeEl = $('route-summary');
@@ -439,11 +697,18 @@
     $('empty').hidden = state.accounts.length > 0;
     $('empty').textContent = state.error ? '暂无可显示的账号数据。' : live
       ? (cockpit ? '尚未在 Cockpit 中保存账号。' : '尚未在 Orca 中保存账号。') : '正在读取账号…';
-    renderAccounts(blocked, hasData, live, fiveHourLow, weeklyLow);
-    renderHistory(blocked);
+    renderAgyAccounts(blocked, hasData, live, fiveHourLow, weeklyLow);
+    renderHistoryList(state.switchHistory, {
+      countEl: $('history-count'),
+      clearEl: $('clear-history'),
+      emptyEl: $('history-empty'),
+      listEl: $('history-list'),
+      blocked,
+    });
   }
 
-  function renderAccounts(blocked, hasData, live, fiveHourLow, weeklyLow) {
+  function renderAgyAccounts(blocked, hasData, live, fiveHourLow, weeklyLow) {
+    const state = agyState;
     const list = $('accounts');
     const focusedId = document.activeElement?.dataset.account;
     const fragment = document.createDocumentFragment();
@@ -483,7 +748,7 @@
       skipBtn.type = 'button';
       skipBtn.setAttribute('aria-label', `${item.excluded ? '恢复轮换' : '跳过轮换'} ${item.label}`);
       skipBtn.disabled = blocked || !hasData;
-      skipBtn.addEventListener('click', () => action('accounts.toggleSkip', { id: item.id }, item.excluded ? '已恢复自动轮换。' : '已跳过该账号自动轮换。'));
+      skipBtn.addEventListener('click', () => agyAction('accounts.toggleSkip', { id: item.id }, item.excluded ? '已恢复自动轮换。' : '已跳过该账号自动轮换。'));
       actions.append(skipBtn);
       if (!item.active && (state.source !== 'cockpit' || item.switchable)) {
         const button = node('button', '切换');
@@ -491,7 +756,7 @@
         button.dataset.account = item.id;
         button.setAttribute('aria-label', `切换至 ${item.label}`);
         button.disabled = blocked || !live || state.identityUnavailable;
-        button.addEventListener('click', () => action('accounts.selectTarget', { id: item.id }, '已切换账号。'));
+        button.addEventListener('click', () => agyAction('accounts.selectTarget', { id: item.id }, '已切换账号。'));
         actions.append(button);
         if (focusedId === item.id && !button.disabled) focusTarget = button;
       }
@@ -507,105 +772,388 @@
     focusTarget?.focus();
   }
 
-  function historyBadgeInfo(kind, success) {
-    if (!success || kind === 'error') return ['操作失败', 'danger'];
-    switch (kind) {
-      case 'auto': return ['自动轮换', 'good'];
-      case 'manual': return ['手动切换', ''];
-      case 'api_fallback': return ['自动切 API', 'low'];
-      case 'api_recover': return ['自动回账号', 'good'];
-      case 'provider_manual': return ['模式切换', ''];
-      case 'sync': return ['对齐 Orca', ''];
-      default: return ['切换记录', ''];
+  async function agyAction(method, payload, success = '') {
+    if (!host || agyBusy) return;
+    agyBusy = true;
+    agyPending = method;
+    const prevNoticeId = agyState?.lastSwitchNotice?.id ?? 0;
+    showAgyMessage('');
+    renderAgy();
+    try {
+      const result = await host.request(method, payload, { timeoutMs: 45_000 });
+      if (method === 'accounts.refresh') receiveAgy(result);
+      else if (!result?.success) showAgyMessage(result?.reason ?? '操作未完成。', true);
+      else if (result?.message) showAgyMessage(result.message);
+      else if (success && (agyState?.lastSwitchNotice?.id ?? 0) === prevNoticeId) showAgyMessage(success);
+    } catch {
+      showAgyMessage('无法与插件通信，请重试。', true);
+    } finally {
+      agyBusy = false;
+      agyPending = null;
+      renderAgy();
     }
   }
 
-  function renderHistory(blocked) {
-    const items = Array.isArray(state?.switchHistory) ? state.switchHistory : [];
-    $('history-count').textContent = String(items.length);
-    $('clear-history').disabled = blocked || !host || items.length === 0;
-    $('history-empty').hidden = items.length > 0;
-    const list = $('history-list');
-    list.hidden = items.length === 0;
+  /* ==================== Codex Renderer ==================== */
+  function showCodexMessage(text, failed = false) {
+    $('codex-notice').hidden = !text;
+    $('codex-notice').classList.toggle('error', failed);
+    $('codex-notice').textContent = text;
+  }
+
+  function receiveCodex(next) {
+    if (!next || !Array.isArray(next.accounts) || next.revision < (codexState?.revision ?? -1)) return;
+    codexState = next;
+    if (next.lastSwitchNotice && next.lastSwitchNotice.id !== codexNoticeId) {
+      codexNoticeId = next.lastSwitchNotice.id;
+      showCodexMessage(next.lastSwitchNotice.text);
+    }
+    updateTabPill($('tab-pill-codex'), codexState);
+    renderCodex();
+  }
+
+  function renderCodexDiagnostics() {
+    const box = $('codex-diagnostics');
+    const items = Array.isArray(codexState?.diagnostics) ? codexState.diagnostics : [];
+    box.hidden = items.length === 0;
     if (!items.length) {
-      list.replaceChildren();
+      box.replaceChildren();
       return;
     }
     const fragment = document.createDocumentFragment();
     for (const item of items) {
-      const li = node('li', null, `history-item${item.success === false ? ' failed' : ''}`);
-      const head = node('div', null, 'history-head');
-      const [badgeText, badgeCls] = historyBadgeInfo(item.kind, item.success !== false);
-      const left = node('div', null, 'actions');
-      left.append(node('span', badgeText, `badge${badgeCls ? ` ${badgeCls}` : ''}`));
-      const routeText = item.fromLabel && item.toLabel
-        ? `${item.fromLabel} → ${item.toLabel}`
-        : (item.toLabel || item.fromLabel || '状态变更');
-      left.append(node('span', routeText, 'history-route'));
-      head.append(left, node('span', historyStamp.format(item.at), 'quiet number'));
-      li.append(head, node('p', item.reason || '—', 'quiet'));
-      fragment.append(li);
+      const el = node('div', null, `message ${item.tone || 'info'}`);
+      el.append(node('p', item.title, 'alert-title'), node('p', item.body, 'quiet'));
+      fragment.append(el);
+    }
+    box.replaceChildren(fragment);
+  }
+
+  function renderCodex() {
+    const state = codexState;
+    const blocked = codexBusy || !!state?.switching;
+    const hasData = state?.checkedAt != null;
+    const live = hasData && !state?.error;
+    const fiveHourLow = state?.fiveHourLow ?? state?.lowQuota ?? 10;
+    const weeklyLow = state?.weeklyLow ?? 1;
+    const now = Date.now();
+
+    $('codex-refresh').disabled = blocked || !host;
+    $('codex-refresh').textContent = codexPending === 'codex.refresh' ? '刷新中…' : '刷新';
+    $('codex-switch-next').disabled = blocked || !live || !!state?.identityUnavailable || !state?.nextId;
+    $('codex-switch-next').textContent = codexPending === 'codex.switchNext' ? '切换中…' : '换下一号';
+    $('codex-recommend').disabled = blocked || !live || !state?.recommendedId;
+    $('codex-recommend').textContent = state?.switching || codexPending === 'codex.rotateNow' ? '切换中…' : '切换推荐账号';
+
+    $('codex-automation-mode').disabled = blocked || !state;
+    $('codex-fallback-mode').disabled = blocked || !state;
+    $('codex-cockpit').disabled = blocked || !state;
+    $('codex-cockpit-active-refresh').disabled = blocked || !state;
+    $('codex-mask').disabled = blocked || !state;
+    if (!state) return;
+
+    const cockpit = state.source === 'cockpit';
+    const inApiMode = state.providerMode === 'api';
+    const isNativeMode = state.automationMode === 'orca-native';
+    const isExternalProvider = state.activeFallbackKind === 'external-provider';
+
+    $('codex-auto').disabled = blocked || isNativeMode;
+    $('codex-api-fallback').disabled = blocked || isNativeMode || state.fallbackMode === 'off';
+    $('codex-toggle-provider').disabled = blocked || !!state.providerError || isExternalProvider || (!inApiMode && state.fallbackMode === 'off');
+    $('codex-save-fallback').disabled = blocked;
+
+    if (!codexBusy) {
+      $('codex-automation-mode').value = state.automationMode || 'plugin';
+      $('codex-fallback-mode').value = state.fallbackMode || 'off';
+      $('codex-cockpit').checked = cockpit;
+      $('codex-cockpit-active-refresh').checked = !!state.cockpitActiveRefresh;
+      $('codex-auto').checked = !!state.auto;
+      $('codex-api-fallback').checked = !!state.apiFallback;
+      $('codex-mask').checked = !!state.masked;
+      if (document.activeElement !== $('codex-fallback-provider')) {
+        $('codex-fallback-provider').value = state.fallbackProvider || '';
+      }
+      if (document.activeElement !== $('codex-fallback-model')) {
+        $('codex-fallback-model').value = state.fallbackModel || '';
+      }
+    }
+
+    $('codex-cockpit-refresh-wrap').hidden = !cockpit;
+    $('codex-custom-provider-box').hidden = state.fallbackMode !== 'custom-provider';
+
+    const providerSelect = $('codex-provider-select');
+    const customList = Array.isArray(state.customProviders) ? state.customProviders : [];
+    if (customList.length > 0) {
+      providerSelect.hidden = false;
+      const options = [node('option', '从 config.toml 选择…')];
+      options[0].value = '';
+      for (const p of customList) {
+        const opt = node('option', `${p.id}${p.name ? ` (${p.name})` : ''}`);
+        opt.value = p.id;
+        options.push(opt);
+      }
+      providerSelect.replaceChildren(...options);
+      providerSelect.value = customList.some((p) => p.id === state.fallbackProvider) ? state.fallbackProvider : '';
+    } else {
+      providerSelect.hidden = true;
+    }
+    const cfgCurModel = state.currentConfigModel ? `当前 config.toml 模型：${state.currentConfigModel}` : '当前 config.toml 未固定模型';
+    const foundNames = customList.length ? `已检测到 Provider：${customList.map((p) => p.id).join('、')}` : '暂未在 ~/.codex/config.toml 中检测到 [model_providers.*]';
+    $('codex-config-hint').textContent = `${foundNames} · ${cfgCurModel}`;
+
+    $('codex-provider-mode').textContent = state.providerError ? `读取失败（${state.providerError}）`
+      : inApiMode
+        ? (isExternalProvider
+          ? `外部 Provider（${state.providerLabel}，插件不自动改回）`
+          : state.autoFallbackActive
+            ? `API 保底中（${state.providerLabel}，恢复后自动切回）`
+            : `手动 API 模式（${state.providerLabel}，不自动切回）`)
+        : 'ChatGPT OAuth 账号模式';
+    $('codex-toggle-provider').textContent = inApiMode ? '切回账号模式' : '切至 API 保底';
+
+    const checkStr = hasData ? `${state.error ? '上次检查失败，最近成功' : '上次检查'} ${ageText(state.checkedAt, now)} · 每 ${state.intervalSeconds} 秒检查` : (state.error ? '尚未成功检查' : '正在读取 Codex 账号…');
+    const quotaStr = Number.isFinite(state.quotaUpdatedAt) ? ` · 额度更新 ${ageText(state.quotaUpdatedAt, now)}` : '';
+    $('codex-sync').textContent = state.switching ? '正在切换 Codex 账号…' : `${checkStr}${quotaStr}`;
+    $('codex-refresh-policy').textContent = `刷新策略：${state.refreshPolicy || '—'}`;
+    $('codex-error').hidden = !state.error;
+    $('codex-error').textContent = state.error ? `${state.error}${hasData ? ' 下方是上次成功读取的数据。' : ''}` : '';
+    renderCodexDiagnostics();
+
+    const activeAccount = state.accounts.find((item) => item.active);
+    $('codex-current').textContent = inApiMode && !activeAccount
+      ? (state.providerLabel || 'API 模式')
+      : activeAccount?.label ?? (live ? '未识别到当前 Codex 账号' : '—');
+    const curBadges = $('codex-current-badges');
+    const badgeNodes = [];
+    if (activeAccount?.planType) badgeNodes.push(node('span', activeAccount.planType, 'badge info'));
+    if (activeAccount?.workspaceLabel) badgeNodes.push(node('span', activeAccount.workspaceLabel, 'badge'));
+    if (activeAccount?.activeViaSystemDefault) badgeNodes.push(node('span', '经由 System Default', 'badge'));
+    if (activeAccount?.resetCredits?.availableCount > 0) {
+      const b = node('span', `重置券 ×${activeAccount.resetCredits.availableCount}`, 'badge good');
+      if (Number.isFinite(activeAccount.resetCredits.nextExpiresAt)) {
+        b.title = `最近过期时间：${stamp.format(activeAccount.resetCredits.nextExpiresAt)}`;
+      }
+      badgeNodes.push(b);
+    }
+    curBadges.replaceChildren(...badgeNodes);
+
+    const next = live && state.accounts.find((item) => item.id === state.nextId);
+    $('codex-next').textContent = next ? `下一候选：${next.label}${next.workspaceLabel ? ` (${next.workspaceLabel})` : ''} · ${scoreText(next.score)}`
+      : `下一候选：${state.error ? '账号读取失败' : !hasData ? '等待读取账号' : '暂无符合条件的候选'}`;
+
+    const ps = state.poolSummary;
+    const poolEl = $('codex-pool-summary');
+    if (hasData && ps && state.accounts.length > 0) {
+      const recovery = Number.isFinite(ps.nextRecoveryAt)
+        ? ` · 最快回血：${ps.nextRecoveryLabel}（约 ${resetCountdown(ps.nextRecoveryAt, now)}）`
+        : '';
+      poolEl.textContent = `账号池：可用 ${ps.usableCount} / 纳入轮换 ${ps.eligibleCount} 个${recovery}`;
+      poolEl.hidden = false;
+    } else {
+      poolEl.hidden = true;
+    }
+
+    $('codex-policy').textContent = state.policy;
+    $('codex-five-hour-floor').textContent = fiveHourLow;
+    $('codex-weekly-floor').textContent = weeklyLow;
+    $('codex-upgrade-minutes').textContent = state.upgradeMinutes;
+    $('codex-recommendation').textContent = state.recommendation ?? '';
+    $('codex-recommendation').hidden = !state.recommendation;
+    $('codex-count').textContent = hasData ? `${state.accounts.length} 个` : '';
+    $('codex-empty').hidden = state.accounts.length > 0;
+    $('codex-empty').textContent = state.error ? '暂无可显示的 Codex 账号数据。' : live
+      ? (cockpit ? '尚未在 Cockpit 中保存 Codex 账号。' : '尚未在 Orca 中保存 Host Codex 账号。') : '正在读取 Codex 账号…';
+
+    renderCodexAccounts(blocked, hasData, live, fiveHourLow, weeklyLow);
+    renderHistoryList(state.switchHistory, {
+      countEl: $('codex-history-count'),
+      clearEl: $('codex-clear-history'),
+      emptyEl: $('codex-history-empty'),
+      listEl: $('codex-history-list'),
+      blocked,
+    });
+  }
+
+  function renderCodexAccounts(blocked, hasData, live, fiveHourLow, weeklyLow) {
+    const state = codexState;
+    const list = $('codex-accounts');
+    const focusedId = document.activeElement?.dataset.codexAccount;
+    const fragment = document.createDocumentFragment();
+    const now = Date.now();
+    let focusTarget;
+    const rows = [...state.accounts].sort((a, b) =>
+      Number(b.active) - Number(a.active) ||
+      Number(b.id === state.nextId) - Number(a.id === state.nextId) ||
+      Number(!!a.excluded) - Number(!!b.excluded) ||
+      (b.score ?? -1) - (a.score ?? -1) ||
+      (b.fiveHour?.remaining ?? -1) - (a.fiveHour?.remaining ?? -1) ||
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+    for (const item of rows) {
+      const row = node('li', null, 'account box');
+      row.dataset.active = item.active;
+      row.dataset.excluded = String(!!item.excluded);
+      const heading = node('div', null, 'account-header');
+      const identity = node('div', null, 'account-id');
+      identity.append(node('span', item.label, 'account-name'));
+      if (item.active) identity.append(node('span', item.activeViaSystemDefault ? '当前（System Default）' : '当前', 'badge good'));
+      if (item.id === state.nextId) identity.append(node('span', '下一候选', 'badge good'));
+      if (item.planType) identity.append(node('span', item.planType, 'badge info'));
+      if (item.workspaceLabel) identity.append(node('span', item.workspaceLabel, 'badge'));
+      if (item.resetCredits?.availableCount > 0) {
+        const creditBadge = node('span', `重置券 ×${item.resetCredits.availableCount}`, 'badge good');
+        if (Number.isFinite(item.resetCredits.nextExpiresAt)) {
+          creditBadge.title = `最近一张将于 ${stamp.format(item.resetCredits.nextExpiresAt)} 过期（仅展示，不自动消费）`;
+        }
+        identity.append(creditBadge);
+      }
+      if (item.excluded) identity.append(node('span', '已跳过轮换', 'badge warn'));
+      if (item.monthlyOnly) {
+        identity.append(node('span', '月度额度（暂不评分）', 'badge info'));
+      } else {
+        if (live && item.low) identity.append(node('span', '额度低', 'badge low'));
+        if (!item.fiveHour || !item.weekly) identity.append(node('span', '额度未知', 'badge'));
+        else if (!item.valid || !live) identity.append(node('span', '额度快照不可用于切换', 'badge'));
+        identity.append(node('span', live && item.score != null ? `综合分 ${scoreText(item.score)}` : '暂无综合分', 'badge number'));
+      }
+      if (!item.active && !item.switchable) {
+        const [text, tip] = unswitchableLabel(item.unswitchableReason);
+        const badge = node('span', text, 'badge');
+        badge.title = tip;
+        identity.append(badge);
+      }
+      heading.append(identity);
+
+      const actions = node('div', null, 'account-actions');
+      const skipBtn = node('button', item.excluded ? '恢复轮换' : '跳过轮换');
+      skipBtn.type = 'button';
+      skipBtn.setAttribute('aria-label', `${item.excluded ? '恢复轮换' : '跳过轮换'} ${item.label}`);
+      skipBtn.disabled = blocked || !hasData;
+      skipBtn.addEventListener('click', () => codexAction('codex.toggleSkip', { id: item.id }, item.excluded ? '已恢复 Codex 自动轮换。' : '已跳过该 Codex 账号自动轮换。'));
+      actions.append(skipBtn);
+
+      if (!item.active && item.switchable) {
+        const button = node('button', '切换');
+        button.type = 'button';
+        button.dataset.codexAccount = item.id;
+        button.setAttribute('aria-label', `切换至 ${item.label}`);
+        button.disabled = blocked || !live;
+        button.addEventListener('click', () => codexAction('codex.selectTarget', { id: item.id }, '已切换 Codex 账号。'));
+        actions.append(button);
+        if (focusedId === item.id && !button.disabled) focusTarget = button;
+      }
+      heading.append(actions);
+      row.append(heading);
+
+      if (item.monthlyOnly) {
+        const meters = node('div', null, 'meters single');
+        meters.append(meter('月度额度剩余', item.monthly, live, 10, now));
+        row.append(meters);
+      } else {
+        const meters = node('div', null, 'meters');
+        meters.append(meter('5 小时剩余', item.fiveHour, live, fiveHourLow, now),
+          meter('每周剩余', item.weekly, live, weeklyLow, now));
+        row.append(meters);
+      }
+      row.append(node('p', item.updatedAt ? `额度读于 ${stamp.format(item.updatedAt)}（${ageText(item.updatedAt, now)}）` : '暂无额度读数', 'quiet'));
+      fragment.append(row);
     }
     list.replaceChildren(fragment);
+    focusTarget?.focus();
   }
 
-  function message(text, failed = false) {
-    $('notice').hidden = !text;
-    $('notice').classList.toggle('error', failed);
-    $('notice').textContent = text;
-  }
-  async function action(method, payload, success = '') {
-    if (!host || busy) return;
-    busy = true;
-    pendingAction = method;
-    const prevNoticeId = state?.lastSwitchNotice?.id ?? 0;
-    message('');
-    render();
+  async function codexAction(method, payload, success = '') {
+    if (!host || codexBusy) return;
+    codexBusy = true;
+    codexPending = method;
+    const prevNoticeId = codexState?.lastSwitchNotice?.id ?? 0;
+    showCodexMessage('');
+    renderCodex();
     try {
       const result = await host.request(method, payload, { timeoutMs: 45_000 });
-      if (method === 'accounts.refresh') receive(result);
-      else if (!result?.success) message(result?.reason ?? '操作未完成。', true);
-      else if (result?.message) message(result.message);
-      else if (success && (state?.lastSwitchNotice?.id ?? 0) === prevNoticeId) message(success);
+      if (method === 'codex.refresh') receiveCodex(result);
+      else if (!result?.success) showCodexMessage(result?.reason ?? '操作未完成。', true);
+      else if (result?.message) showCodexMessage(result.message);
+      else if (success && (codexState?.lastSwitchNotice?.id ?? 0) === prevNoticeId) showCodexMessage(success);
     } catch {
-      message('无法与插件通信，请重试。', true);
+      showCodexMessage('无法与插件通信，请重试。', true);
     } finally {
-      busy = false;
-      pendingAction = null;
-      render();
+      codexBusy = false;
+      codexPending = null;
+      renderCodex();
     }
   }
 
-  $('refresh').addEventListener('click', () => action('accounts.refresh'));
-  $('switch-next').addEventListener('click', () => action('accounts.switchNext', undefined, '已切换到下一候选账号。'));
-  $('recommend').addEventListener('click', () => action('accounts.rotateNow', undefined, '已切换到推荐账号。'));
-  $('cockpit').addEventListener('change', (event) => action('preferences.set', { source: event.target.checked ? 'cockpit' : 'orca' }));
-  $('auto').addEventListener('change', (event) => action('preferences.set', { auto: event.target.checked }));
-  $('api-fallback').addEventListener('change', (event) => action('preferences.set', { apiFallback: event.target.checked }));
+  /* ==================== Event Bindings ==================== */
+  $('tab-btn-antigravity').addEventListener('click', () => setActiveTab('antigravity'));
+  $('tab-btn-codex').addEventListener('click', () => setActiveTab('codex'));
+
+  // Antigravity bindings
+  $('refresh').addEventListener('click', () => agyAction('accounts.refresh'));
+  $('switch-next').addEventListener('click', () => agyAction('accounts.switchNext', undefined, '已切换到下一候选账号。'));
+  $('recommend').addEventListener('click', () => agyAction('accounts.rotateNow', undefined, '已切换到推荐账号。'));
+  $('cockpit').addEventListener('change', (event) => agyAction('preferences.set', { source: event.target.checked ? 'cockpit' : 'orca' }));
+  $('auto').addEventListener('change', (event) => agyAction('preferences.set', { auto: event.target.checked }));
+  $('api-fallback').addEventListener('change', (event) => agyAction('preferences.set', { apiFallback: event.target.checked }));
   $('toggle-provider').addEventListener('click', () => {
-    const targetMode = state?.providerMode === 'api' ? 'account' : 'api';
+    const targetMode = agyState?.providerMode === 'api' ? 'account' : 'api';
     const okMsg = targetMode === 'api' ? '已切换至 API 保底模式（modelProvider: gemini）。' : '已切回账号模式（已移除 modelProvider）。';
-    void action('provider.set', { mode: targetMode }, okMsg);
+    void agyAction('provider.set', { mode: targetMode }, okMsg);
   });
-  $('mask').addEventListener('change', (event) => action('preferences.set', { masked: event.target.checked }));
-  $('clear-history').addEventListener('click', () => action('history.clear', undefined, '已清空切换历史。'));
+  $('mask').addEventListener('change', (event) => agyAction('preferences.set', { masked: event.target.checked }));
+  $('clear-history').addEventListener('click', () => agyAction('history.clear', undefined, '已清空切换历史。'));
+
+  // Codex bindings
+  $('codex-refresh').addEventListener('click', () => codexAction('codex.refresh'));
+  $('codex-switch-next').addEventListener('click', () => codexAction('codex.switchNext', undefined, '已切换到下一候选 Codex 账号。'));
+  $('codex-recommend').addEventListener('click', () => codexAction('codex.rotateNow', undefined, '已切换到推荐 Codex 账号。'));
+  $('codex-automation-mode').addEventListener('change', (event) => codexAction('codex.preferencesSet', { automationMode: event.target.value }));
+  $('codex-fallback-mode').addEventListener('change', (event) => codexAction('codex.preferencesSet', { fallbackMode: event.target.value }));
+  $('codex-provider-select').addEventListener('change', (event) => {
+    if (event.target.value) $('codex-fallback-provider').value = event.target.value;
+  });
+  $('codex-save-fallback').addEventListener('click', () => {
+    void codexAction('codex.preferencesSet', {
+      fallbackProvider: $('codex-fallback-provider').value.trim(),
+      fallbackModel: $('codex-fallback-model').value.trim(),
+    }, '已保存 Codex 保底 Provider 配置。');
+  });
+  $('codex-cockpit').addEventListener('change', (event) => codexAction('codex.preferencesSet', { source: event.target.checked ? 'cockpit' : 'orca' }));
+  $('codex-cockpit-active-refresh').addEventListener('change', (event) => codexAction('codex.preferencesSet', { cockpitActiveRefresh: event.target.checked }));
+  $('codex-auto').addEventListener('change', (event) => codexAction('codex.preferencesSet', { auto: event.target.checked }));
+  $('codex-api-fallback').addEventListener('change', (event) => codexAction('codex.preferencesSet', { apiFallback: event.target.checked }));
+  $('codex-mask').addEventListener('change', (event) => codexAction('codex.preferencesSet', { masked: event.target.checked }));
+  $('codex-toggle-provider').addEventListener('click', () => {
+    const targetMode = codexState?.providerMode === 'api' ? 'account' : 'api';
+    void codexAction('codex.providerSet', { mode: targetMode });
+  });
+  $('codex-clear-history').addEventListener('click', () => codexAction('codex.historyClear', undefined, '已清空 Codex 切换历史。'));
+
+  setActiveTab(activeTab);
 
   async function connect() {
     host = globalThis.orca?.plugin;
     if (!host) {
-      $('sync').textContent = '未连接到 Orca。';
-      $('empty').textContent = '请在 Orca 中打开此面板。';
+      $('sync').textContent = $('codex-sync').textContent = '未连接到 Orca。';
+      $('empty').textContent = $('codex-empty').textContent = '请在 Orca 中打开此面板。';
       return;
     }
     $('refresh').disabled = false;
-    try {
-      host.on('accounts.changed', receive);
-      receive(await host.request('accounts.read'));
-    } catch {
-      if (state) return;
-      $('sync').textContent = '无法读取插件状态。';
-      $('empty').textContent = '请点击刷新重试。';
-    }
+    $('codex-refresh').disabled = false;
+    host.on('accounts.changed', receiveAgy);
+    host.on('codex.changed', receiveCodex);
+    await Promise.all([
+      host.request('accounts.read').then(receiveAgy).catch(() => {
+        if (agyState) return;
+        $('sync').textContent = '无法读取 Antigravity 插件状态。';
+        $('empty').textContent = '请点击刷新重试。';
+      }),
+      host.request('codex.read').then(receiveCodex).catch(() => {
+        if (codexState) return;
+        $('codex-sync').textContent = '无法读取 Codex 插件状态。';
+        $('codex-empty').textContent = '请点击刷新重试。';
+      }),
+    ]);
   }
   void connect();
 </script>

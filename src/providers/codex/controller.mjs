@@ -1,0 +1,970 @@
+import { CockpitError, createCockpitCodexSource, normalizedEmail } from '../../clients/cockpit-client.mjs';
+import { explain, OrcaFailure, refusal, runOrca } from '../../clients/orca-cli.mjs';
+import {
+  CIRCUIT_MAX,
+  CIRCUIT_WINDOW,
+  config,
+  COOLDOWN,
+  FIVE_HOUR_THRESHOLD,
+  HISTORY_LIMIT,
+  POLL_SECONDS,
+  UPGRADE_MINUTES,
+  WEEKLY_THRESHOLD,
+} from '../../core/config.mjs';
+import { chooseAutomaticTarget, extractCodexWindows, rankAccounts } from '../../core/quota-policy.mjs';
+import { createSafetyTracker } from '../../core/safety.mjs';
+import { cleanText, createHistoryStore, maskableLabel, sanitizeExcluded } from '../../core/switch-history.mjs';
+import { parseCodexOrcaSnapshot, parseCodexSelectResult, withCodexOrcaIdentity } from './accounts.mjs';
+import {
+  applyCustomProviderFallback,
+  defaultCodexConfigPath,
+  readCodexConfigState,
+  restoreCustomProviderFallback,
+  sanitizeFallbackOrigin,
+} from './fallback.mjs';
+
+const LIST_ALL = ['account', 'list', '--json'];
+const PREF_KEY = 'codex-panel-preferences';
+const HISTORY_KEY = 'codex-switch-history';
+
+function accountDisplayFallback(index, isSystemDefault) {
+  return isSystemDefault ? 'System Default' : `账号 ${index + 1}`;
+}
+
+function formatCodexLabel(account, index, masked) {
+  if (masked) return accountDisplayFallback(index, account.isSystemDefault);
+  return account.displayName || account.email || accountDisplayFallback(index, account.isSystemDefault);
+}
+
+export function createCodexController(orca, {
+  run = runOrca,
+  now = Date.now,
+  readCockpit = createCockpitCodexSource({ now }),
+  codexConfigPath = defaultCodexConfigPath(),
+  env = process.env,
+} = {}) {
+  let prefs = {
+    auto: false,
+    automationMode: 'plugin',
+    masked: false,
+    source: 'orca',
+    cockpitActiveRefresh: false,
+    fallbackMode: 'off',
+    fallbackProvider: '',
+    fallbackModel: '',
+    apiFallback: false,
+    autoFallbackActive: false,
+    fallbackOrigin: null,
+    excludedKeys: [],
+  };
+  let raw = null;
+  let configState = readCodexConfigState(codexConfigPath);
+  let activeSince = null;
+  let checkedAt = null;
+  let error = null;
+  let switching = false;
+  let saving = false;
+  let paused = false;
+  let disposed = false;
+  let operation = null;
+  let revision = 0;
+  let statusQueue = Promise.resolve();
+  let noticeSeq = 0;
+  let lastSwitchNotice = null;
+
+  const safety = createSafetyTracker({
+    cooldownMs: COOLDOWN,
+    circuitWindowMs: CIRCUIT_WINDOW,
+    circuitMax: CIRCUIT_MAX,
+  });
+
+  const historyStore = createHistoryStore({
+    storage: orca.storage,
+    key: HISTORY_KEY,
+    limit: HISTORY_LIMIT,
+    now,
+    log: (msg) => orca.log(msg),
+    modeLabels: {
+      'mode:api': 'API 保底模式',
+      'mode:system-api': 'System Default API',
+    },
+  });
+
+  const ready = Promise.all([
+    Promise.resolve().then(() => orca.storage.get(PREF_KEY)).catch(() => null),
+    Promise.resolve().then(() => orca.storage.get(HISTORY_KEY)).catch(() => null),
+  ]).then(([saved, savedHistory]) => {
+    configState = readCodexConfigState(codexConfigPath);
+    const origin = sanitizeFallbackOrigin(saved?.fallbackOrigin);
+    const fallbackMode = saved?.fallbackMode === 'custom-provider' || saved?.fallbackMode === 'system-default-api'
+      ? saved.fallbackMode
+      : 'off';
+    const customStillActive = Boolean(origin && configState.modelProvider === origin.appliedProvider);
+    const autoFallbackActive = saved?.autoFallbackActive === true && (
+      fallbackMode === 'system-default-api' || customStillActive
+    );
+    prefs = {
+      auto: saved?.auto === true,
+      automationMode: saved?.automationMode === 'orca-native' ? 'orca-native' : 'plugin',
+      masked: saved?.masked === true,
+      source: saved?.source === 'cockpit' ? 'cockpit' : 'orca',
+      cockpitActiveRefresh: saved?.cockpitActiveRefresh === true,
+      fallbackMode,
+      fallbackProvider: cleanText(saved?.fallbackProvider) || '',
+      fallbackModel: cleanText(saved?.fallbackModel) || '',
+      apiFallback: saved?.apiFallback === true,
+      autoFallbackActive,
+      fallbackOrigin: customStillActive ? origin : null,
+      excludedKeys: sanitizeExcluded(saved?.excludedKeys),
+    };
+    historyStore.load(savedHistory);
+  });
+
+  function rankingOptions() {
+    return {
+      fiveHourLow: FIVE_HOUR_THRESHOLD,
+      weeklyLow: WEEKLY_THRESHOLD,
+      excludedKeys: new Set(prefs.excludedKeys),
+      extractWindows: extractCodexWindows,
+    };
+  }
+
+  function accountKey(account) {
+    return account?.identityKey || normalizedEmail(account?.email) || account?.id || null;
+  }
+
+  function describeAutoReason(ranked, target) {
+    const cur = ranked.current;
+    if (cur?.low) {
+      if (cur.lowReason === 'weekly') return `周额度低于 ${WEEKLY_THRESHOLD}%（余 ${cur.weekly.remaining}%）`;
+      return `5h 额度低于 ${FIVE_HOUR_THRESHOLD}%（余 ${cur.fiveHour.remaining}%）`;
+    }
+    if (cur?.score != null && target?.score != null) {
+      return `用满 ${UPGRADE_MINUTES} 分钟均衡轮换（${(cur.score * 100).toFixed(1)} 分 → ${(target.score * 100).toFixed(1)} 分）`;
+    }
+    return `用满 ${UPGRADE_MINUTES} 分钟均衡轮换`;
+  }
+
+  async function savePrefs(next) {
+    prefs = next;
+    try {
+      await orca.storage.set(PREF_KEY, next);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function resolveProviderStatus() {
+    if (configState.error) {
+      return { mode: 'unknown', activeFallbackKind: null, providerLabel: null, error: configState.error };
+    }
+    if (prefs.fallbackOrigin && configState.modelProvider === prefs.fallbackOrigin.appliedProvider) {
+      return {
+        mode: 'api',
+        activeFallbackKind: 'custom-provider',
+        providerLabel: configState.modelProvider,
+        error: null,
+      };
+    }
+    if (configState.modelProvider && configState.modelProvider !== 'openai') {
+      return {
+        mode: 'api',
+        activeFallbackKind: 'external-provider',
+        providerLabel: configState.modelProvider,
+        error: null,
+      };
+    }
+    if (raw?.runningOnSystemApiKey) {
+      return {
+        mode: 'api',
+        activeFallbackKind: 'system-default-api',
+        providerLabel: 'System Default (API Key)',
+        error: null,
+      };
+    }
+    return { mode: 'account', activeFallbackKind: null, providerLabel: 'ChatGPT OAuth', error: null };
+  }
+
+  function syncConfigState() {
+    configState = readCodexConfigState(codexConfigPath);
+    if (prefs.fallbackOrigin && !configState.error && configState.modelProvider !== prefs.fallbackOrigin.appliedProvider) {
+      void savePrefs({ ...prefs, autoFallbackActive: false, fallbackOrigin: null });
+    } else if (
+      prefs.autoFallbackActive &&
+      prefs.fallbackMode === 'system-default-api' &&
+      raw && !raw.runningOnSystemApiKey
+    ) {
+      void savePrefs({ ...prefs, autoFallbackActive: false });
+    }
+    return configState;
+  }
+
+  function refreshPolicyText() {
+    if (prefs.source === 'orca') return 'Orca 原生节流（当前号约 5 分钟缓存，备用号 60 秒防抖）';
+    return prefs.cockpitActiveRefresh
+      ? 'Cockpit 主动刷新（当前号 60 秒 / 备用号 180 秒；请关闭 Cockpit 自身自动切号）'
+      : 'Cockpit 缓存模式（只读 Cockpit 缓存，不触发 Cockpit 自动切号）';
+  }
+
+  function buildDiagnostics(providerStatus, ranked) {
+    const items = [];
+    if (prefs.automationMode === 'orca-native') {
+      items.push({
+        tone: 'info',
+        title: '当前处于「Orca 原生自动切号」协调模式',
+        body: '插件仅提供额度监控、综合评分、回血倒计时与手动切换；触限自动切号和终端续接由 Orca 设置中的「Switch accounts automatically」负责。',
+      });
+    }
+    if (raw?.systemDefaultDuplicateOf && raw?.rawActiveHostId === null) {
+      items.push({
+        tone: 'info',
+        title: 'System Default 与托管账号已自动去重',
+        body: 'Orca 当前选中 System Default（~/.codex），其底层 ChatGPT 账号与已保存的托管账号相同，插件已合并去重避免无效切号。',
+      });
+    }
+    if (providerStatus.activeFallbackKind === 'custom-provider' && prefs.source === 'orca' &&
+      (raw?.orcaOAuthUsageBlocked || !ranked.accounts.some((item) => item.valid))) {
+      items.push({
+        tone: 'warn',
+        title: '自定义 Provider 期间 Orca 可能无法读取 OAuth 额度',
+        body: '因为 ~/.codex/config.toml 的 model_provider 会被 Orca 镜像至各托管目录，建议切到「Cockpit 数据源」以持续监控 OAuth 账号回血并自动恢复。',
+      });
+    }
+    if (providerStatus.activeFallbackKind === 'external-provider') {
+      items.push({
+        tone: 'warn',
+        title: `检测到 ~/.codex/config.toml 外部固定了 Provider「${providerStatus.providerLabel}」`,
+        body: '该 Provider 并非由本插件写入，插件不会自动覆盖你的配置；如需恢复 OAuth 自动轮换，请手动将 model_provider 改回 "openai"。',
+      });
+    }
+    if (prefs.source === 'cockpit' && prefs.cockpitActiveRefresh) {
+      items.push({
+        tone: 'warn',
+        title: '已开启 Cockpit 主动刷新',
+        body: 'Cockpit 刷新 Codex 配额后会执行其内部自动切号检查，请确认已在 Cockpit 客户端关闭 Codex 自动切号，避免双控冲突。',
+      });
+    }
+    if (raw?.wslCount > 0) {
+      items.push({
+        tone: 'info',
+        title: `已隔离 ${raw.wslCount} 个 WSL 账号`,
+        body: '宿主自动轮换仅操作 Windows Host 泳道账号，已自动跳过 WSL 账号避免跨运行时冲突或唤醒已停止的发行版。',
+      });
+    }
+    return items;
+  }
+
+  function snapshot() {
+    const at = now();
+    const ranked = raw
+      ? rankAccounts(raw, at, rankingOptions())
+      : { accounts: [], current: null, best: null, alternative: null, allLow: false, eligibleCount: 0, usableCount: 0, nextRecovery: null };
+    const { accounts, current, best, alternative, allLow, eligibleCount, usableCount, nextRecovery } = ranked;
+    const providerStatus = resolveProviderStatus();
+    const limit = safety.limitation(at);
+    const inApiMode = providerStatus.mode === 'api';
+    const autoFallbackActive = inApiMode && prefs.autoFallbackActive && providerStatus.activeFallbackKind !== 'external-provider';
+    const unswitchableCount = accounts.filter((account) => !account.switchable).length;
+    const recoveryLabel = nextRecovery
+      ? maskableLabel(prefs.masked, nextRecovery.email, `账号 ${nextRecovery.index + 1}`)
+      : null;
+    const poolSummary = {
+      eligibleCount,
+      usableCount,
+      nextRecoveryAt: nextRecovery?.at ?? null,
+      nextRecoveryLabel: recoveryLabel,
+    };
+    const canAutoSwitch = prefs.auto && prefs.automationMode === 'plugin';
+    let policy;
+    if (providerStatus.error) policy = providerStatus.error;
+    else if (prefs.automationMode === 'orca-native') {
+      policy = 'Orca 原生模式：插件仅监控与推荐，由 Orca 原生自动切号接管';
+    } else if (inApiMode) {
+      if (providerStatus.activeFallbackKind === 'external-provider') {
+        policy = `外部自定义 Provider（${providerStatus.providerLabel}）· 插件不会自动改回`;
+      } else if (!autoFallbackActive) {
+        policy = `当前为手动 API 模式（${providerStatus.providerLabel}）· 不会自动切回账号`;
+      } else if (!prefs.auto) {
+        policy = '当前为自动 API 保底模式（自动轮换未开启）';
+      } else if (!prefs.apiFallback || prefs.fallbackMode === 'off') {
+        policy = '当前为自动 API 保底模式（未开启全低切 API 与自动恢复）';
+      } else if (paused) {
+        policy = '上次切换未确认；关闭后重新开启可恢复自动轮换';
+      } else if (error || !raw) {
+        policy = '当前为自动 API 保底模式 · 等待成功读取账号';
+      } else if (limit) {
+        policy = `当前为自动 API 保底模式 · ${limit}`;
+      } else if (best) {
+        policy = '当前为自动 API 保底模式 · 检测到可用账号恢复，等待下一次自动切回';
+      } else {
+        policy = `当前为自动 API 保底模式 · 正在监控，任一可用账号恢复至 5h ≥ ${FIVE_HOUR_THRESHOLD}% 且周 ≥ ${WEEKLY_THRESHOLD}% 将自动切回`;
+      }
+    } else if (!canAutoSwitch) policy = '自动轮换未开启';
+    else if (paused) policy = '上次切换未确认；关闭后重新开启可恢复自动轮换';
+    else if (error || !raw) policy = '等待成功读取账号';
+    else if (raw.identityUnavailable) policy = '未识别到当前 Codex 账号，自动轮换暂停';
+    else if (!current?.valid) policy = current?.monthlyOnly ? '当前为月度额度账号，暂不参与双窗口自动轮换' : '等待当前账号的有效双窗口额度';
+    else if (limit) policy = limit;
+    else if (current.low && !alternative) {
+      policy = prefs.apiFallback && prefs.fallbackMode !== 'off'
+        ? (allLow ? `所有可用账号额度均低于阈值（5h < ${FIVE_HOUR_THRESHOLD}% 或周 < ${WEEKLY_THRESHOLD}%），等待切 API 保底` : '当前额度低，但仍有账号额度未知或过期，暂不切 API 保底')
+        : '当前额度低，暂无可切换且额度充足的备用账号';
+    } else if (chooseAutomaticTarget({ current, alternative }, activeSince, at, UPGRADE_MINUTES)) {
+      policy = '已找到符合轮换条件的账号，等待下一次自动检查';
+    } else {
+      policy = `监控中：5h < ${FIVE_HOUR_THRESHOLD}% 或周 < ${WEEKLY_THRESHOLD}% 提前切换，满 ${UPGRADE_MINUTES} 分钟有更高分才切换`;
+    }
+
+    const recommendedId = !error && !limit && !raw?.identityUnavailable && best && !best.active ? best.id : null;
+    const recommendation = error ? '账号读取失败，无法推荐。'
+      : !raw ? '正在读取 Codex 账号。'
+      : !accounts.length ? (inApiMode ? '当前处于 API 模式，尚无 OAuth 托管账号。' : '所选来源尚未保存 Codex 账号。')
+      : inApiMode ? (
+        providerStatus.activeFallbackKind === 'external-provider'
+          ? `当前为外部 Provider（${providerStatus.providerLabel}），插件不自动切回。`
+          : !autoFallbackActive ? '当前处于手动 API 模式，可随时点击「切回账号模式」。'
+            : best ? '已处于自动 API 保底模式；已有账号额度恢复。'
+              : '当前处于自动 API 保底模式，暂无额度充足的可用账号。'
+      )
+      : raw.identityUnavailable ? '未识别到当前 Codex 登录账号，暂停切换。'
+      : limit ?? (!best ? '暂无可切换且额度充足的账号。'
+        : best.active ? '当前账号评分最高，无需立即切换。' : null);
+
+    return {
+      platform: 'codex',
+      revision,
+      checkedAt,
+      syncedAt: checkedAt,
+      quotaUpdatedAt: raw?.latestQuotaUpdatedAt ?? null,
+      refreshPolicy: refreshPolicyText(),
+      error,
+      switching,
+      auto: prefs.auto,
+      automationMode: prefs.automationMode,
+      masked: prefs.masked,
+      source: prefs.source,
+      cockpitActiveRefresh: prefs.cockpitActiveRefresh,
+      fallbackMode: prefs.fallbackMode,
+      fallbackProvider: prefs.fallbackProvider,
+      fallbackModel: prefs.fallbackModel,
+      customProviders: configState.customProviders,
+      currentConfigProvider: configState.modelProvider,
+      currentConfigModel: configState.model,
+      apiFallback: prefs.apiFallback,
+      autoFallbackActive,
+      providerMode: providerStatus.mode,
+      activeFallbackKind: providerStatus.activeFallbackKind,
+      providerLabel: providerStatus.providerLabel,
+      providerError: providerStatus.error,
+      systemDefaultApiKey: Boolean(raw?.systemDefaultApiKey),
+      systemDefaultAuthKind: raw?.systemDefault?.authKind ?? null,
+      allLow,
+      identityUnavailable: raw?.identityUnavailable === true,
+      wslCount: raw?.wslCount ?? 0,
+      unswitchableCount,
+      diagnostics: buildDiagnostics(providerStatus, ranked),
+      lastSwitchNotice: lastSwitchNotice
+        ? { id: lastSwitchNotice.id, text: prefs.masked ? (lastSwitchNotice.maskedText ?? lastSwitchNotice.text) : lastSwitchNotice.text }
+        : null,
+      poolSummary,
+      switchHistory: historyStore.project(raw?.accounts, prefs.masked),
+      intervalSeconds: POLL_SECONDS,
+      lowQuota: FIVE_HOUR_THRESHOLD,
+      fiveHourLow: FIVE_HOUR_THRESHOLD,
+      weeklyLow: WEEKLY_THRESHOLD,
+      upgradeMinutes: UPGRADE_MINUTES,
+      policy,
+      recommendedId,
+      recommendation,
+      nextId: !error && !raw?.identityUnavailable && current ? alternative?.id ?? null : null,
+      accounts: accounts.map(({ id, index, active, updatedAt, fiveHour, weekly, monthly, monthlyOnly, valid, low, score, switchable, excluded }) => {
+        const rawEntry = raw?.accounts.find((item) => item.id === id);
+        return {
+          id,
+          label: formatCodexLabel(rawEntry ?? { id }, index, prefs.masked),
+          workspaceLabel: rawEntry?.workspaceLabel ?? null,
+          planType: rawEntry?.planType ?? null,
+          resetCredits: rawEntry?.resetCredits ?? null,
+          isSystemDefault: Boolean(rawEntry?.isSystemDefault),
+          activeViaSystemDefault: Boolean(rawEntry?.activeViaSystemDefault),
+          active,
+          excluded,
+          updatedAt,
+          fiveHour,
+          weekly,
+          monthly,
+          monthlyOnly,
+          valid,
+          low,
+          score,
+          switchable,
+          unswitchableReason: rawEntry?.unswitchableReason ?? null,
+        };
+      }),
+    };
+  }
+
+  function publish() {
+    if (disposed) return;
+    revision++;
+    const state = snapshot();
+    orca.panels.post('codex.changed', state);
+    statusQueue = statusQueue.then(async () => {
+      if (disposed || state.revision !== revision) return;
+      const current = state.accounts.find((account) => account.active);
+      const inApiMode = state.providerMode === 'api';
+      const label = state.error ? '读取失败'
+        : inApiMode ? (state.providerLabel || 'API 模式')
+        : state.checkedAt === null ? '读取中' : current?.label ?? '无当前账号';
+      const quota = !inApiMode && !state.error && current?.fiveHour?.valid ? ` · 5h ${current.fiveHour.remaining}%` : '';
+      const text = `Codex：${label.slice(0, 28)}${quota}`.slice(0, 64);
+      const tooltip = `Codex：${label.slice(0, 80)}${quota} · ${state.policy}`.slice(0, 256);
+      await orca.host.call('statusBar.update', {
+        id: 'codex-status',
+        text,
+        tooltip,
+        tone: state.error || current?.low || inApiMode ? 'warning' : 'neutral',
+      });
+    }).catch(() => orca.log('无法更新 Codex 状态栏。'));
+  }
+
+  function observe(result, at) {
+    if (!result.activeAccountId) activeSince = null;
+    else if (result.activeAccountId !== raw?.activeAccountId) activeSince = at;
+    raw = result;
+  }
+
+  function accept(result) {
+    const at = now();
+    observe(result, at);
+    checkedAt = at;
+    error = null;
+  }
+
+  async function readOrcaFull() {
+    try { return parseCodexOrcaSnapshot(await run(LIST_ALL)); } catch { return null; }
+  }
+
+  async function readAccounts(refreshQuota = false, forceQuota = false) {
+    try {
+      let result;
+      if (prefs.source === 'cockpit') {
+        const orcaSnapshot = await readOrcaFull();
+        if (disposed) return false;
+        const activeRow = orcaSnapshot?.accounts.find((item) => item.id === orcaSnapshot.activeAccountId) ?? null;
+        const cockpit = await readCockpit({
+          activeEmail: normalizedEmail(activeRow?.email) || null,
+          activeWorkspaceLabel: activeRow?.workspaceLabel ?? null,
+          refresh: refreshQuota,
+          force: forceQuota,
+          allowActiveRefresh: prefs.cockpitActiveRefresh,
+        });
+        result = withCodexOrcaIdentity(cockpit, orcaSnapshot);
+      } else {
+        result = parseCodexOrcaSnapshot(await run(LIST_ALL));
+      }
+      if (!disposed) accept(result);
+      return !disposed;
+    } catch (err) {
+      if (disposed) return false;
+      const message = err instanceof CockpitError ? err.message
+        : prefs.source === 'cockpit' ? '无法读取 Cockpit Codex 账号。' : explain(err, '无法读取 Orca Codex 账号。');
+      if (error !== message) orca.log(message);
+      error = message;
+      return false;
+    }
+  }
+
+  function exclusive(fn) {
+    const task = Promise.resolve().then(fn).finally(() => {
+      operation = null;
+      publish();
+    });
+    operation = task;
+    return task;
+  }
+
+  function notify(title, body) {
+    if (config.notifications_enabled === false) return;
+    void Promise.resolve().then(() => orca.host.call('notifications.show', { title, body }))
+      .catch(() => orca.log('无法发送 Codex 账号切换通知。'));
+  }
+
+  function formatCodexSwitchNotice(label) {
+    return `已切换 Codex 至 ${label}。新聊天与新终端立即生效；已打开的原生聊天将在下次发消息时自动迁移至新账号，已运行终端可按 Orca 提示重启。`;
+  }
+
+  async function select(targetId, automatically, { skipNotify = false, recovering = false, reason = null } = {}) {
+    const cockpitMode = prefs.source === 'cockpit';
+    const target = raw?.accounts.find(({ id }) => id === targetId);
+    if (!target) return refusal('找不到所选 Codex 账号。');
+    if (!target.switchable || !target.orcaAccountArg) {
+      return refusal('该 Codex 账号暂未关联到 Orca 宿主槽位，无法切换。');
+    }
+    const fromAccount = raw.accounts.find((item) => item.id === raw.activeAccountId) ?? null;
+    const fromId = fromAccount?.id ?? raw.activeAccountId ?? null;
+    const fromEmail = fromAccount?.email ?? null;
+    const targetArg = target.orcaAccountArg;
+    switching = true;
+    publish();
+    try {
+      if (cockpitMode && automatically) {
+        const orcaFresh = await readOrcaFull();
+        if (disposed) return refusal('插件已停止。');
+        const checked = withCodexOrcaIdentity(raw, orcaFresh);
+        if (checked.activeAccountId !== raw.activeAccountId ||
+          checked.accounts.find(({ id }) => id === targetId)?.orcaAccountArg !== targetArg) {
+          observe(checked, now());
+          return refusal('Codex 本机选中账号已变化，请刷新后重试。');
+        }
+        const at = now();
+        const rankedChecked = rankAccounts(checked, at, rankingOptions());
+        const expectedId = recovering ? rankedChecked.best?.id : chooseAutomaticTarget(rankedChecked, activeSince, at, UPGRADE_MINUTES)?.id;
+        if (expectedId !== targetId) {
+          return refusal('Codex 额度状态已变化，已取消自动切换。');
+        }
+      }
+      const selection = await run(['account', 'select', '--agent', 'codex', '--account', targetArg, '--json']);
+      if (disposed) return refusal('插件已停止。');
+      const verified = parseCodexSelectResult(selection);
+      const expectedHostId = targetArg === 'system' ? null : targetArg;
+      if (verified.activeHostId !== expectedHostId) {
+        throw new OrcaFailure('Orca 未确认目标 Codex 账号已激活。');
+      }
+      await readAccounts(false, false);
+      safety.recordSwitch(now());
+      if (!recovering) {
+        historyStore.append({
+          kind: automatically ? 'auto' : 'manual',
+          fromId,
+          fromEmail,
+          toId: targetId,
+          toEmail: target.email ?? null,
+          reason: reason || (automatically ? '自动轮换切换' : '面板手动切换'),
+          success: true,
+        });
+      }
+      const targetIndex = Math.max(0, raw.accounts.findIndex((item) => item.id === targetId));
+      const maskedLabel = accountDisplayFallback(targetIndex, target.isSystemDefault);
+      const rawLabel = formatCodexLabel(target, targetIndex, false);
+      lastSwitchNotice = {
+        id: ++noticeSeq,
+        text: formatCodexSwitchNotice(rawLabel),
+        maskedText: formatCodexSwitchNotice(maskedLabel),
+      };
+      if (automatically && !skipNotify) {
+        notify('已自动切换 Codex 账号', formatCodexSwitchNotice(prefs.masked ? maskedLabel : rawLabel));
+      }
+      return { success: true };
+    } catch (err) {
+      paused = true;
+      const rechecked = !disposed ? await readOrcaFull() : null;
+      const expectedHostId = targetArg === 'system' ? null : targetArg;
+      const committed = Boolean(rechecked && rechecked.rawActiveHostId === expectedHostId);
+      if (!disposed) await readAccounts(false, false);
+      const status = committed
+        ? '重新读取时 Orca 已保存目标账号，但配置同步或命令回执未确认。'
+        : rechecked ? '重新读取时目标不是当前账号。' : '无法确认当前 Codex 账号。';
+      const message = `${explain(err, 'Codex 切换命令未确认成功。')}${status}`;
+      if (!disposed) {
+        orca.log(message);
+        historyStore.append({
+          kind: 'error',
+          fromId,
+          fromEmail,
+          toId: targetId,
+          toEmail: target.email ?? null,
+          reason: reason ? `${reason}（失败：${message}）` : message,
+          success: false,
+        });
+      }
+      return { success: false, reason: message, committed };
+    } finally {
+      switching = false;
+    }
+  }
+
+  async function switchToApiMode(automatically, { reason = null } = {}) {
+    if (prefs.fallbackMode === 'off') {
+      return refusal('Codex API 保底未配置，请先选择「自定义 Provider」或「System Default API」。');
+    }
+    const activeAccount = raw?.accounts?.find((item) => item.id === raw?.activeAccountId) ?? null;
+    const fromId = activeAccount?.id ?? raw?.activeAccountId ?? null;
+    const fromEmail = activeAccount?.email ?? null;
+    switching = true;
+    publish();
+    try {
+      if (prefs.fallbackMode === 'system-default-api') {
+        if (!raw?.systemDefaultApiKey) {
+          return refusal('当前 System Default（~/.codex）不是 API Key 登录，已拒绝切换以保护你的 OAuth 登录。');
+        }
+        const selection = await run(['account', 'select', '--agent', 'codex', '--account', 'system', '--json']);
+        if (disposed) return refusal('插件已停止。');
+        const verified = parseCodexSelectResult(selection);
+        if (verified.activeHostId !== null) {
+          throw new OrcaFailure('Orca 未确认切回 System Default API 槽位。');
+        }
+        await savePrefs({ ...prefs, autoFallbackActive: automatically });
+        await readAccounts(false, false);
+        const text = '已切至 System Default（API Key）保底模式。新会话立即生效，已打开的原生聊天将在下次发消息时自动迁移。';
+        lastSwitchNotice = { id: ++noticeSeq, text };
+        historyStore.append({
+          kind: automatically ? 'api_fallback' : 'provider_manual',
+          fromId,
+          fromEmail,
+          toId: 'mode:system-api',
+          toEmail: null,
+          reason: reason || (automatically
+            ? `所有可用 Codex 账号低于阈值（5h < ${FIVE_HOUR_THRESHOLD}% 或周 < ${WEEKLY_THRESHOLD}%），切至 System Default API`
+            : '手动切至 System Default API 保底'),
+          success: true,
+        });
+        if (automatically) {
+          safety.recordSwitch(now());
+          notify('Codex 已自动切至 API 保底', text);
+        }
+        return { success: true };
+      }
+
+      // custom-provider mode: surgical root-preamble update of ~/.codex/config.toml
+      const { state, origin, providerEntry } = applyCustomProviderFallback(codexConfigPath, {
+        fallbackProvider: prefs.fallbackProvider,
+        fallbackModel: prefs.fallbackModel,
+        savedOrigin: prefs.fallbackOrigin,
+        now,
+      });
+      configState = state;
+      await savePrefs({ ...prefs, autoFallbackActive: automatically, fallbackOrigin: origin });
+      const envKey = providerEntry.envKey;
+      const missingEnv = envKey && !env?.[envKey]?.trim();
+      const keyHint = missingEnv ? `（未在当前环境变量检测到 ${envKey}，请确认已在系统或 Orca 环境变量中配置）` : '';
+      const modelNote = origin.appliedModel ? `，模型已切至 ${origin.appliedModel}` : '';
+      const text = `已将 ~/.codex/config.toml 切至自定义 Provider「${origin.appliedProvider}」${modelNote}（注意：此修改为全局配置，也会影响 Orca 之外新启动的 Codex；已打开的会话请新建或重开生效）${keyHint}。`;
+      lastSwitchNotice = { id: ++noticeSeq, text };
+      historyStore.append({
+        kind: automatically ? 'api_fallback' : 'provider_manual',
+        fromId,
+        fromEmail,
+        toId: 'mode:api',
+        toEmail: null,
+        reason: reason || (automatically
+          ? `所有可用 Codex 账号低于阈值（5h < ${FIVE_HOUR_THRESHOLD}% 或周 < ${WEEKLY_THRESHOLD}%），切至自定义 Provider「${origin.appliedProvider}」`
+          : `手动切至自定义 Provider「${origin.appliedProvider}」`),
+        success: true,
+      });
+      if (automatically) {
+        safety.recordSwitch(now());
+        notify('Codex 已自动切至自定义 Provider 保底', text);
+      }
+      return { success: true };
+    } catch (err) {
+      if (automatically) paused = true;
+      const message = explain(err, '无法切入 Codex API 保底模式。');
+      if (!disposed) {
+        orca.log(message);
+        historyStore.append({
+          kind: 'error',
+          fromId,
+          fromEmail,
+          toId: prefs.fallbackMode === 'system-default-api' ? 'mode:system-api' : 'mode:api',
+          toEmail: null,
+          reason: message,
+          success: false,
+        });
+      }
+      return refusal(message);
+    } finally {
+      switching = false;
+    }
+  }
+
+  async function recoverToAccountMode(best, automatically) {
+    const providerStatus = resolveProviderStatus();
+    if (providerStatus.activeFallbackKind === 'external-provider') {
+      return refusal(`当前 ~/.codex/config.toml 为外部手动配置的 Provider（${providerStatus.providerLabel}），插件不会自动覆盖。`);
+    }
+    if (providerStatus.activeFallbackKind === 'system-default-api') {
+      const target = best ?? raw?.accounts.find((item) => item.switchable && !item.isSystemDefault);
+      if (!target) return refusal('没有可切回的 Codex 托管账号。');
+      const switched = await select(target.id, automatically, { skipNotify: true, recovering: true });
+      if (!switched?.success) return switched;
+      await savePrefs({ ...prefs, autoFallbackActive: false });
+      const idx = Math.max(0, raw.accounts.findIndex((item) => item.id === target.id));
+      const label = formatCodexLabel(target, idx, prefs.masked);
+      historyStore.append({
+        kind: 'api_recover',
+        fromId: 'mode:system-api',
+        fromEmail: null,
+        toId: target.id,
+        toEmail: target.email ?? null,
+        reason: automatically
+          ? `检测到 Codex 账号额度恢复（5h ≥ ${FIVE_HOUR_THRESHOLD}% 且周 ≥ ${WEEKLY_THRESHOLD}%），自动切回托管账号`
+          : '手动从 System Default API 切回托管账号',
+        success: true,
+      });
+      const formatNotice = (name) => `已从 System Default API 切回 Codex 托管账号 ${name}。新会话立即生效，已打开的原生聊天将在下次发消息时迁移。`;
+      lastSwitchNotice = {
+        id: ++noticeSeq,
+        text: formatNotice(formatCodexLabel(target, idx, false)),
+        maskedText: formatNotice(accountDisplayFallback(idx, target.isSystemDefault)),
+      };
+      if (automatically) notify('Codex 已自动切回账号模式', formatNotice(label));
+      return { success: true };
+    }
+
+    // custom-provider restore path (with user-edit check & re-read-before-rollback safety!)
+    const originBefore = prefs.fallbackOrigin;
+    switching = true;
+    publish();
+    let restored;
+    try {
+      restored = restoreCustomProviderFallback(codexConfigPath, originBefore);
+      configState = restored.state;
+    } catch (err) {
+      switching = false;
+      if (automatically) paused = true;
+      const message = explain(err, '无法恢复 ~/.codex/config.toml。');
+      historyStore.append({
+        kind: 'error',
+        fromId: 'mode:api',
+        fromEmail: null,
+        toId: best?.id ?? null,
+        toEmail: best?.email ?? null,
+        reason: message,
+        success: false,
+      });
+      return refusal(message);
+    }
+    switching = false;
+
+    if (restored.userModified) {
+      await savePrefs({ ...prefs, autoFallbackActive: false, fallbackOrigin: null });
+      const text = `检测到 ~/.codex/config.toml 已被手动修改为「${configState.modelProvider ?? '默认'}」，已取消自动覆盖并清除插件保底状态。`;
+      lastSwitchNotice = { id: ++noticeSeq, text };
+      return refusal(text);
+    }
+
+    if (best && !best.active && best.switchable) {
+      const switched = await select(best.id, automatically, { skipNotify: true, recovering: true });
+      if (!switched?.success) {
+        // Problem 5 fix: ONLY roll back config.toml if Orca did NOT commit the account switch!
+        if (!switched?.committed && originBefore) {
+          try {
+            const rolled = applyCustomProviderFallback(codexConfigPath, {
+              fallbackProvider: originBefore.appliedProvider,
+              fallbackModel: originBefore.appliedModel,
+              savedOrigin: originBefore,
+              now,
+            });
+            configState = rolled.state;
+          } catch { /* Preserve primary select error as refusal. */ }
+        } else {
+          // Orca already saved the new account selection; keep restored OAuth config and pause automation.
+          await savePrefs({ ...prefs, autoFallbackActive: false, fallbackOrigin: null });
+        }
+        return switched;
+      }
+    } else if (automatically) {
+      safety.recordSwitch(now());
+    }
+
+    await savePrefs({ ...prefs, autoFallbackActive: false, fallbackOrigin: null });
+    const targetAccount = best ?? raw?.accounts?.find((item) => item.id === raw?.activeAccountId) ?? null;
+    const idx = targetAccount ? Math.max(0, raw.accounts.findIndex((item) => item.id === targetAccount.id)) : 0;
+    historyStore.append({
+      kind: 'api_recover',
+      fromId: 'mode:api',
+      fromEmail: null,
+      toId: targetAccount?.id ?? null,
+      toEmail: targetAccount?.email ?? null,
+      reason: automatically
+        ? `检测到 Codex 账号额度恢复（5h ≥ ${FIVE_HOUR_THRESHOLD}% 且周 ≥ ${WEEKLY_THRESHOLD}%），已还原 config.toml`
+        : '手动还原 ~/.codex/config.toml 并切回账号模式',
+      success: true,
+    });
+    const formatNotice = (name) => `已还原 ~/.codex/config.toml（model_provider: ${configState.modelProvider ?? '默认'}）并切回 Codex 账号模式${name ? `（${name}）` : ''}。`;
+    const rawName = targetAccount ? formatCodexLabel(targetAccount, idx, false) : '';
+    const maskedName = targetAccount ? accountDisplayFallback(idx, targetAccount.isSystemDefault) : '';
+    lastSwitchNotice = {
+      id: ++noticeSeq,
+      text: formatNotice(rawName),
+      maskedText: formatNotice(maskedName),
+    };
+    if (automatically) {
+      notify('Codex 已自动切回账号模式', formatNotice(prefs.masked ? maskedName : rawName));
+    }
+    return { success: true };
+  }
+
+  function refresh(checkAuto, forceQuota = false) {
+    if (operation) return operation.then(snapshot);
+    if (saving || disposed) return Promise.resolve(snapshot());
+    return exclusive(async () => {
+      await ready;
+      syncConfigState();
+      if (disposed || !(await readAccounts(true, forceQuota))) return;
+      if (!checkAuto || !prefs.auto || prefs.automationMode !== 'plugin' ||
+        paused || saving || configState.error || safety.limitation(now())) return;
+      const at = now();
+      const ranked = rankAccounts(raw, at, rankingOptions());
+      const providerStatus = resolveProviderStatus();
+      if (providerStatus.mode === 'api') {
+        if (!prefs.autoFallbackActive || !prefs.apiFallback || providerStatus.activeFallbackKind === 'external-provider') return;
+        if (ranked.best) await recoverToAccountMode(ranked.best, true);
+        return;
+      }
+      if (raw.identityUnavailable) return;
+      const target = chooseAutomaticTarget(ranked, activeSince, at, UPGRADE_MINUTES);
+      if (target) {
+        await select(target.id, true, { reason: describeAutoReason(ranked, target) });
+      } else if (prefs.apiFallback && prefs.fallbackMode !== 'off' && ranked.allLow) {
+        await switchToApiMode(true);
+      }
+    }).then(snapshot);
+  }
+
+  function manualSelect(mode, targetId) {
+    if (operation || saving) return refusal('正在读取或切换 Codex 账号，请稍后再试。');
+    return exclusive(async () => {
+      await ready;
+      syncConfigState();
+      const force = (mode === 'recommended' || mode === 'next') && prefs.source === 'cockpit' && prefs.cockpitActiveRefresh;
+      if (disposed || !(await readAccounts(force, force))) return refusal(error ?? '插件已停止。');
+      if (saving) return refusal('正在更新偏好，请稍后再试。');
+      const limit = safety.limitation(now());
+      if (limit) return refusal(limit);
+      let reason = '面板指定切换 Codex 账号';
+      if (mode === 'recommended') {
+        if (!raw.accounts.length) return refusal(prefs.source === 'cockpit' ? '尚未在 Cockpit 中保存 Codex 账号。' : '尚未在 Orca 中保存 Codex 账号。');
+        const { best } = rankAccounts(raw, now(), rankingOptions());
+        if (!best) return refusal('没有额度数据有效且充足的 Codex 账号。');
+        if (best.active) return refusal('当前 Codex 账号已经是最合适的账号。');
+        targetId = best.id;
+        reason = '点击「切换推荐账号」';
+      } else if (mode === 'next') {
+        if (!raw.accounts.length) return refusal(prefs.source === 'cockpit' ? '尚未在 Cockpit 中保存 Codex 账号。' : '尚未在 Orca 中保存 Codex 账号。');
+        const { alternative } = rankAccounts(raw, now(), rankingOptions());
+        if (!alternative) return refusal('当前没有可切换的备用 Codex 候选账号。');
+        targetId = alternative.id;
+        reason = '点击「换下一号」';
+      }
+      if (!raw.accounts.some((account) => account.id === targetId)) return refusal('找不到所选 Codex 账号。');
+      if (raw.activeAccountId === targetId) return refusal('所选 Codex 账号已是当前账号。');
+      return select(targetId, false, { reason });
+    });
+  }
+
+  function manualSetProvider(targetMode) {
+    if (operation || saving || switching || disposed) return refusal('正在读取或切换，请稍后再试。');
+    if (targetMode !== 'api' && targetMode !== 'account') return refusal('不支持的计费模式。');
+    return exclusive(async () => {
+      await ready;
+      syncConfigState();
+      if (configState.error) return refusal(configState.error);
+      if (targetMode === 'account') {
+        const ranked = raw ? rankAccounts(raw, now(), rankingOptions()) : null;
+        const best = ranked?.best ?? null;
+        return recoverToAccountMode(best, false);
+      }
+      return switchToApiMode(false);
+    });
+  }
+
+  async function toggleSkip(targetId) {
+    await ready;
+    if (saving || switching || disposed) return refusal('当前无法更新 Codex 跳过列表。');
+    const account = raw?.accounts?.find((item) => item.id === targetId);
+    const key = account ? accountKey(account) : null;
+    if (!key) return refusal('找不到目标 Codex 账号。');
+    const matches = (entry) => entry === key || entry === account.id ||
+      (account.orcaId && entry === account.orcaId) ||
+      (account.email && entry === normalizedEmail(account.email));
+    const wasExcluded = prefs.excludedKeys.some(matches);
+    const excludedKeys = wasExcluded
+      ? prefs.excludedKeys.filter((entry) => !matches(entry))
+      : Array.from(new Set([...prefs.excludedKeys, key]));
+    const next = { ...prefs, excludedKeys };
+    saving = true;
+    try {
+      await orca.storage.set(PREF_KEY, next);
+      prefs = next;
+      publish();
+      return { success: true, excluded: !wasExcluded };
+    } catch {
+      return refusal('无法保存 Codex 跳过设置。');
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function clearSwitchHistory() {
+    await ready;
+    if (disposed) return refusal('插件已停止。');
+    try {
+      await historyStore.clear();
+      publish();
+      return { success: true };
+    } catch {
+      return refusal('无法清空 Codex 切换历史。');
+    }
+  }
+
+  async function setPreferences(input) {
+    await ready;
+    if (saving || switching || disposed) return refusal('当前无法更新 Codex 偏好。');
+    const next = { ...prefs };
+    if (typeof input?.masked === 'boolean') next.masked = input.masked;
+    if (typeof input?.auto === 'boolean') next.auto = input.auto;
+    if (input?.automationMode === 'plugin' || input?.automationMode === 'orca-native') {
+      next.automationMode = input.automationMode;
+    }
+    if (typeof input?.cockpitActiveRefresh === 'boolean') next.cockpitActiveRefresh = input.cockpitActiveRefresh;
+    if (input?.fallbackMode === 'off' || input?.fallbackMode === 'custom-provider' || input?.fallbackMode === 'system-default-api') {
+      next.fallbackMode = input.fallbackMode;
+      if (next.fallbackMode === 'off') next.apiFallback = false;
+    }
+    if (typeof input?.fallbackProvider === 'string') next.fallbackProvider = cleanText(input.fallbackProvider);
+    if (typeof input?.fallbackModel === 'string') next.fallbackModel = cleanText(input.fallbackModel);
+    if (typeof input?.apiFallback === 'boolean') next.apiFallback = input.apiFallback;
+
+    const changeSource = (input?.source === 'orca' || input?.source === 'cockpit') && input.source !== prefs.source;
+    if (changeSource) {
+      if (operation) return refusal('正在同步 Codex 账号，请稍后更换来源。');
+      next.source = input.source;
+      next.auto = false;
+    }
+    saving = true;
+    try {
+      await orca.storage.set(PREF_KEY, next);
+      if (!next.auto || !prefs.auto) paused = false;
+      if (next.auto && !prefs.auto) activeSince = raw?.activeAccountId ? now() : null;
+      prefs = next;
+      if (changeSource) {
+        lastSwitchNotice = null;
+        raw = null;
+        activeSince = null;
+        checkedAt = null;
+        error = null;
+      }
+      publish();
+    } catch {
+      return refusal('无法保存 Codex 面板偏好。');
+    } finally { saving = false; }
+    if (changeSource && !disposed) await refresh(false, false);
+    return { success: true };
+  }
+
+  return {
+    read: async () => { await ready; syncConfigState(); return snapshot(); },
+    refresh,
+    manualSelect,
+    manualSetProvider,
+    toggleSkip,
+    setPreferences,
+    clearSwitchHistory,
+    dispose() {
+      disposed = true;
+    },
+  };
+}

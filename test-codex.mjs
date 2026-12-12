@@ -1,0 +1,536 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  createCockpitCodexSource,
+  normalizeCockpitCodexQuota,
+  requestCockpit,
+} from './src/clients/cockpit-client.mjs';
+import { extractCodexWindows, rankAccounts } from './src/core/quota-policy.mjs';
+import {
+  applyCustomProviderFallback,
+  createWorker,
+  parseCodexOrcaSnapshot,
+  patchCodexConfigPreamble,
+  readCodexConfigState,
+  restoreCustomProviderFallback,
+  withCodexOrcaIdentity,
+} from './src/worker.mjs';
+
+const NOW = 1_800_000_000_000;
+const HOUR = 3_600_000;
+
+function codexRateLimit(fiveUsed, weekUsed, { updatedAt = NOW, planType = 'plus', credits = 0, monthlyUsed = null, status = 'ok', failureKind = null, readingRuntime = 'host' } = {}) {
+  return {
+    provider: 'codex',
+    session: fiveUsed === null ? null : { usedPercent: fiveUsed, windowMinutes: 300, resetsAt: NOW + 3 * HOUR },
+    weekly: weekUsed === null ? null : { usedPercent: weekUsed, windowMinutes: 10080, resetsAt: NOW + 100 * HOUR },
+    monthly: monthlyUsed === null ? null : { usedPercent: monthlyUsed, windowMinutes: 43_200, resetsAt: NOW + 200 * HOUR },
+    planType,
+    rateLimitResetCredits: credits > 0
+      ? { availableCount: credits, nextExpiresAt: NOW + 24 * HOUR }
+      : { availableCount: 0, nextExpiresAt: null },
+    updatedAt,
+    error: status === 'ok' ? null : 'mock error',
+    status,
+    usageMetadata: {
+      ...(failureKind ? { failureKind } : {}),
+      readingAccount: { accountId: null, runtime: readingRuntime, wslDistro: null },
+    },
+  };
+}
+
+function codexAccountRow(id, email, { providerAccountId = `pid-${id}`, workspaceLabel = 'Personal', workspaceAccountId = `wid-${id}`, managedHomeRuntime = 'host', wslDistro = null } = {}) {
+  return {
+    id,
+    email,
+    managedHomeRuntime,
+    wslDistro,
+    providerAccountId,
+    workspaceLabel,
+    workspaceAccountId,
+    createdAt: NOW - HOUR,
+    updatedAt: NOW - HOUR,
+    lastAuthenticatedAt: NOW - HOUR,
+  };
+}
+
+function codexHarness(t, {
+  run,
+  runCodex,
+  readCockpitCodex,
+  now = () => NOW,
+  codexPrefs = { auto: true, automationMode: 'plugin', source: 'orca' },
+  codexHistory = [],
+  initialCodexToml = `model = "gpt-6.3-astra"\nmodel_provider = "openai"\n\n[model_providers.company_fallback]\nname = "Company Gateway"\nbase_url = "https://api.company.test/v1"\nwire_api = "responses"\nrequires_openai_auth = false\nenv_key = "COMPANY_CODEX_API_KEY"\n\n[mcp_servers.demo]\ncommand = "node"\n`,
+  env = { COMPANY_CODEX_API_KEY: 'sk-company-test' },
+  store: externalStore = null,
+} = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-codex-rotator-test-'));
+  const settingsPath = join(dir, 'agy-settings.json');
+  const codexConfigPath = join(dir, 'config.toml');
+  writeFileSync(settingsPath, '{}\n', 'utf8');
+  if (initialCodexToml !== null) writeFileSync(codexConfigPath, initialCodexToml, 'utf8');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const store = externalStore ?? new Map([
+    ['account-panel-preferences', { pool: 'gemini', auto: false }],
+    ['account-switch-history', []],
+    ['codex-panel-preferences', codexPrefs],
+    ['codex-switch-history', codexHistory],
+  ]);
+  const handlers = new Map();
+  const calls = [];
+  const posts = new Map();
+  const log = [];
+  let tick;
+  const subscription = () => ({ dispose() {} });
+
+  const defaultAgyRun = async () => ({
+    accounts: [{ id: 'agy-1', email: 'agy@example.test', usage: { status: 'ok', updatedAt: now(), buckets: [] } }],
+    activeAccountId: 'agy-1',
+    chatUsesAgy: true,
+    currentAccount: { identityKnown: true, email: 'agy@example.test' },
+  });
+
+  const worker = createWorker({
+    commands: { register: subscription },
+    events: { on: subscription },
+    storage: { get: async (key) => store.get(key), set: async (key, value) => { store.set(key, value); } },
+    panels: {
+      handle: (name, fn) => { handlers.set(name, fn); return subscription(); },
+      post: (name, state) => {
+        const list = posts.get(name) ?? [];
+        list.push(state);
+        posts.set(name, list);
+      },
+    },
+    host: { call: async (method, params) => { calls.push({ method, params }); } },
+    log: (message) => log.push(message),
+  }, {
+    run: run ?? defaultAgyRun,
+    runCodex: runCodex ?? run,
+    readCockpitCodex,
+    now,
+    settingsPath,
+    codexConfigPath,
+    env,
+    enableCodex: true,
+    schedule: (fn) => { tick = fn; return 99; },
+    cancel: () => {},
+  });
+  t.after(worker.dispose);
+  return { handlers, calls, posts, log, store, tick, codexConfigPath, settingsPath };
+}
+
+test('parseCodexOrcaSnapshot deduplicates System Default, isolates WSL, preserves reset credits and monthly-only seats', () => {
+  const payload = {
+    codex: {
+      accounts: [
+        codexAccountRow('a', 'alice@example.test', { providerAccountId: 'pid-alice', workspaceLabel: 'Personal' }),
+        codexAccountRow('b', 'bob@example.test', { providerAccountId: 'pid-bob', workspaceLabel: 'Team' }),
+        codexAccountRow('c', 'corp@example.test', { providerAccountId: 'pid-corp', workspaceLabel: 'Enterprise' }),
+        codexAccountRow('wsl-1', 'wsl@example.test', { managedHomeRuntime: 'wsl', wslDistro: 'Ubuntu' }),
+      ],
+      activeAccountId: null,
+      activeAccountIdsByRuntime: { host: null, wsl: { Ubuntu: 'wsl-1' } },
+      systemDefault: {
+        hasAuth: true,
+        authKind: 'oauth',
+        email: 'alice@example.test',
+        providerAccountId: 'pid-alice',
+        workspaceLabel: 'Personal',
+      },
+    },
+    rateLimits: {
+      codex: codexRateLimit(15, 5, { credits: 2, updatedAt: NOW }),
+      inactiveCodexAccounts: [
+        { accountId: 'a', rateLimits: codexRateLimit(20, 5, { credits: 2, updatedAt: NOW - 60_000 }) },
+        { accountId: 'b', rateLimits: codexRateLimit(5, 10, { planType: 'pro', credits: 1, updatedAt: NOW }) },
+        { accountId: 'c', rateLimits: codexRateLimit(null, null, { monthlyUsed: 40, planType: 'enterprise', updatedAt: NOW }) },
+      ],
+    },
+  };
+
+  const parsed = parseCodexOrcaSnapshot(payload);
+  assert.equal(parsed.wslCount, 1);
+  assert.equal(parsed.accounts.length, 3);
+  assert.equal(parsed.activeAccountId, 'a');
+  assert.equal(parsed.systemDefaultDuplicateOf, 'a');
+  const alice = parsed.accounts.find((x) => x.id === 'a');
+  assert.equal(alice.activeViaSystemDefault, true);
+  assert.equal(alice.usage.session.usedPercent, 15);
+  assert.equal(alice.resetCredits.availableCount, 2);
+
+  const ranked = rankAccounts(parsed, NOW, { extractWindows: extractCodexWindows });
+  const corp = ranked.accounts.find((x) => x.id === 'c');
+  assert.equal(corp.monthlyOnly, true);
+  assert.equal(corp.valid, false);
+  assert.equal(corp.monthly.remaining, 60);
+  // Only dual-window usable accounts ('a' and 'b') count toward usableCount.
+  assert.equal(ranked.usableCount, 2);
+  assert.equal(ranked.best.id, 'b');
+});
+
+test('Cockpit Codex client defaults to cache-only refresh=false, normalizes quota units, and enforces strict workspace matching', async () => {
+  const sentCommands = [];
+  const server = { port: 43123, token: 'tok' };
+  const rawQuota = (id, fiveRem, weekRem, resetSec) => ({
+    platform: 'codex',
+    accountId: id,
+    quota: {
+      status: 'available',
+      updatedAt: Math.floor(NOW / 1000),
+      data: {
+        hourly: { remainingPercent: fiveRem, resetAt: resetSec, windowMinutes: 300 },
+        weekly: { remainingPercent: weekRem, resetAt: resetSec + 86400, windowMinutes: 10080 },
+        resetCreditsAvailable: 3,
+        resetCreditsNextExpiresAt: resetSec + 3600,
+      },
+    },
+  });
+
+  const normalized = normalizeCockpitCodexQuota(rawQuota('c1', 82, 41, Math.floor((NOW + HOUR) / 1000)), 'c1');
+  assert.equal(normalized.status, 'ok');
+  assert.equal(normalized.session.usedPercent, 18);
+  assert.equal(normalized.weekly.usedPercent, 59);
+  assert.equal(normalized.session.resetsAt, NOW + HOUR);
+  assert.equal(normalized.resetCredits.availableCount, 3);
+
+  const read = createCockpitCodexSource({
+    now: () => NOW,
+    discover: async () => server,
+    request: async (_srv, cmd) => {
+      sentCommands.push(cmd);
+      if (cmd.operation === 'list') {
+        return [
+          { id: 'c1', email: 'shared@example.test', name: 'Personal', plan: 'plus' },
+          { id: 'c2', email: 'shared@example.test', name: 'Team', plan: 'team' },
+          { id: 'c3', email: 'api@example.test', name: 'API', plan: null },
+        ];
+      }
+      if (cmd.accountId === 'c3') {
+        return {
+          platform: 'codex',
+          accountId: 'c3',
+          quota: { status: 'available', updatedAt: Math.floor(NOW / 1000), data: { providerUsage: { remaining: 50 } } },
+        };
+      }
+      return rawQuota(cmd.accountId, 80, 90, Math.floor((NOW + HOUR) / 1000));
+    },
+  });
+
+  // Default allowActiveRefresh=false must NEVER issue refresh=true even when refresh=true is passed.
+  const cockpit = await read({ activeEmail: 'shared@example.test', activeWorkspaceLabel: 'Personal', refresh: true, force: true, allowActiveRefresh: false });
+  assert.ok(sentCommands.every((c) => c.operation !== 'quota' || c.refresh === false));
+
+  const orcaParsed = parseCodexOrcaSnapshot({
+    codex: {
+      accounts: [
+        codexAccountRow('orca-p', 'shared@example.test', { workspaceLabel: 'Personal' }),
+        codexAccountRow('orca-t', 'shared@example.test', { workspaceLabel: 'Team' }),
+      ],
+      activeAccountId: 'orca-p',
+      systemDefault: { hasAuth: false, authKind: 'none' },
+    },
+    rateLimits: {},
+  });
+
+  const merged = withCodexOrcaIdentity(cockpit, orcaParsed);
+  assert.equal(merged.accounts.find((x) => x.id === 'c1').orcaAccountArg, 'orca-p');
+  assert.equal(merged.accounts.find((x) => x.id === 'c2').orcaAccountArg, 'orca-t');
+  assert.equal(merged.accounts.find((x) => x.id === 'c3').unswitchableReason, 'api_key_account');
+  assert.equal(merged.activeAccountId, 'c1');
+
+  // Verify requestCockpit accepts codex list/quota and still rejects writes like 'switch'.
+  await assert.rejects(requestCockpit(server, { platform: 'codex', operation: 'switch' }, 1000, EventTarget), /不支持的/);
+});
+
+test('Codex automationMode=orca-native pauses plugin auto-switch while plugin mode rotates, masks history, and honors skip', async (t) => {
+  let at = NOW;
+  let active = 'a';
+  let quotas = { a: [95, 20], b: [10, 10] }; // a has 5% remaining (<10%), b has 90% remaining
+  const writes = [];
+  const runCodex = async (args) => {
+    if (args[1] === 'select') {
+      active = args[5];
+      writes.push(active);
+      return {
+        accounts: [codexAccountRow('a', 'a@example.test'), codexAccountRow('b', 'b@example.test')],
+        activeAccountId: active,
+        activeAccountIdsByRuntime: { host: active, wsl: {} },
+      };
+    }
+    const activeRl = codexRateLimit(quotas[active][0], quotas[active][1], { updatedAt: at });
+    const other = active === 'a' ? 'b' : 'a';
+    return {
+      codex: {
+        accounts: [codexAccountRow('a', 'a@example.test'), codexAccountRow('b', 'b@example.test')],
+        activeAccountId: active,
+        activeAccountIdsByRuntime: { host: active, wsl: {} },
+        systemDefault: { hasAuth: false, authKind: 'none' },
+      },
+      rateLimits: {
+        codex: activeRl,
+        inactiveCodexAccounts: [{ accountId: other, rateLimits: codexRateLimit(quotas[other][0], quotas[other][1], { updatedAt: at }) }],
+      },
+    };
+  };
+
+  const h = codexHarness(t, {
+    now: () => at,
+    runCodex,
+    codexPrefs: { auto: true, automationMode: 'orca-native', source: 'orca' },
+  });
+
+  await h.handlers.get('codex.refresh')();
+  await h.tick();
+  // Wait for async codex refresh triggered by shared tick.
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(writes, []);
+  const nativeState = await h.handlers.get('codex.read')();
+  assert.equal(nativeState.recommendedId, 'b');
+  assert.match(nativeState.policy, /Orca 原生模式/);
+
+  // Switch to plugin strategy mode -> auto-rotates to 'b'.
+  await h.handlers.get('codex.preferencesSet')({ automationMode: 'plugin' });
+  await h.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(writes, ['b']);
+
+  // Enable masking -> zero raw emails leak in codex snapshot (including switchHistory & lastSwitchNotice).
+  await h.handlers.get('codex.preferencesSet')({ masked: true });
+  const masked = await h.handlers.get('codex.read')();
+  assert.equal(masked.switchHistory.length, 1);
+  assert.equal(masked.switchHistory[0].kind, 'auto');
+  assert.doesNotMatch(JSON.stringify(masked), /@example\.test/);
+
+  // Skip 'a' and verify nextId becomes null; clear history.
+  const skipRes = await h.handlers.get('codex.toggleSkip')({ id: 'a' });
+  assert.deepEqual(skipRes, { success: true, excluded: true });
+  assert.equal((await h.handlers.get('codex.read')()).nextId, null);
+
+  await h.handlers.get('codex.historyClear')();
+  assert.deepEqual((await h.handlers.get('codex.read')()).switchHistory, []);
+});
+
+test('Codex system-default-api fallback refuses OAuth System Default, activates on API-key System Default, and auto-recovers', async (t) => {
+  let at = NOW;
+  let active = 'a';
+  let sysAuthKind = 'oauth';
+  let quotas = { a: [95, 20], b: [95, 20] }; // both < 10% remaining
+  const runCodex = async (args) => {
+    if (args[1] === 'select') {
+      active = args[5] === 'system' ? null : args[5];
+      return {
+        accounts: [codexAccountRow('a', 'a@example.test'), codexAccountRow('b', 'b@example.test')],
+        activeAccountId: active,
+        activeAccountIdsByRuntime: { host: active, wsl: {} },
+      };
+    }
+    return {
+      codex: {
+        accounts: [codexAccountRow('a', 'a@example.test'), codexAccountRow('b', 'b@example.test')],
+        activeAccountId: active,
+        activeAccountIdsByRuntime: { host: active, wsl: {} },
+        systemDefault: { hasAuth: true, authKind: sysAuthKind, email: sysAuthKind === 'oauth' ? 'sys@example.test' : null },
+      },
+      rateLimits: {
+        codex: active ? codexRateLimit(quotas[active][0], quotas[active][1], { updatedAt: at }) : codexRateLimit(null, null, { status: 'unavailable', failureKind: 'usage-unavailable', updatedAt: at }),
+        inactiveCodexAccounts: ['a', 'b']
+          .filter((id) => id !== active)
+          .map((id) => ({ accountId: id, rateLimits: codexRateLimit(quotas[id][0], quotas[id][1], { updatedAt: at }) })),
+      },
+    };
+  };
+
+  const h = codexHarness(t, {
+    now: () => at,
+    runCodex,
+    codexPrefs: { auto: true, automationMode: 'plugin', source: 'orca', fallbackMode: 'system-default-api', apiFallback: true },
+  });
+
+  await h.handlers.get('codex.refresh')();
+  // Manual attempt while System Default is OAuth must be refused.
+  const refused = await h.handlers.get('codex.providerSet')({ mode: 'api' });
+  assert.equal(refused.success, false);
+  assert.match(refused.reason, /不是 API Key/);
+
+  // Once System Default is API Key and all managed accounts are low -> auto-switches to 'system'.
+  sysAuthKind = 'api-key';
+  await h.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const inApi = await h.handlers.get('codex.read')();
+  assert.equal(active, null);
+  assert.equal(inApi.providerMode, 'api');
+  assert.equal(inApi.autoFallbackActive, true);
+
+  // Account 'b' recovers -> auto-recovers back to 'b'.
+  quotas.b = [10, 10];
+  at += 31_000;
+  await h.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const recovered = await h.handlers.get('codex.read')();
+  assert.equal(active, 'b');
+  assert.equal(recovered.providerMode, 'account');
+  assert.equal(recovered.autoFallbackActive, false);
+});
+
+test('Codex custom-provider TOML surgical patch, crash recovery, user-edit protection, and re-read-before-rollback', async (t) => {
+  const sampleToml = [
+    '# User comment',
+    'model = "gpt-6.3-astra"',
+    'model_provider = "openai"',
+    '',
+    '[model_providers.company_fallback]',
+    'name = "Company"',
+    'base_url = "https://gw.company.test/v1"',
+    'requires_openai_auth = false',
+    'env_key = "COMPANY_CODEX_API_KEY"',
+    '',
+    '[mcp_servers.keep_me]',
+    'command = "node"',
+    '',
+  ].join('\r\n');
+
+  const patched = patchCodexConfigPreamble(sampleToml, { model_provider: 'company_fallback', model: 'gpt-5-fallback' });
+  assert.match(patched, /model_provider = "company_fallback"/);
+  assert.match(patched, /model = "gpt-5-fallback"/);
+  assert.match(patched, /\[mcp_servers\.keep_me\]/);
+  assert.match(patched, /# User comment/);
+  assert.ok(patched.includes('\r\n'));
+
+  // Test end-to-end crash recovery + re-read-before-rollback.
+  let at = NOW;
+  let active = 'a';
+  let selectBehavior = 'ok'; // 'ok' | 'fail-uncommitted' | 'fail-after-commit'
+  let cockpitQuotas = { a: [5, 50], b: [5, 60] }; // remaining %
+  const sharedStore = new Map([
+    ['account-panel-preferences', { pool: 'gemini', auto: false }],
+    ['account-switch-history', []],
+    ['codex-panel-preferences', {
+      auto: true,
+      automationMode: 'plugin',
+      source: 'cockpit',
+      fallbackMode: 'custom-provider',
+      fallbackProvider: 'company_fallback',
+      fallbackModel: 'gpt-5-fallback',
+      apiFallback: true,
+    }],
+    ['codex-switch-history', []],
+  ]);
+
+  const runCodex = async (args) => {
+    if (args[1] === 'select') {
+      if (selectBehavior === 'fail-uncommitted') throw new Error('network error');
+      if (selectBehavior === 'fail-after-commit') {
+        active = args[5];
+        throw new Error('config mirror warning');
+      }
+      active = args[5];
+      return {
+        accounts: [codexAccountRow('a', 'a@example.test'), codexAccountRow('b', 'b@example.test')],
+        activeAccountId: active,
+        activeAccountIdsByRuntime: { host: active, wsl: {} },
+      };
+    }
+    return {
+      codex: {
+        accounts: [codexAccountRow('a', 'a@example.test'), codexAccountRow('b', 'b@example.test')],
+        activeAccountId: active,
+        activeAccountIdsByRuntime: { host: active, wsl: {} },
+        systemDefault: { hasAuth: false, authKind: 'none' },
+      },
+      rateLimits: {},
+    };
+  };
+
+  const readCockpitCodex = async () => ({
+    accounts: ['a', 'b'].map((id) => ({
+      id: `cpt-${id}`,
+      email: `${id}@example.test`,
+      workspaceLabel: 'Personal',
+      planType: 'plus',
+      usage: {
+        status: 'ok',
+        updatedAt: at,
+        session: { usedPercent: 100 - cockpitQuotas[id][0], windowMinutes: 300, resetsAt: at + HOUR },
+        weekly: { usedPercent: 100 - cockpitQuotas[id][1], windowMinutes: 10080, resetsAt: at + 100 * HOUR },
+        monthly: null,
+        resetCredits: null,
+      },
+    })),
+    activeAccountId: `cpt-${active}`,
+  });
+
+  const h1 = codexHarness(t, { now: () => at, runCodex, readCockpitCodex, store: sharedStore });
+  await h1.handlers.get('codex.refresh')();
+  await h1.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  // Entered custom-provider API fallback and persisted origin!
+  const cfgInFallback = readCodexConfigState(h1.codexConfigPath);
+  assert.equal(cfgInFallback.modelProvider, 'company_fallback');
+  assert.equal(cfgInFallback.model, 'gpt-5-fallback');
+  assert.equal((await h1.handlers.get('codex.read')()).autoFallbackActive, true);
+
+  // Case A: account 'b' recovers, select fails WITHOUT committing -> config.toml rolls back to company_fallback!
+  cockpitQuotas.b = [90, 80];
+  selectBehavior = 'fail-uncommitted';
+  at += 31_000;
+  await h1.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(readCodexConfigState(h1.codexConfigPath).modelProvider, 'company_fallback');
+
+  // Case B: Simulate restart (crash recovery) + select commits before throwing -> config.toml MUST stay 'openai' (no blind rollback)!
+  selectBehavior = 'fail-after-commit';
+  at += 31_000;
+  const h2 = codexHarness(t, {
+    now: () => at,
+    runCodex,
+    readCockpitCodex,
+    store: sharedStore,
+    initialCodexToml: readFileSync(h1.codexConfigPath, 'utf8'),
+  });
+  await h2.handlers.get('codex.refresh')();
+  assert.equal((await h2.handlers.get('codex.read')()).autoFallbackActive, true);
+  await h2.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(active, 'b');
+  assert.equal(readCodexConfigState(h2.codexConfigPath).modelProvider, 'openai');
+  assert.equal(readCodexConfigState(h2.codexConfigPath).model, 'gpt-6.3-astra');
+
+  // User-edit protection: if user manually changes model_provider away from appliedProvider, restore does NOT overwrite!
+  const applied = applyCustomProviderFallback(h2.codexConfigPath, { fallbackProvider: 'company_fallback', fallbackModel: 'gpt-5-fallback', now: () => at });
+  const manualToml = patchCodexConfigPreamble(readFileSync(h2.codexConfigPath, 'utf8'), { model_provider: 'user_manual_gw' });
+  writeFileSync(h2.codexConfigPath, manualToml, 'utf8');
+  const restoreRes = restoreCustomProviderFallback(h2.codexConfigPath, applied.origin);
+  assert.equal(restoreRes.restored, false);
+  assert.equal(restoreRes.userModified, true);
+  assert.equal(readCodexConfigState(h2.codexConfigPath).modelProvider, 'user_manual_gw');
+});
+
+test('dual-platform worker updates both agy-status and codex-status independently', async (t) => {
+  const h = codexHarness(t, {
+    runCodex: async () => ({
+      codex: {
+        accounts: [codexAccountRow('a', 'a@example.test')],
+        activeAccountId: 'a',
+        activeAccountIdsByRuntime: { host: 'a', wsl: {} },
+        systemDefault: { hasAuth: false, authKind: 'none' },
+      },
+      rateLimits: {
+        codex: codexRateLimit(20, 10, { updatedAt: NOW }),
+        inactiveCodexAccounts: [],
+      },
+    }),
+  });
+  await h.handlers.get('accounts.refresh')();
+  await h.handlers.get('codex.refresh')();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const statusIds = new Set(h.calls.filter((c) => c.method === 'statusBar.update').map((c) => c.params.id));
+  assert.ok(statusIds.has('agy-status'));
+  assert.ok(statusIds.has('codex-status'));
+});
