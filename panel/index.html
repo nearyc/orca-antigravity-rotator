@@ -162,9 +162,9 @@
   .account[data-active="true"] { border-color: color-mix(in srgb, var(--healthy) 42%, var(--border)); background: color-mix(in srgb, var(--healthy) 3.5%, var(--card)); box-shadow: inset 3px 0 0 var(--healthy); }
   .account[data-active="true"][data-low="true"] { border-color: color-mix(in srgb, var(--warning) 44%, var(--border)); background: color-mix(in srgb, var(--warning) 4%, var(--card)); box-shadow: inset 3px 0 0 var(--warning); }
   .account[data-excluded="true"] { opacity: .62; }
-  .account-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; min-width: 0; }
-  .account-name { font-size: 12.5px; font-weight: 650; color: var(--fg); overflow-wrap: anywhere; line-height: 1.3; min-width: 0; flex: 1; }
-  .account-actions { display: flex; align-items: center; gap: 3px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
+  .account-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 6px; min-width: 0; }
+  .account-name { font-size: 12.5px; font-weight: 650; color: var(--fg); overflow-wrap: anywhere; line-height: 1.3; min-width: 0; flex: 1 1 115px; }
+  .account-actions { display: flex; align-items: center; gap: 3px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
   button.redeem { border-color: color-mix(in srgb, var(--healthy) 42%, var(--border)); color: var(--healthy); background: color-mix(in srgb, var(--healthy) 7%, var(--card)); }
   button.redeem:not(:disabled):hover { background: color-mix(in srgb, var(--healthy) 14%, var(--card)); color: var(--healthy); }
   button.redeem.urgent { border-color: color-mix(in srgb, var(--warning) 50%, var(--border)); color: var(--warning); background: color-mix(in srgb, var(--warning) 9%, var(--card)); }
@@ -1168,12 +1168,17 @@
     if (inApiMode) {
       modeBadge.textContent = state.autoFallbackActive ? `API 保底 · ${state.providerLabel}` : `API · ${state.providerLabel}`;
       modeBadge.className = 'badge warn';
+      modeBadge.title = state.relayActive && state.relayPort
+        ? `本地 HTTP SSE 转发（127.0.0.1:${state.relayPort} → ${state.providerLabel}）`
+        : '';
     } else if (isNativeMode) {
       modeBadge.textContent = 'Orca 原生';
       modeBadge.className = 'badge info';
+      modeBadge.title = '';
     } else {
       modeBadge.textContent = 'OAuth';
       modeBadge.className = 'badge good';
+      modeBadge.title = '';
     }
     const extraHeroBadges = [modeBadge];
     for (const text of planWorkspaceBadge(activeAccount?.planType, activeAccount?.workspaceLabel)) {
@@ -1290,7 +1295,7 @@
       if (item.resetCredits?.availableCount > 0 && item.switchable) {
         const expMs = Number.isFinite(item.resetCredits.nextExpiresAt) ? item.resetCredits.nextExpiresAt - now : null;
         const urgent = expMs !== null && expMs > 0 && expMs <= 2 * 3_600_000;
-        const redeemBtn = node('button', '用重置券', `compact redeem${urgent ? ' urgent' : ''}`);
+        const redeemBtn = node('button', '用券', `compact redeem${urgent ? ' urgent' : ''}`);
         redeemBtn.type = 'button';
         redeemBtn.disabled = blocked || !live;
         redeemBtn.title = Number.isFinite(item.resetCredits.nextExpiresAt)

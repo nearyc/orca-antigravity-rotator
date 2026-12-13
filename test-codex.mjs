@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -14,6 +16,7 @@ import {
   applyOpenAiRelayFallback,
   AUTO_REDEEM_WINDOW_MS,
   codexAuthPaths,
+  createCodexSseRelay,
   createWorker,
   findExpiringResetCreditCandidate,
   parseCodexOrcaSnapshot,
@@ -75,6 +78,7 @@ function codexHarness(t, {
   store: externalStore = null,
   redeemResetCredit = undefined,
   resolveAccountHome = undefined,
+  codexSseRelay = createCodexSseRelay({ preferredPort: 0 }),
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'orca-codex-rotator-test-'));
   const settingsPath = join(dir, 'agy-settings.json');
@@ -128,6 +132,7 @@ function codexHarness(t, {
     enableCodex: true,
     ...(redeemResetCredit ? { redeemResetCredit } : {}),
     ...(resolveAccountHome ? { resolveAccountHome } : {}),
+    ...(codexSseRelay ? { codexSseRelay } : {}),
     schedule: (fn) => { tick = fn; return 99; },
     cancel: () => {},
   });
@@ -729,17 +734,25 @@ test('Codex openai-relay keeps model_provider=openai, swaps auth.json with backu
   assert.equal(inRelay.activeFallbackKind, 'openai-relay');
   assert.equal(inRelay.autoFallbackActive, true);
   assert.equal(inRelay.providerLabel, 'api.company.test');
+  assert.equal(inRelay.relayActive, true);
+  assert.ok(Number.isInteger(inRelay.relayPort) && inRelay.relayPort > 0);
+  const expectedLocalRelayUrl = `http://127.0.0.1:${inRelay.relayPort}/v1`;
 
   const cfgInRelay = readCodexConfigState(h.codexConfigPath);
   assert.equal(cfgInRelay.modelProvider, 'openai');
-  assert.equal(cfgInRelay.openaiBaseUrl, 'https://api.company.test/v1');
+  assert.equal(cfgInRelay.openaiBaseUrl, expectedLocalRelayUrl);
   assert.equal(cfgInRelay.currentAuthMode, 'apikey');
   assert.equal(cfgInRelay.authBackupPresent, true);
   assert.equal(readFileSync(backupAuthPath, 'utf8'), originalOAuthJson);
   assert.equal(JSON.parse(readFileSync(authPath, 'utf8')).OPENAI_API_KEY, 'sk-relay-test');
 
   // Re-applying while already active must NEVER overwrite the original OAuth backup with the API key!
-  applyOpenAiRelayFallback(h.codexConfigPath, { fallbackBaseUrl: 'https://api.company.test/v1', now: () => at });
+  applyOpenAiRelayFallback(h.codexConfigPath, {
+    fallbackBaseUrl: expectedLocalRelayUrl,
+    targetBaseUrl: 'https://api.company.test/v1',
+    localProxyPort: inRelay.relayPort,
+    now: () => at,
+  });
   assert.equal(readFileSync(backupAuthPath, 'utf8'), originalOAuthJson);
 
   // Recovery failure without commit rolls back openai_base_url + API auth.json and keeps OAuth backup safe!
@@ -748,7 +761,7 @@ test('Codex openai-relay keeps model_provider=openai, swaps auth.json with backu
   at += 31_000;
   await h.tick();
   await new Promise((resolve) => setTimeout(resolve, 25));
-  assert.equal(readCodexConfigState(h.codexConfigPath).openaiBaseUrl, 'https://api.company.test/v1');
+  assert.equal(readCodexConfigState(h.codexConfigPath).openaiBaseUrl, expectedLocalRelayUrl);
   assert.equal(readFileSync(backupAuthPath, 'utf8'), originalOAuthJson);
   assert.equal(JSON.parse(readFileSync(authPath, 'utf8')).OPENAI_API_KEY, 'sk-relay-test');
 
@@ -760,6 +773,7 @@ test('Codex openai-relay keeps model_provider=openai, swaps auth.json with backu
   assert.equal(active, 'b');
   assert.equal(recovered.providerMode, 'account');
   assert.equal(recovered.autoFallbackActive, false);
+  assert.equal(recovered.relayActive, false);
   const cfgRecovered = readCodexConfigState(h.codexConfigPath);
   assert.equal(cfgRecovered.modelProvider, 'openai');
   assert.equal(cfgRecovered.openaiBaseUrl, null);
@@ -867,4 +881,133 @@ test('Codex reset credits: strict home validation, manual redeem, and 10-minute 
   await h.tick();
   await new Promise((resolve) => setTimeout(resolve, 25));
   assert.equal(redeemCalls.length, 2);
+});
+
+test('Codex SSE relay: rejects WebSocket upgrades with 426, streams HTTP SSE, and upgrades legacy remote openai-relay on boot', async (t) => {
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      seen.push({
+        method: req.method,
+        url: req.url,
+        auth: req.headers.authorization,
+        body: Buffer.concat(chunks).toString('utf8'),
+      });
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' });
+      res.write('event: response.created\ndata: {"type":"response.created"}\n\n');
+      setTimeout(() => {
+        res.end('event: response.completed\ndata: {"type":"response.completed"}\n\n');
+      }, 15);
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+  const upstreamPort = upstream.address().port;
+
+  const relay = createCodexSseRelay({ preferredPort: 0 });
+  t.after(() => relay.stop());
+  const info = await relay.ensureStarted(`http://127.0.0.1:${upstreamPort}/proxy/v1`);
+  assert.equal(info.running, true);
+  assert.equal(info.localBaseUrl, `http://127.0.0.1:${info.port}/v1`);
+
+  // 1. Raw HTTP/1.1 WebSocket upgrade MUST get 426 Upgrade Required so Codex falls back to HTTP SSE immediately.
+  const wsResponse = await new Promise((resolve, reject) => {
+    const sock = net.connect(info.port, '127.0.0.1', () => {
+      sock.write(
+        'GET /v1/responses HTTP/1.1\r\n' +
+        `Host: 127.0.0.1:${info.port}\r\n` +
+        'Connection: Upgrade\r\n' +
+        'Upgrade: websocket\r\n' +
+        'Sec-WebSocket-Version: 13\r\n' +
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n',
+      );
+    });
+    const chunks = [];
+    sock.on('data', (c) => chunks.push(c));
+    sock.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    sock.on('error', reject);
+  });
+  assert.match(wsResponse, /^HTTP\/1\.1 426 Upgrade Required\r\n/);
+  assert.match(wsResponse, /websocket_disabled/);
+
+  // 2. HTTP POST /v1/responses streams SSE transparently with /v1 stripped onto upstream /proxy/v1!
+  const sseRes = await fetch(`${info.localBaseUrl}/responses?foo=bar`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer sk-stream-test', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'gpt-6.3-astra', stream: true }),
+  });
+  assert.equal(sseRes.status, 200);
+  const sseText = await sseRes.text();
+  assert.match(sseText, /response\.created/);
+  assert.match(sseText, /response\.completed/);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].url, '/proxy/v1/responses?foo=bar');
+  assert.equal(seen[0].auth, 'Bearer sk-stream-test');
+
+  // 3. Booting controller with legacy direct https:// openai-relay upgrades config.toml to local SSE relay automatically!
+  const dir = mkdtempSync(join(tmpdir(), 'orca-codex-legacy-relay-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const legacyCfg = join(dir, 'config.toml');
+  const { authPath, fallbackAuthPath, backupAuthPath } = codexAuthPaths(legacyCfg);
+  const origOAuth = JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: 'keep-me' } }) + '\n';
+  writeFileSync(legacyCfg, 'model = "gpt-6.3-astra"\nmodel_provider = "openai"\nopenai_base_url = "https://legacy.gateway.test/v1"\n', 'utf8');
+  writeFileSync(authPath, JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: 'sk-legacy' }) + '\n', 'utf8');
+  writeFileSync(fallbackAuthPath, JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: 'sk-legacy' }) + '\n', 'utf8');
+  writeFileSync(backupAuthPath, origOAuth, 'utf8');
+
+  const legacyStore = new Map([
+    ['codex-panel-preferences', {
+      auto: true,
+      automationMode: 'plugin',
+      source: 'cockpit',
+      fallbackMode: 'openai-relay',
+      fallbackBaseUrl: 'https://legacy.gateway.test/v1',
+      apiFallback: true,
+      autoFallbackActive: true,
+      fallbackOrigin: {
+        kind: 'openai-relay',
+        originalProvider: 'openai',
+        originalBaseUrl: null,
+        originalModel: 'gpt-6.3-astra',
+        appliedProvider: 'openai',
+        appliedBaseUrl: 'https://legacy.gateway.test/v1',
+        hadOriginalAuth: true,
+        appliedAt: NOW - 60_000,
+        previousAccountId: 'a',
+      },
+    }],
+  ]);
+
+  const upgradedRelay = createCodexSseRelay({ preferredPort: 0 });
+  const legacyHandlers = new Map();
+  const sub = () => ({ dispose() {} });
+  const legacyWorker = createWorker({
+    commands: { register: sub },
+    events: { on: sub },
+    storage: { get: async (k) => legacyStore.get(k), set: async (k, v) => { legacyStore.set(k, v); } },
+    panels: { handle: (name, fn) => { legacyHandlers.set(name, fn); return sub(); }, post: () => {} },
+    host: { call: async () => {} },
+    log: () => {},
+  }, {
+    codexConfigPath: legacyCfg,
+    codexSseRelay: upgradedRelay,
+    runCodex: async () => ({
+      codex: { accounts: [codexAccountRow('a', 'a@example.test')], activeAccountId: null, activeAccountIdsByRuntime: { host: null, wsl: {} }, systemDefault: { hasAuth: true, authKind: 'api-key' } },
+      rateLimits: {},
+    }),
+    readCockpitCodex: async () => ({ accounts: [], activeAccountId: null }),
+    schedule: () => 1,
+    cancel: () => {},
+  });
+  t.after(() => legacyWorker.dispose());
+
+  const st = await legacyHandlers.get('codex.read')();
+  assert.equal(st.providerMode, 'api');
+  assert.equal(st.activeFallbackKind, 'openai-relay');
+  assert.equal(st.providerLabel, 'legacy.gateway.test');
+  assert.equal(st.relayActive, true);
+  assert.equal(readCodexConfigState(legacyCfg).openaiBaseUrl, `http://127.0.0.1:${st.relayPort}/v1`);
+  assert.equal(readFileSync(backupAuthPath, 'utf8'), origOAuth);
 });

@@ -23,6 +23,7 @@ import {
   resolveCodexAccountHome,
   resolveCodexCliCommand,
 } from './providers/codex/reset-credits.mjs';
+import { createCodexSseRelay } from './providers/codex/sse-relay.mjs';
 
 export {
   applyCustomProviderFallback,
@@ -31,6 +32,7 @@ export {
   codexAuthPaths,
   consumeCodexResetCredit,
   createCodexController,
+  createCodexSseRelay,
   defaultAgySettingsPath,
   defaultCodexConfigPath,
   findExpiringResetCreditCandidate,
@@ -67,6 +69,7 @@ export function createWorker(orca, {
   enableCodex = undefined,
   redeemResetCredit = undefined,
   resolveAccountHome = undefined,
+  codexSseRelay = undefined,
 } = {}) {
   const antigravity = createAntigravityController(orca, {
     run,
@@ -87,6 +90,7 @@ export function createWorker(orca, {
     env,
     ...(redeemResetCredit ? { redeemResetCredit } : {}),
     ...(resolveAccountHome ? { resolveAccountHome } : {}),
+    ...(codexSseRelay ? { sseRelay: codexSseRelay } : {}),
   });
 
   // In production (`run === runOrca`) both platforms run concurrently on the shared timer.

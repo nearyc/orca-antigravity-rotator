@@ -32,6 +32,7 @@ import {
   findExpiringResetCreditCandidate,
   resolveCodexAccountHome,
 } from './reset-credits.mjs';
+import { createCodexSseRelay, isLoopbackRelayUrl } from './sse-relay.mjs';
 
 const LIST_ALL = ['account', 'list', '--json'];
 const PREF_KEY = 'codex-panel-preferences';
@@ -93,7 +94,9 @@ export function createCodexController(orca, {
   env = process.env,
   redeemResetCredit = consumeCodexResetCredit,
   resolveAccountHome = resolveCodexAccountHome,
+  sseRelay = null,
 } = {}) {
+  const relay = sseRelay ?? createCodexSseRelay({ log: (msg) => orca.log(msg) });
   let prefs = {
     auto: false,
     automationMode: 'plugin',
@@ -144,11 +147,49 @@ export function createCodexController(orca, {
     },
   });
 
+  async function ensureRelayForActiveOrigin(origin, fallbackUrlHint = null) {
+    if (disposed || origin?.kind !== 'openai-relay') return origin;
+    const targetUrl = validateRelayBaseUrl(origin.targetBaseUrl)
+      || validateRelayBaseUrl(fallbackUrlHint)
+      || (!isLoopbackRelayUrl(origin.appliedBaseUrl) ? validateRelayBaseUrl(origin.appliedBaseUrl) : null);
+    if (!targetUrl) return origin;
+    try {
+      const relayInfo = await relay.ensureStarted(targetUrl, {
+        preferredPort: origin.localProxyPort ?? undefined,
+      });
+      if (disposed) {
+        await relay.stop();
+        return origin;
+      }
+      if (
+        relayInfo.localBaseUrl !== origin.appliedBaseUrl ||
+        relayInfo.port !== origin.localProxyPort ||
+        targetUrl !== origin.targetBaseUrl
+      ) {
+        const applied = applyOpenAiRelayFallback(codexConfigPath, {
+          fallbackBaseUrl: relayInfo.localBaseUrl,
+          targetBaseUrl: targetUrl,
+          localProxyPort: relayInfo.port,
+          fallbackModel: origin.appliedModel,
+          savedOrigin: origin,
+          now,
+        });
+        configState = applied.state;
+        orca.log(`已将 Codex API 保底切换至本地 HTTP SSE 转发（127.0.0.1:${relayInfo.port} → ${formatHostLabel(targetUrl)}），规避上游 WebSocket 兼容问题。`);
+        return applied.origin;
+      }
+      return origin;
+    } catch (err) {
+      orca.log(explain(err, '无法启动 Codex 本地 HTTP SSE 转发。'));
+      return origin;
+    }
+  }
+
   const ready = Promise.all([
     Promise.resolve().then(() => orca.storage.get(PREF_KEY)).catch(() => null),
     Promise.resolve().then(() => orca.storage.get(HISTORY_KEY)).catch(() => null),
     Promise.resolve().then(() => orca.storage.get(RESET_LEDGER_KEY)).catch(() => null),
-  ]).then(([saved, savedHistory, savedLedger]) => {
+  ]).then(async ([saved, savedHistory, savedLedger]) => {
     configState = readCodexConfigState(codexConfigPath);
     const origin = sanitizeFallbackOrigin(saved?.fallbackOrigin);
     const fallbackMode = saved?.fallbackMode === 'openai-relay' ||
@@ -180,6 +221,13 @@ export function createCodexController(orca, {
       resetLedger = { ...savedLedger };
     }
     historyStore.load(savedHistory);
+
+    if (originStillActive && origin?.kind === 'openai-relay' && !disposed) {
+      const updatedOrigin = await ensureRelayForActiveOrigin(origin, prefs.fallbackBaseUrl);
+      if (updatedOrigin !== origin && !disposed) {
+        await savePrefs({ ...prefs, fallbackOrigin: updatedOrigin });
+      }
+    }
   });
 
   async function saveResetLedger(next) {
@@ -236,7 +284,7 @@ export function createCodexController(orca, {
         return {
           mode: 'api',
           activeFallbackKind: 'openai-relay',
-          providerLabel: formatHostLabel(configState.openaiBaseUrl),
+          providerLabel: formatHostLabel(prefs.fallbackOrigin.targetBaseUrl || configState.openaiBaseUrl),
           error: null,
         };
       }
@@ -277,6 +325,7 @@ export function createCodexController(orca, {
   function syncConfigState() {
     configState = readCodexConfigState(codexConfigPath);
     if (prefs.fallbackOrigin && !configState.error && !isOriginStillActive(prefs.fallbackOrigin, configState)) {
+      if (prefs.fallbackOrigin.kind === 'openai-relay') void relay.stop();
       void savePrefs({ ...prefs, autoFallbackActive: false, fallbackOrigin: null });
     } else if (
       prefs.autoFallbackActive &&
@@ -309,6 +358,13 @@ export function createCodexController(orca, {
         tone: 'info',
         title: 'System Default 与托管账号已自动去重',
         body: 'Orca 当前选中 System Default（~/.codex），其底层 ChatGPT 账号与已保存的托管账号相同，插件已合并去重避免无效切号。',
+      });
+    }
+    if (providerStatus.activeFallbackKind === 'openai-relay' && !relay.status().running) {
+      items.push({
+        tone: 'warn',
+        title: '本地 HTTP SSE 转发尚未就绪',
+        body: 'Codex 已指向 API 保底模式，但本地 SSE 转发服务未运行。请点击刷新或重新切入 API 保底以恢复转发。',
       });
     }
     if (providerStatus.activeFallbackKind === 'custom-provider' && prefs.source === 'orca' &&
@@ -481,6 +537,8 @@ export function createCodexController(orca, {
       activeFallbackKind: providerStatus.activeFallbackKind,
       providerLabel: providerStatus.providerLabel,
       providerError: providerStatus.error,
+      relayActive: Boolean(relay.status().running),
+      relayPort: relay.status().port,
       systemDefaultApiKey: Boolean(raw?.systemDefaultApiKey),
       systemDefaultAuthKind: raw?.systemDefault?.authKind ?? null,
       allLow,
@@ -752,28 +810,49 @@ export function createCodexController(orca, {
       }
 
       // openai-relay or custom-provider mode: patch ~/.codex + switch Orca to `system`.
-      // `openai-relay` keeps model_provider="openai" + sets openai_base_url + swaps auth.json atomically so BOTH
-      // existing resumed chats (bound to openai) AND new chats route through the API gateway cleanly in both directions.
+      // `openai-relay` keeps model_provider="openai", runs a local loopback HTTP SSE relay (rejecting WebSocket
+      // upgrades with 426 so Codex falls back cleanly to HTTP SSE), points openai_base_url at the local relay,
+      // and swaps auth.json atomically so BOTH resumed chats and new chats work reliably against third-party relays.
       const isRelay = prefs.fallbackMode === 'openai-relay';
       const previousHostId = raw?.rawActiveHostId ?? null;
       const bounceArg = previousHostId === null
         ? (raw?.accounts?.find((item) => item.switchable && !item.isSystemDefault && item.orcaAccountArg)?.orcaAccountArg ?? null)
         : null;
-      const applied = isRelay
-        ? applyOpenAiRelayFallback(codexConfigPath, {
-            fallbackBaseUrl: resolveRelayBaseUrl(prefs, configState),
-            fallbackModel: prefs.fallbackModel,
-            savedOrigin: prefs.fallbackOrigin,
-            previousAccountId: previousHostId,
-            now,
-          })
-        : applyCustomProviderFallback(codexConfigPath, {
-            fallbackProvider: prefs.fallbackProvider,
+      let applied;
+      let startedRelayHere = false;
+      if (isRelay) {
+        const targetUrl = resolveRelayBaseUrl(prefs, configState);
+        if (!targetUrl) {
+          throw new OrcaFailure('请先配置有效的 API 网关地址（以 http:// 或 https:// 开头）。');
+        }
+        const wasRunning = relay.status().running;
+        const relayInfo = await relay.ensureStarted(targetUrl, {
+          preferredPort: prefs.fallbackOrigin?.localProxyPort ?? undefined,
+        });
+        startedRelayHere = !wasRunning;
+        try {
+          applied = applyOpenAiRelayFallback(codexConfigPath, {
+            fallbackBaseUrl: relayInfo.localBaseUrl,
+            targetBaseUrl: targetUrl,
+            localProxyPort: relayInfo.port,
             fallbackModel: prefs.fallbackModel,
             savedOrigin: prefs.fallbackOrigin,
             previousAccountId: previousHostId,
             now,
           });
+        } catch (applyErr) {
+          if (startedRelayHere) await relay.stop();
+          throw applyErr;
+        }
+      } else {
+        applied = applyCustomProviderFallback(codexConfigPath, {
+          fallbackProvider: prefs.fallbackProvider,
+          fallbackModel: prefs.fallbackModel,
+          savedOrigin: prefs.fallbackOrigin,
+          previousAccountId: previousHostId,
+          now,
+        });
+      }
       const { state, origin } = applied;
       configState = state;
 
@@ -805,6 +884,7 @@ export function createCodexController(orca, {
                 ? restoreOpenAiRelayFallback(codexConfigPath, origin)
                 : restoreCustomProviderFallback(codexConfigPath, origin);
               configState = rolled.state;
+              if (startedRelayHere) await relay.stop();
             } catch { /* Preserve primary select error. */ }
           }
           throw selectErr;
@@ -814,7 +894,7 @@ export function createCodexController(orca, {
       await savePrefs({ ...prefs, autoFallbackActive: automatically, fallbackOrigin: origin });
       if (switchedHome) await readAccounts(false, false);
       const modelNote = origin.appliedModel ? `（模型：${origin.appliedModel}）` : '';
-      const targetName = isRelay ? formatHostLabel(origin.appliedBaseUrl) : origin.appliedProvider;
+      const targetName = isRelay ? formatHostLabel(origin.targetBaseUrl || origin.appliedBaseUrl) : origin.appliedProvider;
       const text = isRelay
         ? (switchedHome
           ? `已切至 API 网关保底（${targetName}）${modelNote}并切至 Orca「系统默认」；新老空闲会话将在下次发消息时自动迁移重启走 API。`
@@ -923,6 +1003,7 @@ export function createCodexController(orca, {
     switching = false;
 
     if (restored.userModified) {
+      if (isRelayOrigin) await relay.stop();
       await savePrefs({ ...prefs, autoFallbackActive: false, fallbackOrigin: null });
       const text = isRelayOrigin
         ? '检测到 ~/.codex/config.toml 的 openai_base_url 已被手动修改，已取消自动覆盖并清除插件保底状态。'
@@ -954,6 +1035,8 @@ export function createCodexController(orca, {
             const rolled = isRelayOrigin
               ? applyOpenAiRelayFallback(codexConfigPath, {
                   fallbackBaseUrl: originBefore.appliedBaseUrl,
+                  targetBaseUrl: originBefore.targetBaseUrl,
+                  localProxyPort: originBefore.localProxyPort,
                   fallbackModel: originBefore.appliedModel,
                   savedOrigin: originBefore,
                   now,
@@ -968,6 +1051,7 @@ export function createCodexController(orca, {
           } catch { /* Preserve primary select error as refusal. */ }
         } else {
           // Orca already saved the new account selection; keep restored OAuth config and pause automation.
+          if (isRelayOrigin) await relay.stop();
           await savePrefs({ ...prefs, autoFallbackActive: false, fallbackOrigin: null });
         }
         return switched;
@@ -983,6 +1067,7 @@ export function createCodexController(orca, {
       safety.recordSwitch(now());
     }
 
+    if (isRelayOrigin) await relay.stop();
     await savePrefs({ ...prefs, autoFallbackActive: false, fallbackOrigin: null });
     const targetAccount = recoveryTarget ?? best ?? raw?.accounts?.find((item) => item.id === raw?.activeAccountId) ?? null;
     const idx = targetAccount ? Math.max(0, raw.accounts.findIndex((item) => item.id === targetAccount.id)) : 0;
@@ -1130,6 +1215,12 @@ export function createCodexController(orca, {
     return exclusive(async () => {
       await ready;
       syncConfigState();
+      if (prefs.fallbackOrigin?.kind === 'openai-relay' && isOriginStillActive(prefs.fallbackOrigin, configState) && !relay.status().running) {
+        const updatedOrigin = await ensureRelayForActiveOrigin(prefs.fallbackOrigin, prefs.fallbackBaseUrl);
+        if (updatedOrigin !== prefs.fallbackOrigin && !disposed) {
+          await savePrefs({ ...prefs, fallbackOrigin: updatedOrigin });
+        }
+      }
       if (disposed || !(await readAccounts(true, forceQuota))) return;
       if (checkAuto && prefs.autoRedeemExpiringCredit && !saving && !disposed) {
         const atRedeem = now();
@@ -1314,6 +1405,23 @@ export function createCodexController(orca, {
         input?.apiFallback === true || input?.fallbackMode !== undefined);
     saving = true;
     try {
+      if (
+        next.fallbackOrigin?.kind === 'openai-relay' &&
+        isOriginStillActive(next.fallbackOrigin, configState) &&
+        input?.fallbackBaseUrl !== undefined
+      ) {
+        const nextTarget = validateRelayBaseUrl(next.fallbackBaseUrl);
+        if (nextTarget && nextTarget !== next.fallbackOrigin.targetBaseUrl) {
+          const relayInfo = await relay.ensureStarted(nextTarget, {
+            preferredPort: next.fallbackOrigin.localProxyPort ?? undefined,
+          });
+          next.fallbackOrigin = {
+            ...next.fallbackOrigin,
+            targetBaseUrl: nextTarget,
+            localProxyPort: relayInfo.port,
+          };
+        }
+      }
       await orca.storage.set(PREF_KEY, next);
       if (clearPause) paused = false;
       if (next.auto && !prefs.auto) activeSince = raw?.activeAccountId ? now() : null;
@@ -1347,6 +1455,7 @@ export function createCodexController(orca, {
     clearSwitchHistory,
     dispose() {
       disposed = true;
+      void relay.stop();
     },
   };
 }

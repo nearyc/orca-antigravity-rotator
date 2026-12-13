@@ -294,6 +294,10 @@ export function sanitizeFallbackOrigin(value) {
   const kind = value.kind === 'openai-relay' ? 'openai-relay' : 'custom-provider';
   const appliedProvider = cleanText(value.appliedProvider) || (kind === 'openai-relay' ? 'openai' : '');
   const appliedBaseUrl = cleanText(value.appliedBaseUrl) || null;
+  const targetBaseUrl = cleanText(value.targetBaseUrl) || (kind === 'openai-relay' ? appliedBaseUrl : null);
+  const localProxyPort = Number.isInteger(value.localProxyPort) && value.localProxyPort > 0 && value.localProxyPort <= 65535
+    ? value.localProxyPort
+    : null;
   if (kind === 'openai-relay' && !appliedBaseUrl) return null;
   if (kind === 'custom-provider' && !appliedProvider) return null;
   return {
@@ -303,6 +307,8 @@ export function sanitizeFallbackOrigin(value) {
     originalModel: cleanText(value.originalModel) || null,
     appliedProvider,
     appliedBaseUrl,
+    targetBaseUrl,
+    localProxyPort,
     appliedModel: cleanText(value.appliedModel) || null,
     hadOriginalAuth: value.hadOriginalAuth !== false,
     appliedAt: Number.isFinite(value.appliedAt) ? value.appliedAt : null,
@@ -324,6 +330,8 @@ export function validateRelayBaseUrl(rawUrl) {
 
 export function applyOpenAiRelayFallback(configPath, {
   fallbackBaseUrl,
+  targetBaseUrl = null,
+  localProxyPort = null,
   fallbackModel = null,
   savedOrigin = null,
   previousAccountId = null,
@@ -333,6 +341,10 @@ export function applyOpenAiRelayFallback(configPath, {
   if (!baseUrl) {
     throw new OrcaFailure('请先配置有效的 API 网关地址（以 http:// 或 https:// 开头）。');
   }
+  const resolvedTargetUrl = validateRelayBaseUrl(targetBaseUrl) || baseUrl;
+  const normalizedPort = Number.isInteger(localProxyPort) && localProxyPort > 0 && localProxyPort <= 65535
+    ? localProxyPort
+    : null;
   const { authPath, fallbackAuthPath, backupAuthPath } = codexAuthPaths(configPath);
   let fallbackAuthPayload;
   try {
@@ -373,7 +385,14 @@ export function applyOpenAiRelayFallback(configPath, {
   const modelName = cleanText(fallbackModel) || null;
   const existingOrigin = sanitizeFallbackOrigin(savedOrigin);
   const origin = existingOrigin?.kind === 'openai-relay'
-    ? existingOrigin
+    ? {
+        ...existingOrigin,
+        appliedProvider: 'openai',
+        appliedBaseUrl: baseUrl,
+        targetBaseUrl: resolvedTargetUrl,
+        localProxyPort: normalizedPort,
+        appliedModel: modelName,
+      }
     : {
         kind: 'openai-relay',
         originalProvider: state.modelProvider,
@@ -381,6 +400,8 @@ export function applyOpenAiRelayFallback(configPath, {
         originalModel: state.model,
         appliedProvider: 'openai',
         appliedBaseUrl: baseUrl,
+        targetBaseUrl: resolvedTargetUrl,
+        localProxyPort: normalizedPort,
         appliedModel: modelName,
         hadOriginalAuth,
         appliedAt: now(),
