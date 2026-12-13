@@ -549,13 +549,15 @@ export function createAntigravityController(orca, {
       if (disposed) return refusal('插件已停止。');
       const identity = await readOrcaIdentity();
       if (!identity) return refusal('无法读取 Orca 当前登录状态。');
-      if (!identity.activeAccountId) {
+      const isDriftRestore = Boolean(identity.restoresSelectionAtLaunch && identity.credentialDrifted && identity.selectedAccountId);
+      const targetOrcaId = isDriftRestore ? identity.selectedAccountId : identity.activeAccountId;
+      if (!targetOrcaId) {
         return refusal('本机当前登录账号尚未保存到 Orca，请先在 Orca「设置 → Antigravity」添加账户。');
       }
       switching = true;
       publish();
       try {
-        const selection = await run(['account', 'select', '--agent', 'antigravity', '--account', identity.activeAccountId, '--json']);
+        const selection = await run(['account', 'select', '--agent', 'antigravity', '--account', targetOrcaId, '--json']);
         if (disposed) return refusal('插件已停止。');
         const verified = parseAccountResult(selection);
         await readAccounts(false, false);
@@ -563,20 +565,23 @@ export function createAntigravityController(orca, {
           kind: 'sync',
           fromId: null,
           fromEmail: null,
-          toId: identity.activeAccountId,
+          toId: targetOrcaId,
           toEmail: verified.currentEmail ?? null,
-          reason: '手工将本机当前账号对齐给 Orca',
+          reason: isDriftRestore ? '恢复 Windows 系统凭据至 Orca 选中账号' : '手工将本机当前账号对齐给 Orca',
           success: true,
         });
         const label = maskableLabel(prefs.masked, verified.currentEmail, '当前登录账号');
-        return { success: true, message: formatSwitchOutcome(label, verified), runningSessions: verified.runningSessions };
+        const msg = isDriftRestore
+          ? `已将本机系统凭据恢复为 ${label}。`
+          : formatSwitchOutcome(label, verified);
+        return { success: true, message: msg, runningSessions: verified.runningSessions };
       } catch (err) {
-        const message = explain(err, '无法将当前账号对齐给 Orca。');
+        const message = explain(err, isDriftRestore ? '无法恢复系统凭据。' : '无法将当前账号对齐给 Orca。');
         historyStore.append({
           kind: 'error',
           fromId: null,
           fromEmail: null,
-          toId: identity.activeAccountId,
+          toId: targetOrcaId,
           toEmail: null,
           reason: message,
           success: false,

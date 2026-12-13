@@ -942,3 +942,56 @@ test('poolSummary tracks fastest recovery countdown and adc-auth sets routeStatu
   assert.equal(state.poolSummary.nextRecoveryAt, at + 15 * 60_000);
   assert.match(state.policy, /ADC/);
 });
+
+test('Windows restoresSelectionAtLaunch credential drift treats Orca selected account as active, avoids repeat rotations, and restores selected account', async (t) => {
+  let at = NOW;
+  let credActive = 'a';
+  let orcaSelected = 'b';
+  const selectWrites = [];
+  const h = harness(t, {
+    now: () => at,
+    prefs: { pool: 'gemini', auto: true, source: 'cockpit' },
+    readCockpit: async () => ({
+      accounts: [
+        { ...account('cpt-a', 90, 50, at), email: 'a@example.test' },
+        { ...account('cpt-b', 100, 90, at), email: 'b@example.test' },
+      ],
+      activeAccountId: 'cpt-a',
+    }),
+    run: async (args) => {
+      if (args[1] === 'select') {
+        selectWrites.push(args[5]);
+        credActive = args[5];
+        orcaSelected = args[5];
+      }
+      return {
+        accounts: [
+          { id: 'a', email: 'a@example.test' },
+          { id: 'b', email: 'b@example.test' },
+        ],
+        activeAccountId: credActive,
+        selectedAccountId: orcaSelected,
+        restoresSelectionAtLaunch: true,
+        chatUsesAgy: true,
+        currentAccount: { identityKnown: true, email: `${credActive}@example.test` },
+      };
+    },
+  });
+
+  const initial = await h.handlers.get('accounts.refresh')();
+  assert.equal(initial.accounts.find((x) => x.active)?.id, 'cpt-b');
+  assert.equal(initial.syncIssue?.kind, 'windows_credential_drift');
+  assert.equal(initial.syncIssue?.activeLabel, 'a@example.test');
+  assert.equal(initial.syncIssue?.selectedLabel, 'b@example.test');
+
+  // Even after 65 minutes, plugin must NOT repeatedly rotate a -> b because b is already the active Orca selection!
+  at += 65 * 60_000;
+  await h.tick();
+  assert.deepEqual(selectWrites, []);
+
+  // Clicking syncOrca restores Windows credentials to Orca's selected account ('b'), NOT dragging Orca back to 'a'.
+  const res = await h.handlers.get('accounts.syncOrca')();
+  assert.equal(res.success, true);
+  assert.deepEqual(selectWrites, ['b']);
+  assert.equal((await h.handlers.get('accounts.read')()).syncIssue, null);
+});

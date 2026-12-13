@@ -157,8 +157,8 @@
   /* Account list (2-up grid on desktop/tab view, 1-up on narrow sidebars) */
   .section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-inline: 2px; }
   .section-title { font-size: 11.5px; font-weight: 650; color: var(--quiet); }
-  .list { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; align-items: stretch; }
-  .account { position: relative; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); padding: 9px 10px; display: grid; gap: 7px; align-content: start; min-width: 0; overflow: hidden; }
+  .list { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; min-width: 0; align-items: stretch; }
+  .account { position: relative; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); padding: 8px 9px; display: grid; gap: 6px; align-content: start; min-width: 0; overflow: hidden; }
   .account[data-active="true"] { border-color: color-mix(in srgb, var(--healthy) 42%, var(--border)); background: color-mix(in srgb, var(--healthy) 3.5%, var(--card)); box-shadow: inset 3px 0 0 var(--healthy); }
   .account[data-active="true"][data-low="true"] { border-color: color-mix(in srgb, var(--warning) 44%, var(--border)); background: color-mix(in srgb, var(--warning) 4%, var(--card)); box-shadow: inset 3px 0 0 var(--warning); }
   .account[data-excluded="true"] { opacity: .62; }
@@ -180,7 +180,7 @@
   .modal-actions { display: flex; justify-content: flex-end; gap: 6px; padding-top: 2px; }
 
   /* Meters */
-  .meters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px; min-width: 0; }
+  .meters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; min-width: 0; }
   .meters.single { grid-template-columns: 1fr; }
   .meter { display: grid; gap: 3px; min-width: 0; }
   .meter-head { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; }
@@ -201,7 +201,7 @@
   .rules { margin: 0; padding-inline-start: 16px; display: grid; gap: 4px; font-size: 11px; color: var(--quiet); }
   [hidden] { display: none !important; }
 
-  @media (max-width: 519px) {
+  @media (max-width: 419px) {
     .list { grid-template-columns: 1fr; }
   }
   @media (max-width: 340px) {
@@ -766,6 +766,16 @@
     const issue = agyState.syncIssue;
     if (!issue) {
       renderAlertBox($('sync-alert'), { visible: false });
+    } else if (issue.kind === 'windows_credential_drift') {
+      renderAlertBox($('sync-alert'), {
+        visible: true,
+        tone: 'info',
+        title: '旧 agy 进程回写了系统凭据',
+        body: `旧进程刷回 ${issue.activeLabel}；新会话仍会自动使用 ${issue.selectedLabel}`,
+        actionLabel: agyPending === 'accounts.syncOrca' ? '恢复中…' : '恢复凭据',
+        disabled: blocked,
+        onAction: () => agyAction('accounts.syncOrca', undefined, '已恢复系统凭据。'),
+      });
     } else if (issue.kind === 'orca_desynced') {
       renderAlertBox($('sync-alert'), {
         visible: true,

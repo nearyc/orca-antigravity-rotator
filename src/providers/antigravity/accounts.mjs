@@ -17,6 +17,16 @@ export function parseAccountResult(result) {
     : typeof selectedRaw === 'string' && accounts.some((item) => item.id === selectedRaw)
       ? selectedRaw
       : null;
+  const restoresSelectionAtLaunch = result.restoresSelectionAtLaunch === true;
+  const credentialEmail = result.currentAccount?.identityKnown === true
+    ? normalizedEmail(result.currentAccount.email) || null : null;
+  const credentialDrifted = Boolean(
+    restoresSelectionAtLaunch && active && selectedAccountId && active !== selectedAccountId,
+  );
+  const effectiveActiveId = credentialDrifted ? selectedAccountId : active;
+  const effectiveEmail = credentialDrifted
+    ? normalizedEmail(accounts.find((item) => item.id === selectedAccountId)?.email) || credentialEmail
+    : credentialEmail;
   let routeStatus;
   if (result.chatKeyOnAgy === true) routeStatus = 'key-or-non-personal';
   else if (result.agyAdcAuth === true) routeStatus = 'adc-auth';
@@ -34,10 +44,13 @@ export function parseAccountResult(result) {
     : null;
   return {
     accounts: accounts.map(({ id, email, usage }) => ({ id, email: cleanText(email) || null, usage })),
-    activeAccountId: active,
+    activeAccountId: effectiveActiveId,
     selectedAccountId,
-    currentEmail: result.currentAccount?.identityKnown === true
-      ? normalizedEmail(result.currentAccount.email) || null : null,
+    credentialAccountId: active,
+    credentialEmail,
+    credentialDrifted,
+    restoresSelectionAtLaunch,
+    currentEmail: effectiveEmail,
     currentUnread: result.currentAccount?.unread === true,
     tokenExpired: Number.isFinite(result.currentAccount?.expiredAt),
     cannotRefresh: result.currentAccount?.cannotRefresh === true,
@@ -64,6 +77,7 @@ export function withOrcaIdentity(cockpit, orca) {
   }
   const counts = new Map();
   for (const { email } of cockpit.accounts) if (email) counts.set(email, (counts.get(email) ?? 0) + 1);
+  const useSelectedAsActive = Boolean(orca?.restoresSelectionAtLaunch && orca?.selectedAccountId);
   const accounts = cockpit.accounts.map((account) => {
     let unswitchableReason = null;
     if (!orca) unswitchableReason = 'orca_unavailable';
@@ -72,13 +86,21 @@ export function withOrcaIdentity(cockpit, orca) {
     else if ((orcaCounts.get(account.email) ?? 0) > 1) unswitchableReason = 'duplicate_orca';
     else if (!unique.get(account.email)) unswitchableReason = 'not_in_orca';
     const orcaId = unswitchableReason === null ? unique.get(account.email) ?? null : null;
-    const active = unswitchableReason === null && account.email === orca?.currentEmail;
     const selected = unswitchableReason === null && orcaId !== null && orcaId === orca?.selectedAccountId;
+    const active = useSelectedAsActive
+      ? selected
+      : (unswitchableReason === null && account.email === orca?.currentEmail);
     return { ...account, active, selected, orcaId, switchable: Boolean(orcaId), unswitchableReason };
   });
   const activeAccountId = accounts.find(({ active }) => active)?.id ?? null;
   const orcaActiveId = orca?.activeAccountId ?? null;
   const orcaSelectedId = orca?.selectedAccountId ?? null;
+  const orcaCredentialId = orca?.credentialAccountId ?? orcaActiveId;
+  const orcaCredentialEmail = orca?.credentialEmail ?? (orcaCredentialId ? orcaLabels.get(orcaCredentialId) ?? null : null);
+  const restoresSelectionAtLaunch = orca?.restoresSelectionAtLaunch === true;
+  const credentialDrifted = Boolean(
+    restoresSelectionAtLaunch && orcaCredentialId && orcaSelectedId && orcaCredentialId !== orcaSelectedId,
+  );
   return {
     accounts,
     activeAccountId,
@@ -86,9 +108,13 @@ export function withOrcaIdentity(cockpit, orca) {
     orcaAvailable: Boolean(orca),
     orcaActiveId,
     orcaSelectedId,
+    orcaCredentialId,
+    orcaCredentialEmail,
+    restoresSelectionAtLaunch,
+    credentialDrifted,
     orcaActiveEmail: orca?.currentEmail ?? (orcaActiveId ? orcaLabels.get(orcaActiveId) ?? null : null),
     orcaSelectedEmail: orcaSelectedId ? orcaLabels.get(orcaSelectedId) ?? null : null,
-    selectionMismatch: Boolean(orcaActiveId && orcaSelectedId !== orcaActiveId),
+    selectionMismatch: Boolean(!restoresSelectionAtLaunch && orcaActiveId && orcaSelectedId !== orcaActiveId),
     currentUnread: orca?.currentUnread === true,
     tokenExpired: orca?.tokenExpired === true,
     cannotRefresh: orca?.cannotRefresh === true,
@@ -109,6 +135,16 @@ export function buildSyncIssue(raw, source, masked) {
   const selectedEmail = source === 'cockpit'
     ? raw.orcaSelectedEmail
     : raw.accounts.find((account) => account.id === selectedId)?.email ?? null;
+  if (raw.restoresSelectionAtLaunch && raw.credentialDrifted && selectedId) {
+    const credEmail = source === 'cockpit' ? raw.orcaCredentialEmail : raw.credentialEmail;
+    return {
+      kind: 'windows_credential_drift',
+      canSync: true,
+      targetId: selectedId,
+      activeLabel: maskableLabel(masked, credEmail, '驻留旧进程账号'),
+      selectedLabel: maskableLabel(masked, selectedEmail, 'Orca 当前选中账号'),
+    };
+  }
   if (activeId && selectedId !== activeId) {
     return {
       kind: 'orca_desynced',
