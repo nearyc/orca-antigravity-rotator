@@ -391,3 +391,25 @@ test('DeepSeek model CRUD, probe, scoped sync diff, quick settings, and snapshot
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test('DeepSeek resolves API keys from ~/.dsh/.credentials.yaml refs', async () => {
+  const outer = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-cred-test-'));
+  const profilesDir = path.join(outer, 'profiles');
+  await fs.mkdir(path.join(profilesDir, 'web'), { recursive: true });
+  await fs.writeFile(path.join(profilesDir, 'web', 'cordis.patch.yml'), SAMPLE_WEB_PATCH, 'utf8');
+  await fs.writeFile(
+    path.join(outer, '.credentials.yaml'),
+    'version: 1\nrefs:\n  Q1_3_API_KEY: sk-dummy-from-creds\nrecords:\n  foo: bar\n',
+    'utf8',
+  );
+  try {
+    const snap = await readDshProfileSnapshot({ profilesDir, env: {} });
+    const q13 = snap.providers.find((p) => p.id === 'q1-3');
+    const q1 = snap.providers.find((p) => p.id === 'q1');
+    assert.equal(q13.apiKeyPresent, true);
+    assert.equal(q13.apiKeySource, 'credentials.yaml');
+    assert.equal(q1.apiKeyPresent, false);
+  } finally {
+    await fs.rm(outer, { recursive: true, force: true });
+  }
+});

@@ -41,6 +41,83 @@ export function defaultDshProfilesDir(env = process.env, homeDir = os.homedir())
   return path.join(homeDir, '.dsh', 'profiles');
 }
 
+const winEnvCache = new Map();
+
+export async function readDshCredentialRefs(profilesDir) {
+  const credPath = path.resolve(profilesDir, '..', '.credentials.yaml');
+  const raw = await fs.readFile(credPath, 'utf8').catch(() => null);
+  if (!raw) return {};
+  const refs = {};
+  let inRefs = false;
+  let refsIndent = -1;
+  for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = line.length - line.trimStart().length;
+    if (!inRefs) {
+      if (/^refs\s*:\s*$/.test(trimmed)) {
+        inRefs = true;
+        refsIndent = indent;
+      }
+      continue;
+    }
+    if (indent <= refsIndent) break;
+    const kv = splitKeyValue(trimmed);
+    if (kv && kv.hasValue) {
+      const val = parseYamlScalar(kv.rest);
+      if (typeof val === 'string' && val.trim()) refs[kv.key] = val.trim();
+    }
+  }
+  return refs;
+}
+
+async function readWindowsRegistryEnv(keyName) {
+  if (process.platform !== 'win32') return '';
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(keyName)) return '';
+  if (winEnvCache.has(keyName)) return winEnvCache.get(keyName);
+  const hives = [
+    'HKCU\\Environment',
+    'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment',
+  ];
+  for (const hive of hives) {
+    try {
+      const { stdout } = await execFileAsync('reg', ['query', hive, '/v', keyName], {
+        timeout: 3000,
+        windowsHide: true,
+      });
+      const match = String(stdout ?? '').match(/REG_(?:EXPAND_)?SZ\s+(.+)/i);
+      if (match && match[1].trim()) {
+        const val = match[1].trim();
+        winEnvCache.set(keyName, val);
+        return val;
+      }
+    } catch { /* Not in this hive. */ }
+  }
+  winEnvCache.set(keyName, '');
+  return '';
+}
+
+export async function resolveDshApiKey({
+  profilesDir = defaultDshProfilesDir(),
+  apiKeyEnv,
+  env = process.env,
+  credRefs = null,
+  allowRegistryLookup = env === process.env,
+} = {}) {
+  const keyName = String(apiKeyEnv ?? '').trim();
+  if (!keyName) return { present: false, value: '', source: null };
+  const fromEnv = String(env?.[keyName] ?? '').trim();
+  if (fromEnv) return { present: true, value: fromEnv, source: 'env' };
+  const refs = credRefs ?? (await readDshCredentialRefs(profilesDir));
+  const fromCreds = String(refs?.[keyName] ?? '').trim();
+  if (fromCreds) return { present: true, value: fromCreds, source: 'credentials.yaml' };
+  if (allowRegistryLookup) {
+    const fromReg = await readWindowsRegistryEnv(keyName);
+    if (fromReg) return { present: true, value: fromReg, source: 'windows-env' };
+  }
+  return { present: false, value: '', source: null };
+}
+
 export function normalizeSyncScopes(scopes) {
   return {
     models: scopes?.models !== false,
@@ -832,6 +909,7 @@ export async function readDshProfileSnapshot({
   const defaultEffort = defaultEntry?.config?.reasoningEffort ?? null;
 
   const rawProviders = piAiEntry?.config?.providers ?? {};
+  const credRefs = await readDshCredentialRefs(profilesDir);
   const providers = [];
   let enabledCount = 0;
   let totalCount = 0;
@@ -868,12 +946,16 @@ export async function readDshProfileSnapshot({
     }
 
     const apiKeyEnv = cfg?.apiKeyEnv ?? '';
+    const resolvedKey = apiKeyEnv
+      ? await resolveDshApiKey({ profilesDir, apiKeyEnv, env, credRefs })
+      : { present: false, source: null };
     providers.push({
       id: providerId,
       api: cfg?.api ?? '',
       baseURL: cfg?.baseURL ?? '',
       apiKeyEnv,
-      apiKeyPresent: Boolean(apiKeyEnv && env?.[apiKeyEnv]),
+      apiKeyPresent: resolvedKey.present,
+      apiKeySource: resolvedKey.source,
       models: mergedModels,
     });
   }
@@ -1066,7 +1148,10 @@ export async function probeDshModel({
   if (!providerCfg) throw new Error(`未找到 Provider：${providerId}`);
 
   const apiKeyEnv = String(providerCfg.apiKeyEnv ?? '').trim();
-  const apiKey = apiKeyEnv ? String(env?.[apiKeyEnv] ?? '').trim() : '';
+  const resolvedKey = apiKeyEnv
+    ? await resolveDshApiKey({ profilesDir, apiKeyEnv, env })
+    : { present: false, value: '', source: null };
+  const apiKey = resolvedKey.value;
   if (apiKeyEnv && !apiKey) {
     return {
       ok: false,
@@ -1074,7 +1159,7 @@ export async function probeDshModel({
       apiKeyEnv,
       status: 0,
       latencyMs: 0,
-      detail: `环境变量 ${apiKeyEnv} 未设置`,
+      detail: `环境变量及 ~/.dsh/.credentials.yaml 中均未找到 ${apiKeyEnv}`,
     };
   }
 

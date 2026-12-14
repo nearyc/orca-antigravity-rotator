@@ -1995,7 +1995,14 @@
       if (p.api) left.append(node('span', p.api, 'badge outline'));
       if (p.apiKeyEnv) {
         const kb = node('span', p.apiKeyPresent ? `${p.apiKeyEnv} ✓` : `缺 ${p.apiKeyEnv}`, `badge ${p.apiKeyPresent ? 'good' : 'warn'}`);
-        kb.title = p.apiKeyPresent ? `已检测到环境变量 ${p.apiKeyEnv}` : `当前环境变量未找到 ${p.apiKeyEnv}`;
+        const srcText = p.apiKeySource === 'credentials.yaml'
+          ? '~/.dsh/.credentials.yaml'
+          : p.apiKeySource === 'windows-env'
+            ? 'Windows 用户环境变量'
+            : '进程环境变量';
+        kb.title = p.apiKeyPresent
+          ? `已就绪（来源：${srcText}）`
+          : `在环境变量及 ~/.dsh/.credentials.yaml 中均未找到 ${p.apiKeyEnv}`;
         left.append(kb);
       }
       const right = node('div', null, 'account-actions');
