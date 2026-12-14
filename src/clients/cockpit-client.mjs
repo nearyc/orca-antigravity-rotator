@@ -60,8 +60,11 @@ export async function discoverCockpit(home = homedir(), env = process.env) {
   }
 }
 
-export function requestCockpit({ port, token }, command, timeoutMs, Socket = globalThis.WebSocket) {
-  if (!ALLOWED_PLATFORMS.has(command?.platform) || (command.operation !== 'list' && command.operation !== 'quota')) {
+export function requestCockpit({ port, token }, command, timeoutMs, Socket = globalThis.WebSocket, { allowWrite = false } = {}) {
+  const allowedOp = command?.operation === 'list' ||
+    command?.operation === 'quota' ||
+    (allowWrite && command?.operation === 'switch');
+  if (!ALLOWED_PLATFORMS.has(command?.platform) || !allowedOp) {
     return Promise.reject(new CockpitError('不支持的 Cockpit 操作。'));
   }
   if (!Socket) return Promise.reject(new CockpitError('当前 Orca 插件运行环境不支持 WebSocket。'));

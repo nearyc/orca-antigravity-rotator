@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { CockpitError, createCockpitCodexSource, normalizedEmail } from '../../clients/cockpit-client.mjs';
+import { executeCodexCockpitSync, previewCodexCockpitSync } from '../../clients/cockpit-orca-sync.mjs';
 import { explain, OrcaFailure, refusal, runOrca } from '../../clients/orca-cli.mjs';
 import {
   CIRCUIT_MAX,
@@ -95,6 +96,8 @@ export function createCodexController(orca, {
   redeemResetCredit = consumeCodexResetCredit,
   resolveAccountHome = resolveCodexAccountHome,
   sseRelay = null,
+  previewSyncFromCockpit = () => previewCodexCockpitSync({ env }),
+  runSyncFromCockpit = () => executeCodexCockpitSync({ env }),
 } = {}) {
   const relay = sseRelay ?? createCodexSseRelay({ log: (msg) => orca.log(msg) });
   let prefs = {
@@ -1456,12 +1459,67 @@ export function createCodexController(orca, {
     });
   }
 
+  async function previewCockpitSync() {
+    await ready;
+    if (operation || saving || switching || disposed) return refusal('正在读取或切换 Codex 账号，请稍后再试。');
+    try {
+      const plan = await previewSyncFromCockpit();
+      const formatList = (items) => items.map((item, i) => maskableLabel(prefs.masked, item?.email, `账号 ${i + 1}`));
+      return {
+        success: true,
+        platform: 'codex',
+        cockpitCount: plan.cockpitCount,
+        orcaCount: plan.orcaCount,
+        toAdd: formatList(plan.toAdd),
+        toRemove: formatList(plan.toRemove),
+        alreadySynced: plan.alreadySynced,
+      };
+    } catch (err) {
+      return refusal(explain(err, '无法对比 Cockpit 与 Orca 的 Codex 账号。'));
+    }
+  }
+
+  function syncFromCockpit() {
+    if (operation || saving || switching || disposed) return refusal('正在读取或切换 Codex 账号，请稍后再试。');
+    return exclusive(async () => {
+      await ready;
+      syncConfigState();
+      switching = true;
+      publish();
+      try {
+        const res = await runSyncFromCockpit();
+        await readAccounts(true, false);
+        const summary = `已从 Cockpit 同步 Codex 账号至 Orca：新增 ${res.added} 个，移除 ${res.removed} 个。`;
+        lastSwitchNotice = { id: ++noticeSeq, text: res.errors.length ? `${summary}（部分失败：${res.errors[0]}）` : summary };
+        historyStore.append({
+          kind: 'manual',
+          fromId: null,
+          fromEmail: null,
+          toId: null,
+          toEmail: null,
+          reason: summary,
+          success: res.errors.length === 0,
+        });
+        if (res.errors.length > 0 && res.added === 0 && res.removed === 0) {
+          return refusal(res.errors[0]);
+        }
+        return { success: true, added: res.added, removed: res.removed, errors: res.errors, message: lastSwitchNotice.text };
+      } catch (err) {
+        return refusal(explain(err, '同步 Codex 账号到 Orca 失败。'));
+      } finally {
+        switching = false;
+      }
+    });
+  }
+
   return {
     read: async () => { await ready; syncConfigState(); return snapshot(); },
     refresh,
     manualSelect,
     manualSetProvider,
     autoFallbackNow,
+    previewCockpitSync,
+    syncFromCockpit,
     manualRedeemResetCredit,
     toggleSkip,
     setPreferences,

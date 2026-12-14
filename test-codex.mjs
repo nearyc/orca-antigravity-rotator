@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createCipheriv, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -19,9 +20,15 @@ import {
   createCodexSseRelay,
   createControlServer,
   createWorker,
+  decryptCockpitAccountFile,
+  defaultAgySettingsPath,
+  executeAntigravityCockpitSync,
+  executeCodexCockpitSync,
   findExpiringResetCreditCandidate,
   parseCodexOrcaSnapshot,
   patchCodexConfigPreamble,
+  planAntigravityCockpitSync,
+  planCodexCockpitSync,
   readCodexConfigState,
   resolveCodexAccountHome,
   restoreCustomProviderFallback,
@@ -1155,4 +1162,128 @@ test('Control API & MCP server: guards Origin, reports compact status, and resol
   })).json();
   const parsed = JSON.parse(call.result.content[0].text);
   assert.equal(parsed.action, 'already_in_api');
+});
+
+test('Cockpit-to-Orca sync: decrypts Cockpit Codex accounts, mirrors adds/removes for Codex and Antigravity', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cockpit-orca-sync-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const key = randomBytes(32);
+  writeFileSync(join(dir, 'secure-account-storage.key'), key.toString('base64'), 'utf8');
+  mkdirSync(join(dir, 'codex_accounts'), { recursive: true });
+
+  function seal(kind, payload) {
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, nonce);
+    const ct = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final(), cipher.getAuthTag()]);
+    return JSON.stringify({
+      version: 1,
+      kind,
+      algorithm: 'AES-256-GCM',
+      key_id: 'local-secure-account-storage-v1',
+      nonce: nonce.toString('base64'),
+      ciphertext: ct.toString('base64'),
+      encrypted_at: 1800000000,
+    });
+  }
+
+  const decFile = join(dir, 'codex_accounts', 'codex_1.json');
+  writeFileSync(decFile, seal('codex', {
+    id: 'codex_1',
+    email: 'one@example.test',
+    auth_mode: 'oauth',
+    account_id: 'pid-1',
+    tokens: { access_token: 'at-1', refresh_token: 'rt-1', id_token: 'it-1' },
+  }), 'utf8');
+  writeFileSync(join(dir, 'codex_accounts', 'codex_api.json'), seal('codex', {
+    id: 'codex_api',
+    email: 'api@example.test',
+    auth_mode: 'api_key',
+  }), 'utf8');
+
+  const decrypted = decryptCockpitAccountFile(decFile, key);
+  assert.equal(decrypted.email, 'one@example.test');
+
+  const orcaDir = join(dir, 'orca');
+  mkdirSync(orcaDir, { recursive: true });
+  writeFileSync(join(orcaDir, 'orca-runtime.json'), JSON.stringify({
+    runtimeId: 'rt-1',
+    transports: [{ kind: process.platform === 'win32' ? 'named-pipe' : 'unix', endpoint: 'mock-ep' }],
+    authToken: 'tok',
+  }), 'utf8');
+
+  const codexRpcCalls = [];
+  const codexRes = await executeCodexCockpitSync({
+    env: { COCKPIT_TOOLS_DATA_DIR: dir, ORCA_USER_DATA_DIR: orcaDir },
+    userDataDir: orcaDir,
+    rpcCall: async (_conn, method, params) => {
+      codexRpcCalls.push({ method, params });
+      if (method === 'accounts.list') {
+        return {
+          codex: {
+            accounts: [{ id: 'stale-orca-id', email: 'stale@example.test', providerAccountId: 'pid-stale', managedHomeRuntime: 'host' }],
+          },
+        };
+      }
+      if (method === 'accounts.addCodexFromHome') {
+        assert.equal(existsSync(join(params.sourceHome, 'auth.json')), true);
+        const auth = JSON.parse(readFileSync(join(params.sourceHome, 'auth.json'), 'utf8'));
+        assert.equal(auth.auth_mode, 'chatgpt');
+        assert.equal(auth.tokens.access_token, 'at-1');
+        return { accounts: [] };
+      }
+      return { accounts: [] };
+    },
+  });
+  assert.equal(codexRes.added, 1);
+  assert.equal(codexRes.removed, 1);
+  assert.equal(codexRes.errors.length, 0);
+  assert.deepEqual(codexRpcCalls.map((c) => c.method), ['accounts.list', 'accounts.addCodexFromHome', 'accounts.removeCodex']);
+
+  // Antigravity sync: adds missing account via Cockpit switch + addCurrent, removes extra, restores original active!
+  const agyPlan = planAntigravityCockpitSync(
+    [{ id: 'cpt-a', email: 'a@example.test' }, { id: 'cpt-b', email: 'b@example.test' }],
+    { accounts: [{ id: 'orca-a', email: 'a@example.test' }, { id: 'orca-old', email: 'old@example.test' }] },
+  );
+  assert.equal(agyPlan.toAdd.length, 1);
+  assert.equal(agyPlan.toAdd[0].email, 'b@example.test');
+  assert.equal(agyPlan.toRemove.length, 1);
+  assert.equal(agyPlan.toRemove[0].email, 'old@example.test');
+
+  const agyOps = [];
+  const agyRes = await executeAntigravityCockpitSync({
+    userDataDir: orcaDir,
+    cockpitDiscover: async () => ({ port: 1234, token: 't' }),
+    cockpitRequest: async (_srv, cmd, _to, _ws, opts) => {
+      agyOps.push({ kind: 'cockpit', cmd, allowWrite: opts?.allowWrite ?? false });
+      if (cmd.operation === 'list') {
+        return { accounts: [{ id: 'cpt-a', email: 'a@example.test' }, { id: 'cpt-b', email: 'b@example.test' }] };
+      }
+      return { ok: true };
+    },
+    rpcCall: async (_conn, method, params) => {
+      agyOps.push({ kind: 'orca', method, params });
+      if (method === 'accounts.antigravityList') {
+        const addedYet = agyOps.some((o) => o.method === 'accounts.antigravityAddCurrent');
+        return {
+          selectedAccountId: addedYet ? 'orca-b' : 'orca-a',
+          accounts: [
+            { id: 'orca-a', email: 'a@example.test' },
+            ...(addedYet ? [{ id: 'orca-b', email: 'b@example.test' }] : []),
+            ...(agyOps.some((o) => o.method === 'accounts.antigravityRemove') ? [] : [{ id: 'orca-old', email: 'old@example.test' }]),
+          ],
+        };
+      }
+      return { ok: true };
+    },
+  });
+  assert.equal(agyRes.added, 1);
+  assert.equal(agyRes.removed, 1);
+  assert.equal(agyRes.errors.length, 0);
+  assert.ok(agyOps.some((o) => o.kind === 'cockpit' && o.cmd.operation === 'switch' && o.allowWrite === true));
+  assert.ok(agyOps.some((o) => o.kind === 'orca' && o.method === 'accounts.antigravityAddCurrent'));
+  assert.ok(agyOps.some((o) => o.kind === 'orca' && o.method === 'accounts.antigravityRemove'));
+  assert.ok(agyOps.some((o) => o.kind === 'orca' && o.method === 'accounts.antigravitySelect' && o.params.accountId === 'orca-a'));
+
+  const emptyCodexPlan = planCodexCockpitSync([], { accounts: [] });
+  assert.equal(emptyCodexPlan.alreadySynced, true);
 });

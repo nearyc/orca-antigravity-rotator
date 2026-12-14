@@ -1,4 +1,13 @@
 import { createCockpitCodexSource, createCockpitSource } from './clients/cockpit-client.mjs';
+import {
+  decryptCockpitAccountFile,
+  executeAntigravityCockpitSync,
+  executeCodexCockpitSync,
+  planAntigravityCockpitSync,
+  planCodexCockpitSync,
+  previewAntigravityCockpitSync,
+  previewCodexCockpitSync,
+} from './clients/cockpit-orca-sync.mjs';
 import { orcaCommandEnv, resolveOrcaBinary, runOrca } from './clients/orca-cli.mjs';
 import { POLL_SECONDS } from './core/config.mjs';
 import { createControlServer, DEFAULT_CONTROL_PORT } from './core/control-server.mjs';
@@ -35,15 +44,22 @@ export {
   createCodexController,
   createCodexSseRelay,
   createControlServer,
+  decryptCockpitAccountFile,
   DEFAULT_CONTROL_PORT,
   defaultAgySettingsPath,
   defaultCodexConfigPath,
+  executeAntigravityCockpitSync,
+  executeCodexCockpitSync,
   findExpiringResetCreditCandidate,
   orcaCommandEnv,
   parseAccountResult,
   parseCodexOrcaSnapshot,
   parseCodexSelectResult,
   patchCodexConfigPreamble,
+  planAntigravityCockpitSync,
+  planCodexCockpitSync,
+  previewAntigravityCockpitSync,
+  previewCodexCockpitSync,
   readCodexConfigState,
   readProviderState,
   resolveCodexAccountHome,
@@ -124,6 +140,8 @@ export function createWorker(orca, {
     orca.panels.handle('accounts.selectTarget', (input) => antigravity.manualSelect('explicit', input?.id)),
     orca.panels.handle('accounts.toggleSkip', (input) => antigravity.toggleSkip(input?.id)),
     orca.panels.handle('accounts.syncOrca', () => antigravity.syncOrca()),
+    orca.panels.handle('accounts.previewCockpitSync', () => antigravity.previewCockpitSync()),
+    orca.panels.handle('accounts.syncFromCockpit', () => antigravity.syncFromCockpit()),
     orca.panels.handle('provider.set', (input) => antigravity.manualSetProvider(input?.mode)),
     orca.panels.handle('preferences.set', (input) => antigravity.setPreferences(input)),
     orca.panels.handle('history.clear', () => antigravity.clearSwitchHistory()),
@@ -135,6 +153,8 @@ export function createWorker(orca, {
     orca.panels.handle('codex.toggleSkip', (input) => codex.toggleSkip(input?.id)),
     orca.panels.handle('codex.providerSet', (input) => codex.manualSetProvider(input?.mode)),
     orca.panels.handle('codex.redeemResetCredit', (input) => codex.manualRedeemResetCredit(input?.id)),
+    orca.panels.handle('codex.previewCockpitSync', () => codex.previewCockpitSync()),
+    orca.panels.handle('codex.syncFromCockpit', () => codex.syncFromCockpit()),
     orca.panels.handle('codex.preferencesSet', (input) => codex.setPreferences(input)),
     orca.panels.handle('codex.historyClear', () => codex.clearSwitchHistory()),
   ];
