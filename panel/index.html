@@ -94,11 +94,13 @@
   .toggle:has(input:disabled) { color: var(--quiet); cursor: default; }
 
   /* Cards & hero */
-  .card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); color: var(--card-fg); padding: 11px 12px; display: grid; gap: 9px; min-width: 0; }
+  .card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); color: var(--card-fg); padding: 12px 13px; display: grid; gap: 10px; min-width: 0; box-shadow: var(--shadow-xs); }
+  .hero-card { background: linear-gradient(180deg, color-mix(in srgb, var(--info) 3.5%, var(--card)) 0%, var(--card) 58%); }
   .hero-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
-  .hero-title { font-size: 14px; font-weight: 650; overflow-wrap: anywhere; line-height: 1.3; letter-spacing: -.01em; }
+  .hero-title { font-size: 14.5px; font-weight: 700; overflow-wrap: anywhere; line-height: 1.3; letter-spacing: -.015em; }
   .sync-pill { font-size: 11px; color: var(--quiet); white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums; }
-  .action-bar { display: grid; grid-template-columns: auto auto 1fr; gap: 6px; align-items: center; }
+  .action-bar { display: grid; grid-template-columns: auto auto auto 1fr; gap: 6px; align-items: center; }
+  .action-bar.three { grid-template-columns: auto auto 1fr; }
   .action-bar button.primary { width: 100%; }
 
   /* 3-column compact stats */
@@ -160,27 +162,36 @@
   /* Account list (2-up grid on desktop/tab view, 1-up on narrow sidebars) */
   .section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-inline: 2px; }
   .section-title { font-size: 11.5px; font-weight: 650; color: var(--quiet); }
-  .list { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; min-width: 0; align-items: stretch; }
-  .account { position: relative; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); padding: 8px 9px; display: grid; gap: 6px; align-content: start; min-width: 0; overflow: hidden; }
-  .account[data-active="true"] { border-color: color-mix(in srgb, var(--healthy) 42%, var(--border)); background: color-mix(in srgb, var(--healthy) 3.5%, var(--card)); box-shadow: inset 3px 0 0 var(--healthy); }
-  .account[data-active="true"][data-low="true"] { border-color: color-mix(in srgb, var(--warning) 44%, var(--border)); background: color-mix(in srgb, var(--warning) 4%, var(--card)); box-shadow: inset 3px 0 0 var(--warning); }
-  .account[data-excluded="true"] { opacity: .62; }
-  .account-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 6px; min-width: 0; }
-  .account-name { font-size: 12.5px; font-weight: 650; color: var(--fg); overflow-wrap: anywhere; line-height: 1.3; min-width: 0; flex: 1 1 115px; }
-  .account-actions { display: flex; align-items: center; gap: 3px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
+  .list { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; align-items: stretch; }
+  .account { position: relative; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); padding: 9px 10px; display: flex; flex-direction: column; gap: 7px; min-width: 0; overflow: hidden; box-shadow: var(--shadow-xs); transition: border-color .14s ease, box-shadow .14s ease; }
+  .account:hover { border-color: color-mix(in srgb, var(--fg) 18%, var(--border)); }
+  .account[data-active="true"] { border-color: color-mix(in srgb, var(--healthy) 44%, var(--border)); background: color-mix(in srgb, var(--healthy) 3.5%, var(--card)); box-shadow: inset 3px 0 0 var(--healthy), var(--shadow-xs); }
+  .account[data-active="true"][data-low="true"] { border-color: color-mix(in srgb, var(--warning) 46%, var(--border)); background: color-mix(in srgb, var(--warning) 4%, var(--card)); box-shadow: inset 3px 0 0 var(--warning), var(--shadow-xs); }
+  .account[data-excluded="true"] { opacity: .6; }
+  .account-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+  .account-name { font-size: 12.5px; font-weight: 650; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.35; min-width: 0; flex: 1; }
+  .account-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; justify-content: flex-end; }
   button.redeem { border-color: color-mix(in srgb, var(--healthy) 42%, var(--border)); color: var(--healthy); background: color-mix(in srgb, var(--healthy) 7%, var(--card)); }
   button.redeem:not(:disabled):hover { background: color-mix(in srgb, var(--healthy) 14%, var(--card)); color: var(--healthy); }
   button.redeem.urgent { border-color: color-mix(in srgb, var(--warning) 50%, var(--border)); color: var(--warning); background: color-mix(in srgb, var(--warning) 9%, var(--card)); }
   button.redeem.urgent:not(:disabled):hover { background: color-mix(in srgb, var(--warning) 16%, var(--card)); color: var(--warning); }
+  button.danger-ghost { color: var(--danger); }
+  button.danger-ghost:not(:disabled):hover { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
 
   /* Confirmation modal */
-  .modal-backdrop { position: fixed; inset: 0; z-index: 40; background: rgba(0, 0, 0, .42); display: flex; align-items: center; justify-content: center; padding: 14px; }
-  .modal-card { width: 100%; max-width: 360px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); color: var(--card-fg); padding: 14px; display: grid; gap: 10px; box-shadow: 0 12px 32px rgba(0, 0, 0, .24); }
-  .modal-title { font-size: 13.5px; font-weight: 650; color: var(--fg); }
-  .modal-grid { display: grid; gap: 5px; padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); font-size: 11.5px; }
+  .modal-backdrop { position: fixed; inset: 0; z-index: 40; background: rgba(0, 0, 0, .44); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 14px; }
+  .modal-card { width: 100%; max-width: 420px; max-height: 88vh; overflow-y: auto; border: 1px solid var(--border); border-radius: calc(var(--radius) + 2px); background: var(--card); color: var(--card-fg); padding: 15px; display: grid; gap: 11px; box-shadow: 0 16px 40px rgba(0, 0, 0, .28); }
+  .modal-title { font-size: 13.5px; font-weight: 700; color: var(--fg); }
+  .modal-grid { display: grid; gap: 6px; padding: 9px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); font-size: 11.5px; }
   .modal-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
   .modal-row strong { color: var(--fg); overflow-wrap: anywhere; text-align: right; }
   .modal-actions { display: flex; justify-content: flex-end; gap: 6px; padding-top: 2px; }
+  .scope-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .diff-card { display: grid; gap: 4px; padding: 7px 9px; border-radius: 7px; border: 1px solid var(--border); background: var(--card); }
+  .diff-lines { display: grid; gap: 2px; font-size: 11px; color: var(--quiet); }
+  .diff-add { color: var(--healthy); }
+  .diff-del { color: var(--danger); }
+  .diff-mod { color: var(--info); }
 
   /* Meters */
   .meters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; min-width: 0; }
@@ -189,30 +200,42 @@
   .meter-head { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; }
   .meter-pct { font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; }
   .meter-pct.low { color: var(--warning); }
-  .track { height: 5px; border-radius: 999px; background: var(--muted); overflow: hidden; }
-  .fill { height: 100%; border-radius: inherit; background: var(--healthy); transition: width .22s ease; }
+  .track { height: 6px; border-radius: 999px; background: var(--muted); overflow: hidden; }
+  .fill { height: 100%; border-radius: inherit; background: var(--healthy); transition: width .24s ease; }
   .fill.low { background: var(--warning); }
   .fill.old { background: var(--quiet); opacity: .55; }
-  .account-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 10.5px; color: var(--quiet); }
+  .account-foot { margin-top: auto; display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-top: 4px; border-top: 1px dashed color-mix(in srgb, var(--border) 75%, transparent); font-size: 10.5px; color: var(--quiet); }
+  .account-meta { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
 
   /* History & rules */
   .history-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 5px; }
-  .history-item { padding: 6px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); display: grid; gap: 2px; }
+  .history-item { padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); display: grid; gap: 3px; }
   .history-item.failed { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
   .history-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
   .history-route { font-size: 11.5px; font-weight: 600; overflow-wrap: anywhere; }
   .dsh-provider-list { display: grid; gap: 9px; }
   .dsh-provider-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
   .dsh-model-list { display: grid; gap: 6px; }
-  .dsh-model-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); min-width: 0; }
-  .dsh-model-row.disabled { opacity: .65; }
-  .dsh-model-info { display: grid; gap: 2px; min-width: 0; flex: 1; }
+  .dsh-model-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); min-width: 0; transition: border-color .14s ease; }
+  .dsh-model-row:hover { border-color: color-mix(in srgb, var(--fg) 18%, var(--border)); }
+  .dsh-model-row.disabled { opacity: .64; }
+  .dsh-model-info { display: grid; gap: 3px; min-width: 0; flex: 1; }
   .dsh-model-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; font-weight: 600; }
-  .dsh-model-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
-  .dsh-profile-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 6px; }
-  .dsh-profile-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); font-size: 11.5px; }
+  .dsh-model-sub { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; color: var(--quiet); }
+  .dsh-model-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
+  .dsh-profile-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
+  .dsh-profile-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); font-size: 11.5px; min-width: 0; }
+  .dsh-quick-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .snapshot-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+  .snapshot-info { display: grid; gap: 2px; min-width: 0; flex: 1; }
   .rules { margin: 0; padding-inline-start: 16px; display: grid; gap: 4px; font-size: 11px; color: var(--quiet); }
   [hidden] { display: none !important; }
+
+  @media (max-width: 479px) {
+    .dsh-profile-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .dsh-quick-grid { grid-template-columns: 1fr; }
+    .action-bar { grid-template-columns: auto auto 1fr; }
+  }
 
   @media (max-width: 419px) {
     .list { grid-template-columns: 1fr; }
@@ -249,11 +272,13 @@
     <div id="error" class="message error" role="alert" hidden></div>
     <div id="sync-alert" class="message" role="status" hidden></div>
     <div id="route-alert" class="message" role="status" hidden></div>
+    <div id="agy-unsynced-alert" class="message info" role="status" hidden></div>
 
-    <section class="card" aria-label="Antigravity 当前状态">
+    <section class="card hero-card" aria-label="Antigravity 当前状态">
       <div class="hero-top">
         <div class="badges">
           <span id="agy-mode-badge" class="badge">账号模式</span>
+          <span id="agy-api-timer-badge" class="badge warn" hidden></span>
         </div>
         <span id="sync" class="sync-pill" role="status">连接中…</span>
       </div>
@@ -262,6 +287,7 @@
       <div class="action-bar">
         <button id="refresh" type="button" disabled>刷新</button>
         <button id="switch-next" type="button" title="切换到最优备用账号" disabled>换下一号</button>
+        <button id="agy-resume-chats" type="button" title="立即扫描并续跑因限流暂停的 Antigravity 聊天" disabled>续跑会话</button>
         <button id="recommend" class="primary" type="button" disabled>切换推荐</button>
       </div>
 
@@ -323,6 +349,10 @@
             <span>计费：<strong id="provider-mode">—</strong></span>
             <button id="toggle-provider" class="compact" type="button" disabled>切至 API</button>
           </div>
+          <div class="field-head">
+            <span id="agy-api-stats-text" class="quiet number">API 保底累计：0m</span>
+            <button id="agy-reset-api-stats" class="ghost" type="button" disabled>清零</button>
+          </div>
         </div>
       </div>
     </details>
@@ -373,8 +403,9 @@
     <div id="codex-notice" class="message" role="status" aria-atomic="true" hidden></div>
     <div id="codex-error" class="message error" role="alert" hidden></div>
     <div id="codex-diagnostics" class="stack" hidden></div>
+    <div id="codex-unsynced-alert" class="message info" role="status" hidden></div>
 
-    <section class="card" aria-label="Codex 当前状态">
+    <section class="card hero-card" aria-label="Codex 当前状态">
       <div class="hero-top">
         <div id="codex-hero-badges" class="badges">
           <span id="codex-mode-badge" class="badge">OAuth</span>
@@ -386,6 +417,7 @@
       <div class="action-bar">
         <button id="codex-refresh" type="button" disabled>刷新</button>
         <button id="codex-switch-next" type="button" title="切换到最优备用 Codex 账号" disabled>换下一号</button>
+        <button id="codex-resume-chats" type="button" title="立即扫描并续跑因限流暂停的 Codex 聊天" disabled>续跑会话</button>
         <button id="codex-recommend" class="primary" type="button" disabled>切换推荐</button>
       </div>
 
@@ -465,6 +497,21 @@
           <div class="field-head">
             <span>计费：<strong id="codex-provider-mode">—</strong></span>
             <button id="codex-toggle-provider" class="compact" type="button" disabled>切至 API</button>
+          </div>
+          <div class="field-head">
+            <span id="codex-api-stats-text" class="quiet number">API 保底累计：0m</span>
+            <button id="codex-reset-api-stats" class="ghost" type="button" disabled>清零</button>
+          </div>
+          <div class="field-head">
+            <label class="toggle" title="全低准备切付费 API 保底前，优先消耗快过期的免费重置券回血">
+              <input id="codex-prefer-credit-api" type="checkbox" disabled>
+              <span>全低先兑券再切 API</span>
+            </label>
+            <label class="threshold-item" for="codex-credit-max-days" style="flex:0 0 auto;">
+              <span>≤</span>
+              <input id="codex-credit-max-days" type="number" min="0" max="365" step="1" value="7" style="width:54px;" title="仅优先消耗距过期 ≤ X 天的重置券（填 0 表示不限）" disabled>
+              <span>天</span>
+            </label>
           </div>
           <select id="codex-fallback-mode" aria-label="API 保底方式" disabled>
             <option value="off">API 保底：关闭</option>
@@ -553,7 +600,7 @@
     <div id="dsh-notice" class="message" role="status" aria-atomic="true" hidden></div>
     <div id="dsh-error" class="message error" role="alert" hidden></div>
 
-    <section class="card" aria-label="DeepSeek 配置概览">
+    <section class="card hero-card" aria-label="DeepSeek 配置概览">
       <div class="hero-top">
         <div class="badges">
           <span id="dsh-source-badge" class="badge info">模板：web</span>
@@ -563,9 +610,9 @@
       </div>
       <p id="dsh-title" class="hero-title">DeepSeek (dsh) 多端配置与模型</p>
 
-      <div class="action-bar">
+      <div class="action-bar three">
         <button id="dsh-refresh" type="button" disabled>刷新</button>
-        <select id="dsh-source-select" aria-label="选择模板 Profile" title="选择作为同步与编辑基准的模板 Profile" style="width:auto;min-width:96px;" disabled>
+        <select id="dsh-source-select" aria-label="选择模板 Profile" title="选择作为同步与编辑基准的模板 Profile" style="width:auto;min-width:104px;" disabled>
           <option value="web">模板：web</option>
         </select>
         <button id="dsh-sync-all" class="primary" type="button" disabled>同步到全部 Profile</button>
@@ -587,7 +634,7 @@
       </div>
 
       <div class="switch-strip">
-        <label class="toggle" title="在界面上开关模型或切换默认模型后，自动把配置同步到 acp / desktop / dsh-tui"><input id="dsh-auto-sync" type="checkbox" disabled><span>变更后自动同步其他 Profile</span></label>
+        <label class="toggle" title="在界面上开关/编辑模型或特性后，自动把配置同步到其余 Profile"><input id="dsh-auto-sync" type="checkbox" disabled><span>变更后自动同步其他 Profile</span></label>
       </div>
     </section>
 
@@ -600,14 +647,64 @@
       <p id="dsh-profile-empty" class="quiet" hidden>未发现其他 Profile。</p>
     </section>
 
+    <details id="dsh-quick-card" class="card">
+      <summary>
+        <span class="summary-left"><span class="chev">▸</span><span>快捷特性（<span id="dsh-quick-profile">web</span>）</span></span>
+        <span id="dsh-quick-summary" class="summary-meta">—</span>
+      </summary>
+      <div class="details-body">
+        <div class="field">
+          <div class="field-head">
+            <label class="toggle" title="在 cordis.patch.yml 写入 agent-team defaultEnabled">
+              <input id="dsh-team-enabled" type="checkbox" disabled>
+              <span>启用智能体团队协作（agent-team）</span>
+            </label>
+            <label class="threshold-item" for="dsh-team-max-tasks" style="flex:0 0 auto;">
+              <span>maxTasks</span>
+              <input id="dsh-team-max-tasks" type="number" min="1" max="4096" step="1" value="256" style="width:68px;" disabled>
+            </label>
+          </div>
+        </div>
+        <div class="divider"></div>
+        <div class="dsh-quick-grid">
+          <div class="field">
+            <label class="quiet" for="dsh-permission-preset">默认权限预设</label>
+            <select id="dsh-permission-preset" disabled>
+              <option value="">未覆盖（继承默认）</option>
+              <option value="danger-full-access">danger-full-access（免审批）</option>
+              <option value="workspace-write">workspace-write（工作区写）</option>
+              <option value="read-only">read-only（只读）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="quiet" for="dsh-default-effort">默认推理强度</label>
+            <select id="dsh-default-effort" disabled>
+              <option value="">—</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    </details>
+
     <section class="stack" aria-label="Provider 与模型开关">
       <div class="section-head">
-        <h2 id="dsh-models-title" class="section-title">模型开关（web）</h2>
-        <span class="quiet">关闭后将从配置文件移除，可随时重新开启</span>
+        <h2 id="dsh-models-title" class="section-title">模型管理（web）</h2>
+        <span class="quiet">支持测活、在线编辑、开关与设为默认</span>
       </div>
       <div id="dsh-providers" class="dsh-provider-list"></div>
       <p id="dsh-empty" class="quiet">正在读取…</p>
     </section>
+
+    <details id="dsh-snapshots-card" class="card">
+      <summary>
+        <span class="summary-left"><span class="chev">▸</span><span>配置快照与回滚</span></span>
+        <span id="dsh-snapshots-count" class="badge number">0</span>
+      </summary>
+      <div class="details-body">
+        <p id="dsh-snapshots-empty" class="quiet">暂无快照（每次修改模型、特性或执行同步前会自动备份，保留最近 10 次）。</p>
+        <div id="dsh-snapshots-list" class="stack"></div>
+      </div>
+    </details>
 
     <details class="card">
       <summary>
@@ -659,12 +756,54 @@
 <div id="dsh-sync-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="dsh-sync-title" hidden>
   <div class="modal-card">
     <h2 id="dsh-sync-title" class="modal-title">确认将 web 配置同步到全部 Profile？</h2>
+    <div class="field">
+      <span class="quiet">勾选同步范围（实时更新下方差异）：</span>
+      <div class="scope-grid">
+        <label class="toggle"><input id="dsh-scope-models" type="checkbox" checked><span>模型与 Provider</span></label>
+        <label class="toggle"><input id="dsh-scope-default" type="checkbox" checked><span>默认模型</span></label>
+        <label class="toggle"><input id="dsh-scope-patches" type="checkbox" checked><span>其他配置（如团队）</span></label>
+        <label class="toggle"><input id="dsh-scope-plugins" type="checkbox" checked><span>扩展插件依赖</span></label>
+      </div>
+    </div>
     <div id="dsh-sync-preview-list" class="modal-grid"></div>
     <label class="toggle"><input id="dsh-sync-install-deps" type="checkbox" checked><span>若插件依赖有变化，自动运行 pnpm install</span></label>
-    <p class="quiet">保留各端特有入口与桌面 UI 设置，对齐模型、通用配置与扩展插件。</p>
+    <p class="quiet">同步前自动保存快照，支持随时一键回滚；各端宿主入口保持隔离。</p>
     <div class="modal-actions">
       <button id="dsh-sync-cancel" type="button">取消</button>
       <button id="dsh-sync-confirm" class="primary" type="button">确认同步</button>
+    </div>
+  </div>
+</div>
+<div id="dsh-model-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="dsh-model-modal-title" hidden>
+  <div class="modal-card">
+    <h2 id="dsh-model-modal-title" class="modal-title">新增模型</h2>
+    <div class="stack">
+      <div class="field">
+        <label class="quiet" for="dsh-model-id">真实 API Model ID（必填，发给网关的 model 字段）</label>
+        <input id="dsh-model-id" type="text" placeholder="例如 deepseek/deepseek-flash">
+      </div>
+      <div class="field">
+        <label class="quiet" for="dsh-model-name">显示名称（可选，留空同 ID）</label>
+        <input id="dsh-model-name" type="text" placeholder="例如 deepseek-v4-flash">
+      </div>
+      <div class="dsh-quick-grid">
+        <div class="field">
+          <label class="quiet" for="dsh-model-ctx">Context Window（tokens）</label>
+          <input id="dsh-model-ctx" type="number" min="1024" step="1000" placeholder="500000">
+        </div>
+        <div class="field">
+          <label class="quiet" for="dsh-model-efforts">推理档位（逗号分隔）</label>
+          <input id="dsh-model-efforts" type="text" placeholder="low, high, max">
+        </div>
+      </div>
+      <label class="toggle"><input id="dsh-model-image" type="checkbox" checked><span>支持图片输入（image）</span></label>
+    </div>
+    <div class="modal-actions" style="justify-content:space-between;">
+      <button id="dsh-model-delete" class="ghost danger-ghost" type="button" hidden>删除模型</button>
+      <div style="display:flex;gap:6px;margin-left:auto;">
+        <button id="dsh-model-cancel" type="button">取消</button>
+        <button id="dsh-model-save" class="primary" type="button">保存</button>
+      </div>
     </div>
   </div>
 </div>
@@ -732,6 +871,16 @@
     const min = Math.floor(sec / 60);
     if (min < 60) return `${min}m前`;
     return stamp.format(at);
+  }
+
+  function formatDurationMs(ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return '0m';
+    const totalMin = Math.floor(ms / 60_000);
+    if (totalMin < 1) return `${Math.max(1, Math.floor(ms / 1000))}s`;
+    const hours = Math.floor(totalMin / 60);
+    const mins = totalMin % 60;
+    if (hours > 0) return `${hours}h${String(mins).padStart(2, '0')}m`;
+    return `${totalMin}m`;
   }
 
   function shortLabel(label) {
@@ -820,6 +969,7 @@
       case 'api_recover': return ['回血', 'good'];
       case 'provider_manual': return ['模式', ''];
       case 'reset_credit': return ['重置券', 'info'];
+      case 'auto_continue': return ['续跑', 'info'];
       case 'sync': return ['对齐', ''];
       default: return ['记录', ''];
     }
@@ -982,6 +1132,8 @@
     $('refresh').textContent = agyPending === 'accounts.refresh' ? '刷新中…' : '刷新';
     $('agy-sync-cockpit').disabled = blocked || !host;
     $('agy-sync-cockpit').textContent = agyPending === 'accounts.syncFromCockpit' ? '同步中…' : '同步到 Orca';
+    $('agy-resume-chats').disabled = blocked || !host;
+    $('agy-resume-chats').textContent = agyPending === 'accounts.resumePausedChats' ? '续跑中…' : '续跑会话';
     $('switch-next').disabled = blocked || !live || !!state?.identityUnavailable || !state?.nextId;
     $('switch-next').textContent = agyPending === 'accounts.switchNext' ? '切换中…' : '换下一号';
     $('recommend').disabled = blocked || !live || !state?.recommendedId;
@@ -990,6 +1142,7 @@
     $('agy-five-hour-low').disabled = $('agy-weekly-low').disabled = blocked || !state;
     $('agy-src-orca').disabled = $('agy-src-cockpit').disabled = blocked || !state;
     $('toggle-provider').disabled = blocked || !state || !!state?.providerError;
+    $('agy-reset-api-stats').disabled = blocked || !state || !(state.apiFallbackStats?.totalMs > 0);
     if (!state) return;
 
     const cockpit = state.source === 'cockpit';
@@ -1013,6 +1166,24 @@
       modeBadge.textContent = state.routeStatus === 'ready' ? 'OAuth' : '账号模式';
       modeBadge.className = state.routeStatus === 'ready' ? 'badge good' : 'badge';
     }
+
+    const agyApiStats = state.apiFallbackStats ?? { totalMs: 0, activeMs: 0, entries: 0 };
+    const agyTimerBadge = $('agy-api-timer-badge');
+    agyTimerBadge.hidden = !inApiMode;
+    if (inApiMode) {
+      agyTimerBadge.textContent = `已保底 ${formatDurationMs(agyApiStats.activeMs)} · 累计 ${formatDurationMs(agyApiStats.totalMs)}`;
+    }
+    $('agy-api-stats-text').textContent = `API 保底累计：${formatDurationMs(agyApiStats.totalMs)}${agyApiStats.entries ? `（${agyApiStats.entries} 次）` : ''}`;
+
+    renderAlertBox($('agy-unsynced-alert'), {
+      visible: cockpit && state.unsyncedCockpitCount > 0,
+      tone: 'info',
+      title: `发现 ${state.unsyncedCockpitCount} 个 Cockpit 账号尚未同步到 Orca`,
+      body: '未入 Orca 的账号仅展示额度、不参与自动轮换。',
+      actionLabel: agyPending === 'accounts.syncFromCockpit' ? '同步中…' : '立即同步',
+      disabled: blocked,
+      onAction: () => { void openSyncModal('antigravity'); },
+    });
 
     $('provider-mode').textContent = state.providerError ? '读取失败'
       : inApiMode ? (state.autoFallbackActive ? 'API 保底中' : '手动 API') : '账号模式';
@@ -1091,7 +1262,10 @@
       row.dataset.excluded = String(!!item.excluded);
 
       const top = node('div', null, 'account-top');
-      top.append(node('span', item.label, 'account-name'));
+      const nameEl = node('span', item.label, 'account-name');
+      nameEl.title = item.label;
+      top.append(nameEl);
+
       const actions = node('div', null, 'account-actions');
       const skipBtn = node('button', item.excluded ? '恢复' : '跳过', 'ghost');
       skipBtn.type = 'button';
@@ -1107,7 +1281,6 @@
         actions.append(button);
         if (focusedId === item.id && !button.disabled) focusTarget = button;
       }
-      top.append(actions);
 
       const badges = node('div', null, 'badges');
       if (item.active) badges.append(node('span', '当前', 'badge good'));
@@ -1129,10 +1302,10 @@
         meter('周', item.weekly, live, weeklyLow, now),
       );
       const foot = node('div', null, 'account-foot');
-      foot.append(
-        node('span', live && item.score != null ? `评分 ${scoreFormat.format(item.score * 100)}` : '', 'number'),
-        node('span', item.updatedAt ? ageText(item.updatedAt, now) : '—', 'number'),
-      );
+      const meta = node('div', null, 'account-meta');
+      if (live && item.score != null) meta.append(node('span', `评分 ${scoreFormat.format(item.score * 100)}`, 'number'));
+      meta.append(node('span', item.updatedAt ? ageText(item.updatedAt, now) : '—', 'number'));
+      foot.append(meta, actions);
 
       row.append(top);
       if (badges.childElementCount > 0) row.append(badges);
@@ -1214,6 +1387,8 @@
     $('codex-refresh').textContent = codexPending === 'codex.refresh' ? '刷新中…' : '刷新';
     $('codex-sync-cockpit').disabled = blocked || !host;
     $('codex-sync-cockpit').textContent = codexPending === 'codex.syncFromCockpit' ? '同步中…' : '同步到 Orca';
+    $('codex-resume-chats').disabled = blocked || !host;
+    $('codex-resume-chats').textContent = codexPending === 'codex.resumePausedChats' ? '续跑中…' : '续跑会话';
     $('codex-switch-next').disabled = blocked || !live || !!state?.identityUnavailable || !state?.nextId;
     $('codex-switch-next').textContent = codexPending === 'codex.switchNext' ? '切换中…' : '换下一号';
     $('codex-recommend').disabled = blocked || !live || !state?.recommendedId;
@@ -1224,9 +1399,12 @@
     $('codex-fallback-mode').disabled = blocked || !state;
     $('codex-cockpit-active-refresh').disabled = blocked || !state;
     $('codex-auto-redeem').disabled = blocked || !state;
+    $('codex-prefer-credit-api').disabled = blocked || !state;
+    $('codex-credit-max-days').disabled = blocked || !state || !state.preferCreditBeforeApi;
     $('codex-auto-continue').disabled = blocked || !state;
     $('codex-mask').disabled = blocked || !state;
     $('codex-five-hour-low').disabled = $('codex-weekly-low').disabled = blocked || !state;
+    $('codex-reset-api-stats').disabled = blocked || !state || !(state.apiFallbackStats?.totalMs > 0);
     if (!state) return;
 
     const cockpit = state.source === 'cockpit';
@@ -1344,6 +1522,26 @@
       modeBadge.title = '';
     }
     const extraHeroBadges = [modeBadge];
+    const codexApiStats = state.apiFallbackStats ?? { totalMs: 0, activeMs: 0, entries: 0 };
+    if (inApiMode) {
+      extraHeroBadges.push(node('span', `已保底 ${formatDurationMs(codexApiStats.activeMs)} · 累计 ${formatDurationMs(codexApiStats.totalMs)}`, 'badge warn'));
+    }
+    $('codex-api-stats-text').textContent = `API 保底累计：${formatDurationMs(codexApiStats.totalMs)}${codexApiStats.entries ? `（${codexApiStats.entries} 次）` : ''}`;
+    if (!codexBusy) {
+      $('codex-prefer-credit-api').checked = !!state.preferCreditBeforeApi;
+      if (document.activeElement !== $('codex-credit-max-days')) {
+        $('codex-credit-max-days').value = String(state.creditMaxDaysBeforeApi ?? 7);
+      }
+    }
+    renderAlertBox($('codex-unsynced-alert'), {
+      visible: cockpit && state.unsyncedCockpitCount > 0,
+      tone: 'info',
+      title: `发现 ${state.unsyncedCockpitCount} 个 Cockpit Codex 账号尚未同步到 Orca`,
+      body: '未入 Orca 的账号仅展示额度、不参与自动轮换。',
+      actionLabel: codexPending === 'codex.syncFromCockpit' ? '同步中…' : '立即同步',
+      disabled: blocked,
+      onAction: () => { void openSyncModal('codex'); },
+    });
     for (const text of planWorkspaceBadge(activeAccount?.planType, activeAccount?.workspaceLabel)) {
       extraHeroBadges.push(node('span', text, 'badge'));
     }
@@ -1448,7 +1646,10 @@
       row.dataset.excluded = String(!!item.excluded);
 
       const top = node('div', null, 'account-top');
-      top.append(node('span', item.label, 'account-name'));
+      const nameEl = node('span', item.label, 'account-name');
+      nameEl.title = item.label;
+      top.append(nameEl);
+
       const actions = node('div', null, 'account-actions');
       const skipBtn = node('button', item.excluded ? '恢复' : '跳过', 'ghost');
       skipBtn.type = 'button';
@@ -1476,7 +1677,6 @@
         actions.append(button);
         if (focusedId === item.id && !button.disabled) focusTarget = button;
       }
-      top.append(actions);
 
       const badges = node('div', null, 'badges');
       if (item.active) badges.append(node('span', item.activeViaSystemDefault ? '当前 · System' : '当前', 'badge good'));
@@ -1520,10 +1720,10 @@
         );
       }
       const foot = node('div', null, 'account-foot');
-      foot.append(
-        node('span', live && !item.monthlyOnly && item.score != null ? `评分 ${scoreFormat.format(item.score * 100)}` : '', 'number'),
-        node('span', item.updatedAt ? ageText(item.updatedAt, now) : '—', 'number'),
-      );
+      const meta = node('div', null, 'account-meta');
+      if (live && !item.monthlyOnly && item.score != null) meta.append(node('span', `评分 ${scoreFormat.format(item.score * 100)}`, 'number'));
+      meta.append(node('span', item.updatedAt ? ageText(item.updatedAt, now) : '—', 'number'));
+      foot.append(meta, actions);
 
       row.append(top);
       if (badges.childElementCount > 0) row.append(badges);
@@ -1586,6 +1786,7 @@
 
   /* ==================== DeepSeek (dsh) Render & Actions ==================== */
   let dshNoticeId = 0;
+  let dshEditing = null;
 
   function showDshNotice(text) {
     const id = ++dshNoticeId;
@@ -1616,6 +1817,76 @@
     renderDsh();
   }
 
+  function openDshModelModal({ providerId, model = null, isCopy = false }) {
+    dshEditing = { providerId, originalId: model && !isCopy ? model.id : null, isDefault: Boolean(model?.isDefault && !isCopy) };
+    $('dsh-model-modal-title').textContent = isCopy
+      ? `复制模型到 ${providerId}`
+      : model ? `编辑模型（${providerId}）` : `新增模型（${providerId}）`;
+    $('dsh-model-id').value = model ? (isCopy ? `${model.id}-copy` : model.id) : '';
+    $('dsh-model-name').value = model ? (isCopy ? `${model.name || model.id}-copy` : (model.name || model.id)) : '';
+    $('dsh-model-ctx').value = Number.isFinite(model?.contextWindow) ? String(model.contextWindow) : '500000';
+    const efforts = model?.reasoningEfforts && typeof model.reasoningEfforts === 'object'
+      ? Object.keys(model.reasoningEfforts).join(', ')
+      : 'low, medium, high';
+    $('dsh-model-efforts').value = efforts;
+    $('dsh-model-image').checked = !model?.input || model.input.includes('image');
+    const delBtn = $('dsh-model-delete');
+    delBtn.hidden = !dshEditing.originalId;
+    delBtn.disabled = dshEditing.isDefault;
+    delBtn.title = dshEditing.isDefault ? '当前默认模型不可删除' : '从配置与备份中彻底删除';
+    $('dsh-model-modal').hidden = false;
+    $('dsh-model-id').focus();
+  }
+
+  function closeDshModelModal() {
+    dshEditing = null;
+    $('dsh-model-modal').hidden = true;
+  }
+
+  function readDshSyncScopes() {
+    return {
+      models: $('dsh-scope-models').checked,
+      defaultModel: $('dsh-scope-default').checked,
+      otherPatches: $('dsh-scope-patches').checked,
+      plugins: $('dsh-scope-plugins').checked,
+      extraFiles: $('dsh-scope-patches').checked,
+    };
+  }
+
+  async function refreshDshSyncPreview() {
+    if (!host) return;
+    const scopes = readDshSyncScopes();
+    const preview = await dshAction('deepseek.previewSync', { scopes });
+    if (!preview?.targets) return;
+    $('dsh-sync-title').textContent = `确认将 ${preview.sourceProfile || dshState?.sourceProfile || 'web'} 配置同步到全部 Profile？`;
+    const list = $('dsh-sync-preview-list');
+    let anyChanged = false;
+    list.replaceChildren(...preview.targets.map((t) => {
+      if (!t.inSync) anyChanged = true;
+      const card = node('div', null, 'diff-card');
+      const head = node('div', null, 'modal-row');
+      head.append(
+        node('strong', t.name),
+        node('span', t.inSync ? '已一致' : '有变更', `badge ${t.inSync ? 'good' : 'warn'}`),
+      );
+      card.append(head);
+      if (!t.inSync && t.diff) {
+        const lines = node('div', null, 'diff-lines');
+        if (t.diff.addedModels?.length) lines.append(node('span', `+ 新增模型：${t.diff.addedModels.join('、')}`, 'diff-add'));
+        if (t.diff.removedModels?.length) lines.append(node('span', `- 移除模型：${t.diff.removedModels.join('、')}`, 'diff-del'));
+        if (t.diff.updatedModels?.length) lines.append(node('span', `~ 更新模型：${t.diff.updatedModels.join('、')}`, 'diff-mod'));
+        if (t.diff.defaultModelChange) lines.append(node('span', `~ 默认模型：${t.diff.defaultModelChange.from} → ${t.diff.defaultModelChange.to}`, 'diff-mod'));
+        if (t.diff.changedPatchIds?.length) lines.append(node('span', `~ 配置项：${t.diff.changedPatchIds.join('、')}`, 'diff-mod'));
+        if (t.diff.addedPlugins?.length) lines.append(node('span', `+ 扩展插件：${t.diff.addedPlugins.join('、')}`, 'diff-add'));
+        if (t.diff.updatedDeps?.length && !t.diff.addedPlugins?.length) lines.append(node('span', `~ 更新依赖：${t.diff.updatedDeps.join('、')}`, 'diff-mod'));
+        if (t.diff.changedExtraFiles?.length) lines.append(node('span', `+ 文件：${t.diff.changedExtraFiles.join('、')}`, 'diff-add'));
+        if (lines.childElementCount > 0) card.append(lines);
+      }
+      return card;
+    }));
+    $('dsh-sync-confirm').disabled = !anyChanged;
+  }
+
   function renderDsh() {
     const s = dshState;
     if (!s) return;
@@ -1639,7 +1910,8 @@
     srcSelect.disabled = blocked || profiles.length <= 1;
 
     $('dsh-source-badge').textContent = `模板：${src}`;
-    $('dsh-models-title').textContent = `模型开关（${src}）`;
+    $('dsh-quick-profile').textContent = src;
+    $('dsh-models-title').textContent = `模型管理（${src}）`;
 
     if (s.notice) showDshNotice(s.notice);
     $('dsh-error').textContent = s.error || '';
@@ -1655,14 +1927,44 @@
     syncBadge.className = `badge ${s.allInSync ? 'good' : 'warn'}`;
 
     $('dsh-stat-models').textContent = `${s.enabledCount} / ${s.totalCount}`;
-    $('dsh-stat-default').textContent = s.defaultModel ? s.defaultModel.model : '未设置';
+    const defEl = $('dsh-stat-default');
+    defEl.textContent = s.defaultModel ? s.defaultModel.model : '未设置';
+    defEl.title = s.defaultModel ? `${s.defaultModel.provider}/${s.defaultModel.model}` : '';
     const syncedCount = (s.targets || []).filter((t) => t.inSync).length;
     const totalTargets = (s.targets || []).length;
     $('dsh-stat-sync').textContent = totalTargets ? `${syncedCount} / ${totalTargets}` : '0';
 
     $('dsh-extensions-summary').textContent = s.extensions?.length
-      ? `扩展插件：${s.extensions.join('、')}`
-      : '暂无额外扩展插件';
+      ? `扩展：${s.extensions.join('、')}`
+      : '无扩展插件';
+
+    // Quick settings (#3)
+    const qs = s.quickSettings ?? {};
+    $('dsh-team-enabled').disabled = blocked;
+    $('dsh-team-enabled').checked = Boolean(qs.agentTeamEnabled);
+    $('dsh-team-max-tasks').disabled = blocked;
+    if (document.activeElement !== $('dsh-team-max-tasks')) {
+      $('dsh-team-max-tasks').value = String(qs.agentTeamMaxTasks ?? 256);
+    }
+    $('dsh-permission-preset').disabled = blocked;
+    $('dsh-permission-preset').value = qs.permissionPreset || '';
+    const effortSel = $('dsh-default-effort');
+    const efforts = Array.isArray(qs.availableEfforts) ? qs.availableEfforts : [];
+    effortSel.replaceChildren(...(efforts.length
+      ? efforts.map((lvl) => {
+          const opt = document.createElement('option');
+          opt.value = lvl;
+          opt.textContent = lvl;
+          return opt;
+        })
+      : [node('option', qs.reasoningEffort || '默认')]));
+    if (qs.reasoningEffort && efforts.includes(qs.reasoningEffort)) effortSel.value = qs.reasoningEffort;
+    effortSel.disabled = blocked || efforts.length === 0;
+    $('dsh-quick-summary').textContent = [
+      qs.agentTeamEnabled ? `团队开(${qs.agentTeamMaxTasks ?? 256})` : '团队关',
+      qs.permissionPreset || '默认权限',
+      qs.reasoningEffort || '',
+    ].filter(Boolean).join(' · ');
 
     const profileList = $('dsh-profile-list');
     const targets = s.targets || [];
@@ -1682,16 +1984,28 @@
     const providersEl = $('dsh-providers');
     const providers = s.providers || [];
     $('dsh-empty').hidden = providers.length > 0;
-    if (!providers.length) $('dsh-empty').textContent = '未在 web/cordis.patch.yml 中找到 Provider。';
+    if (!providers.length) $('dsh-empty').textContent = `未在 ${src}/cordis.patch.yml 中找到 Provider。`;
 
+    const probes = s.probeResults ?? {};
     providersEl.replaceChildren(...providers.map((p) => {
       const card = node('div', null, 'card');
       const head = node('div', null, 'dsh-provider-head');
       const left = node('div', null, 'badges');
       left.append(node('strong', p.id));
       if (p.api) left.append(node('span', p.api, 'badge outline'));
-      head.append(left);
-      if (p.baseURL) head.append(node('span', p.baseURL, 'quiet'));
+      if (p.apiKeyEnv) {
+        const kb = node('span', p.apiKeyPresent ? `${p.apiKeyEnv} ✓` : `缺 ${p.apiKeyEnv}`, `badge ${p.apiKeyPresent ? 'good' : 'warn'}`);
+        kb.title = p.apiKeyPresent ? `已检测到环境变量 ${p.apiKeyEnv}` : `当前环境变量未找到 ${p.apiKeyEnv}`;
+        left.append(kb);
+      }
+      const right = node('div', null, 'account-actions');
+      if (p.baseURL) right.append(node('span', p.baseURL, 'quiet'));
+      const addBtn = node('button', '+ 新增', 'compact');
+      addBtn.type = 'button';
+      addBtn.disabled = blocked;
+      addBtn.addEventListener('click', () => openDshModelModal({ providerId: p.id }));
+      right.append(addBtn);
+      head.append(left, right);
       card.append(head);
 
       const list = node('div', null, 'dsh-model-list');
@@ -1700,22 +2014,50 @@
         const info = node('div', null, 'dsh-model-info');
         const title = node('div', null, 'dsh-model-title');
         title.append(node('span', m.name || m.id));
-        if (m.name && m.id && m.name !== m.id) {
-          title.append(node('code', m.id));
-        }
-        if (m.isDefault) {
-          title.append(node('span', '默认', 'badge good'));
-        }
-        if (Number.isFinite(m.contextWindow)) {
-          title.append(node('span', `${Math.round(m.contextWindow / 1000)}k`, 'badge'));
+        if (m.isDefault) title.append(node('span', '默认', 'badge good'));
+        if (Number.isFinite(m.contextWindow)) title.append(node('span', `${Math.round(m.contextWindow / 1000)}k`, 'badge'));
+        const probe = probes[`${p.id}/${m.id}`];
+        if (probe) {
+          if (probe.pending) {
+            title.append(node('span', '测活中…', 'badge info'));
+          } else {
+            const pb = node('span', probe.ok ? `✓ ${probe.latencyMs}ms` : '✗ 不通', `badge ${probe.ok ? 'good' : 'danger'}`);
+            pb.title = probe.detail || '';
+            title.append(pb);
+          }
         }
         info.append(title);
+        if (m.name && m.id && m.name !== m.id) {
+          const sub = node('div', null, 'dsh-model-sub');
+          sub.append(node('span', 'API:'), node('code', m.id));
+          info.append(sub);
+        }
 
         const actions = node('div', null, 'dsh-model-actions');
+        const probeBtn = node('button', probe?.pending ? '测活中' : '测活', 'ghost compact');
+        probeBtn.type = 'button';
+        probeBtn.disabled = blocked || Boolean(probe?.pending);
+        probeBtn.title = `向 ${p.baseURL || p.id} 发送最小化探测请求`;
+        probeBtn.addEventListener('click', () => { void dshAction('deepseek.probeModel', { providerId: p.id, modelId: m.id }); });
+        actions.append(probeBtn);
+
+        const editBtn = node('button', '编辑', 'ghost compact');
+        editBtn.type = 'button';
+        editBtn.disabled = blocked;
+        editBtn.addEventListener('click', () => openDshModelModal({ providerId: p.id, model: m, isCopy: false }));
+        actions.append(editBtn);
+
+        const copyBtn = node('button', '复制', 'ghost compact');
+        copyBtn.type = 'button';
+        copyBtn.disabled = blocked;
+        copyBtn.addEventListener('click', () => openDshModelModal({ providerId: p.id, model: m, isCopy: true }));
+        actions.append(copyBtn);
+
         if (m.enabled && !m.isDefault) {
-          const defBtn = node('button', '设为默认', 'ghost compact');
+          const defBtn = node('button', '默认', 'ghost compact');
           defBtn.type = 'button';
           defBtn.disabled = blocked;
+          defBtn.title = '设为默认模型';
           defBtn.addEventListener('click', () => {
             void dshAction('deepseek.setDefaultModel', { providerId: p.id, modelId: m.id });
           });
@@ -1744,6 +2086,28 @@
       card.append(list);
       return card;
     }));
+
+    // Snapshots (#4)
+    const snaps = Array.isArray(s.snapshots) ? s.snapshots : [];
+    $('dsh-snapshots-count').textContent = String(snaps.length);
+    $('dsh-snapshots-empty').hidden = snaps.length > 0;
+    const snapList = $('dsh-snapshots-list');
+    snapList.replaceChildren(...snaps.map((snap) => {
+      const row = node('div', null, 'snapshot-row');
+      const info = node('div', null, 'snapshot-info');
+      info.append(
+        node('strong', snap.reason || '自动快照', 'history-route'),
+        node('span', `${historyStamp.format(snap.createdAt)} · ${snap.profiles?.join('、') || snap.sourceProfile}`, 'quiet number'),
+      );
+      const btn = node('button', '回滚', 'compact');
+      btn.type = 'button';
+      btn.disabled = blocked;
+      btn.addEventListener('click', () => {
+        void dshAction('deepseek.restoreSnapshot', { snapshotId: snap.id });
+      });
+      row.append(info, btn);
+      return row;
+    }));
   }
 
   /* ==================== Event Bindings ==================== */
@@ -1759,6 +2123,23 @@
   $('dsh-auto-sync').addEventListener('change', (ev) => {
     void dshAction('deepseek.preferencesSet', { autoSync: ev.target.checked });
   });
+  $('dsh-team-enabled').addEventListener('change', (ev) => {
+    void dshAction('deepseek.updateQuickSettings', {
+      agentTeamEnabled: ev.target.checked,
+      agentTeamMaxTasks: Number($('dsh-team-max-tasks').value) || 256,
+    });
+  });
+  $('dsh-team-max-tasks').addEventListener('change', (ev) => {
+    const val = Math.max(1, Math.min(4096, Math.round(Number(ev.target.value) || 256)));
+    ev.target.value = String(val);
+    void dshAction('deepseek.updateQuickSettings', { agentTeamMaxTasks: val });
+  });
+  $('dsh-permission-preset').addEventListener('change', (ev) => {
+    if (ev.target.value) void dshAction('deepseek.updateQuickSettings', { permissionPreset: ev.target.value });
+  });
+  $('dsh-default-effort').addEventListener('change', (ev) => {
+    if (ev.target.value) void dshAction('deepseek.updateQuickSettings', { reasoningEffort: ev.target.value });
+  });
 
   function closeDshSyncModal() {
     $('dsh-sync-modal').hidden = true;
@@ -1766,30 +2147,57 @@
 
   $('dsh-sync-all').addEventListener('click', async () => {
     if (!host) return;
-    const preview = await dshAction('deepseek.previewSync');
-    if (!preview?.targets) return;
-    $('dsh-sync-title').textContent = `确认将 ${preview.sourceProfile || dshState?.sourceProfile || 'web'} 配置同步到全部 Profile？`;
-    const list = $('dsh-sync-preview-list');
-    list.replaceChildren(...preview.targets.map((t) => {
-      const row = node('div', null, 'modal-row');
-      row.append(node('span', t.name, 'quiet'));
-      const diffs = [];
-      if (t.patchChanged) diffs.push('模型与配置');
-      if (t.pkgChanged) diffs.push('插件依赖');
-      if (t.extraChangedCount > 0) diffs.push(`文件×${t.extraChangedCount}`);
-      row.append(node('strong', t.inSync ? '已同步' : `将更新：${diffs.join('、')}`));
-      return row;
-    }));
     $('dsh-sync-modal').hidden = false;
+    await refreshDshSyncPreview();
   });
+  for (const id of ['dsh-scope-models', 'dsh-scope-default', 'dsh-scope-patches', 'dsh-scope-plugins']) {
+    $(id).addEventListener('change', () => { void refreshDshSyncPreview(); });
+  }
   $('dsh-sync-cancel').addEventListener('click', closeDshSyncModal);
   $('dsh-sync-modal').addEventListener('click', (ev) => {
     if (ev.target === $('dsh-sync-modal')) closeDshSyncModal();
   });
   $('dsh-sync-confirm').addEventListener('click', () => {
     const installDeps = $('dsh-sync-install-deps').checked;
+    const scopes = readDshSyncScopes();
     closeDshSyncModal();
-    void dshAction('deepseek.syncAll', { installDeps });
+    void dshAction('deepseek.syncAll', { installDeps, scopes });
+  });
+
+  $('dsh-model-cancel').addEventListener('click', closeDshModelModal);
+  $('dsh-model-modal').addEventListener('click', (ev) => {
+    if (ev.target === $('dsh-model-modal')) closeDshModelModal();
+  });
+  $('dsh-model-save').addEventListener('click', () => {
+    if (!dshEditing) return;
+    const id = $('dsh-model-id').value.trim();
+    if (!id) {
+      $('dsh-model-id').focus();
+      return;
+    }
+    const name = $('dsh-model-name').value.trim() || id;
+    const ctxVal = $('dsh-model-ctx').value.trim();
+    const efforts = $('dsh-model-efforts').value.trim();
+    const input = $('dsh-model-image').checked ? ['text', 'image'] : ['text'];
+    const payload = {
+      providerId: dshEditing.providerId,
+      originalId: dshEditing.originalId,
+      model: {
+        id,
+        name,
+        contextWindow: ctxVal ? Number(ctxVal) : '',
+        input,
+        reasoningEfforts: efforts,
+      },
+    };
+    closeDshModelModal();
+    void dshAction('deepseek.saveModel', payload);
+  });
+  $('dsh-model-delete').addEventListener('click', () => {
+    if (!dshEditing?.originalId) return;
+    const { providerId, originalId } = dshEditing;
+    closeDshModelModal();
+    void dshAction('deepseek.deleteModel', { providerId, modelId: originalId });
   });
 
   function closeSyncModal() {
@@ -1850,7 +2258,9 @@
   });
   $('refresh').addEventListener('click', () => agyAction('accounts.refresh'));
   $('switch-next').addEventListener('click', () => agyAction('accounts.switchNext'));
+  $('agy-resume-chats').addEventListener('click', () => agyAction('accounts.resumePausedChats'));
   $('recommend').addEventListener('click', () => agyAction('accounts.rotateNow'));
+  $('agy-reset-api-stats').addEventListener('click', () => agyAction('preferences.set', { resetApiStats: true }, '已清零 Antigravity API 保底累计时长'));
   $('agy-src-orca').addEventListener('click', () => agyAction('preferences.set', { source: 'orca' }));
   $('agy-src-cockpit').addEventListener('click', () => agyAction('preferences.set', { source: 'cockpit' }));
   $('auto').addEventListener('change', (event) => agyAction('preferences.set', { auto: event.target.checked }));
@@ -1892,7 +2302,16 @@
   // Codex
   $('codex-refresh').addEventListener('click', () => codexAction('codex.refresh'));
   $('codex-switch-next').addEventListener('click', () => codexAction('codex.switchNext'));
+  $('codex-resume-chats').addEventListener('click', () => codexAction('codex.resumePausedChats'));
   $('codex-recommend').addEventListener('click', () => codexAction('codex.rotateNow'));
+  $('codex-reset-api-stats').addEventListener('click', () => codexAction('codex.preferencesSet', { resetApiStats: true }, '已清零 Codex API 保底累计时长'));
+  $('codex-prefer-credit-api').addEventListener('change', (event) => codexAction('codex.preferencesSet', { preferCreditBeforeApi: event.target.checked }));
+  $('codex-credit-max-days').addEventListener('change', (event) => {
+    const days = Math.max(0, Math.min(365, Math.round(Number(event.target.value) || 0)));
+    event.target.value = String(days);
+    void codexAction('codex.preferencesSet', { creditMaxDaysBeforeApi: days }, days > 0 ? `已设为仅优先消耗 ≤ ${days} 天过期的重置券` : '已设为不限过期天数优先消耗重置券');
+  });
+  $('codex-credit-max-days').addEventListener('keydown', (event) => { if (event.key === 'Enter') event.target.blur(); });
   $('codex-src-orca').addEventListener('click', () => codexAction('codex.preferencesSet', { source: 'orca' }));
   $('codex-src-cockpit').addEventListener('click', () => codexAction('codex.preferencesSet', { source: 'cockpit' }));
   $('codex-mode-plugin').addEventListener('click', () => codexAction('codex.preferencesSet', { automationMode: 'plugin' }));
@@ -1967,6 +2386,7 @@
       if (!$('codex-redeem-modal').hidden) closeRedeemModal();
       if (!$('cockpit-sync-modal').hidden) closeSyncModal();
       if (!$('dsh-sync-modal').hidden) closeDshSyncModal();
+      if (!$('dsh-model-modal').hidden) closeDshModelModal();
     }
   });
   $('codex-redeem-confirm').addEventListener('click', () => {

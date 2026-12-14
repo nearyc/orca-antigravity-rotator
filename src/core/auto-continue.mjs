@@ -31,6 +31,7 @@ export function createAutoContinueRunner({
   run = runOrca,
   now = Date.now,
   log = () => {},
+  onResumed = null,
   staggerMs = 200,
 } = {}) {
   const sentTurns = new Map();
@@ -43,7 +44,7 @@ export function createAutoContinueRunner({
     if (oldest !== undefined) sentTurns.delete(oldest);
   }
 
-  async function trigger({ reason = 'switch' } = {}) {
+  async function trigger({ reason = 'switch', force = false } = {}) {
     if (running) return running;
     running = (async () => {
       const at = now();
@@ -51,7 +52,7 @@ export function createAutoContinueRunner({
       try {
         listRes = await run(['agent', 'list', '--json']);
       } catch {
-        return { checked: 0, resumed: 0, errors: 0 };
+        return { checked: 0, resumed: 0, errors: 0, resumedSessions: [] };
       }
 
       const allAgents = Array.isArray(listRes?.agents) ? listRes.agents : [];
@@ -72,10 +73,11 @@ export function createAutoContinueRunner({
       let checked = 0;
       let resumed = 0;
       let errors = 0;
+      const resumedSessions = [];
 
       for (const item of candidates) {
         const turnKey = `${item.orcaSessionId}:${item.updatedAt}`;
-        if (sentTurns.has(turnKey)) continue;
+        if (!force && sentTurns.has(turnKey)) continue;
         checked += 1;
 
         let readRes;
@@ -91,6 +93,10 @@ export function createAutoContinueRunner({
           await run(['agent', 'send', item.orcaSessionId, CONTINUE_PROMPT, '--json']);
           remember(turnKey, now());
           resumed += 1;
+          resumedSessions.push({
+            id: item.orcaSessionId,
+            title: cleanText(item.title) || item.orcaSessionId.slice(0, 12),
+          });
           if (staggerMs > 0 && candidates.length > 1) {
             await new Promise((resolve) => setTimeout(resolve, staggerMs));
           }
@@ -101,8 +107,11 @@ export function createAutoContinueRunner({
 
       if (resumed > 0) {
         log(`已在${reason}后自动继续 ${resumed} 个因额度/限流暂停的 ${agent} 会话。`);
+        try {
+          onResumed?.({ reason, resumed, sessions: resumedSessions });
+        } catch { /* Non-fatal. */ }
       }
-      return { checked, resumed, errors };
+      return { checked, resumed, errors, resumedSessions };
     })().finally(() => {
       running = null;
     });

@@ -142,6 +142,20 @@ export function createCodexController(orca, {
     run,
     now,
     log: (msg) => orca.log(msg),
+    onResumed: ({ reason, resumed, sessions }) => {
+      const titles = sessions.slice(0, 3).map((s) => s.title).join('、');
+      const more = sessions.length > 3 ? ` 等 ${resumed} 个` : '';
+      historyStore.append({
+        kind: 'auto_continue',
+        fromId: null,
+        fromEmail: null,
+        toId: null,
+        toEmail: null,
+        reason: `${reason} · 续跑 ${resumed} 个限流会话（${titles}${more}）`,
+        success: true,
+      });
+      publish();
+    },
   });
 
   const safety = createSafetyTracker({
@@ -229,9 +243,14 @@ export function createCodexController(orca, {
       apiFallback: saved?.apiFallback === true,
       autoFallbackActive,
       autoRedeemExpiringCredit: saved?.autoRedeemExpiringCredit === true,
+      preferCreditBeforeApi: saved?.preferCreditBeforeApi === true,
+      creditMaxDaysBeforeApi: Number.isFinite(Number(saved?.creditMaxDaysBeforeApi))
+        ? Math.max(0, Math.min(365, Math.round(Number(saved.creditMaxDaysBeforeApi))))
+        : 7,
       fiveHourLow: clampThreshold(saved?.fiveHourLow, FIVE_HOUR_THRESHOLD),
       weeklyLow: clampThreshold(saved?.weeklyLow, WEEKLY_THRESHOLD),
       autoContinue: saved?.autoContinue === true,
+      apiFallbackStats: normalizeApiStats(saved?.apiFallbackStats, originStillActive, now()),
       fallbackOrigin: originStillActive ? origin : null,
       excludedKeys: sanitizeExcluded(saved?.excludedKeys),
     };
@@ -340,18 +359,51 @@ export function createCodexController(orca, {
     return { mode: 'account', activeFallbackKind: null, providerLabel: 'ChatGPT OAuth', error: null };
   }
 
+  function normalizeApiStats(rawStats, inApiMode, at) {
+    let totalMs = Number.isFinite(rawStats?.totalMs) && rawStats.totalMs >= 0 ? rawStats.totalMs : 0;
+    let sessionStartedAt = Number.isFinite(rawStats?.sessionStartedAt) ? rawStats.sessionStartedAt : null;
+    let entries = Number.isFinite(rawStats?.entries) && rawStats.entries >= 0 ? Math.floor(rawStats.entries) : 0;
+    if (inApiMode && sessionStartedAt === null) {
+      sessionStartedAt = at;
+      entries += 1;
+    } else if (!inApiMode && sessionStartedAt !== null) {
+      totalMs += Math.max(0, at - sessionStartedAt);
+      sessionStartedAt = null;
+    }
+    return { totalMs, sessionStartedAt, entries };
+  }
+
   function syncConfigState() {
     configState = readCodexConfigState(codexConfigPath);
-    if (prefs.fallbackOrigin && !configState.error && !isOriginStillActive(prefs.fallbackOrigin, configState)) {
-      if (prefs.fallbackOrigin.kind === 'openai-relay') void relay.stop();
-      void savePrefs({ ...prefs, autoFallbackActive: false, fallbackOrigin: null });
+    let nextPrefs = prefs;
+    let dirty = false;
+    if (nextPrefs.fallbackOrigin && !configState.error && !isOriginStillActive(nextPrefs.fallbackOrigin, configState)) {
+      if (nextPrefs.fallbackOrigin.kind === 'openai-relay') void relay.stop();
+      nextPrefs = { ...nextPrefs, autoFallbackActive: false, fallbackOrigin: null };
+      dirty = true;
     } else if (
-      prefs.autoFallbackActive &&
-      prefs.fallbackMode === 'system-default-api' &&
+      nextPrefs.autoFallbackActive &&
+      nextPrefs.fallbackMode === 'system-default-api' &&
       raw && !raw.runningOnSystemApiKey
     ) {
-      void savePrefs({ ...prefs, autoFallbackActive: false });
+      nextPrefs = { ...nextPrefs, autoFallbackActive: false };
+      dirty = true;
     }
+    const inApiNow =
+      isOriginStillActive(nextPrefs.fallbackOrigin, configState) ||
+      Boolean(configState.modelProvider && configState.modelProvider !== 'openai') ||
+      Boolean(configState.openaiBaseUrl && configState.currentAuthMode === 'apikey') ||
+      Boolean(raw?.runningOnSystemApiKey);
+    const nextStats = normalizeApiStats(nextPrefs.apiFallbackStats, inApiNow, now());
+    if (
+      nextStats.totalMs !== nextPrefs.apiFallbackStats?.totalMs ||
+      nextStats.sessionStartedAt !== nextPrefs.apiFallbackStats?.sessionStartedAt ||
+      nextStats.entries !== nextPrefs.apiFallbackStats?.entries
+    ) {
+      nextPrefs = { ...nextPrefs, apiFallbackStats: nextStats };
+      dirty = true;
+    }
+    if (dirty) void savePrefs(nextPrefs);
     return configState;
   }
 
@@ -550,8 +602,22 @@ export function createCodexController(orca, {
       apiFallback: prefs.apiFallback,
       autoFallbackActive,
       autoRedeemExpiringCredit: prefs.autoRedeemExpiringCredit,
+      preferCreditBeforeApi: prefs.preferCreditBeforeApi,
+      creditMaxDaysBeforeApi: prefs.creditMaxDaysBeforeApi,
       autoContinue: prefs.autoContinue,
       autoRedeemWindowMinutes: Math.round(AUTO_REDEEM_WINDOW_MS / 60_000),
+      apiFallbackStats: (() => {
+        const stats = prefs.apiFallbackStats ?? { totalMs: 0, sessionStartedAt: null, entries: 0 };
+        const activeMs = providerStatus.mode === 'api' && Number.isFinite(stats.sessionStartedAt)
+          ? Math.max(0, at - stats.sessionStartedAt)
+          : 0;
+        return {
+          totalMs: (stats.totalMs || 0) + activeMs,
+          activeMs,
+          sessionStartedAt: providerStatus.mode === 'api' ? stats.sessionStartedAt : null,
+          entries: stats.entries || 0,
+        };
+      })(),
       providerMode: providerStatus.mode,
       activeFallbackKind: providerStatus.activeFallbackKind,
       providerLabel: providerStatus.providerLabel,
@@ -564,6 +630,12 @@ export function createCodexController(orca, {
       identityUnavailable: raw?.identityUnavailable === true,
       wslCount: raw?.wslCount ?? 0,
       unswitchableCount,
+      unsyncedCockpitCount: prefs.source === 'cockpit'
+        ? accounts.filter((account) => {
+            const rawEntry = raw?.accounts.find((item) => item.id === account.id);
+            return rawEntry?.unswitchableReason === 'not_in_orca';
+          }).length
+        : 0,
       diagnostics: buildDiagnostics(providerStatus, ranked),
       lastSwitchNotice: lastSwitchNotice
         ? { id: lastSwitchNotice.id, text: prefs.masked ? (lastSwitchNotice.maskedText ?? lastSwitchNotice.text) : lastSwitchNotice.text }
@@ -901,7 +973,12 @@ export function createCodexController(orca, {
             committed = parseCodexOrcaSnapshot(await run(LIST_ALL)).rawActiveHostId === null;
           } catch { /* Treat unreadable state as uncommitted for rollback safety. */ }
           if (committed) {
-            await savePrefs({ ...prefs, autoFallbackActive: automatically, fallbackOrigin: origin });
+            await savePrefs({
+        ...prefs,
+        autoFallbackActive: automatically,
+        fallbackOrigin: origin,
+        apiFallbackStats: normalizeApiStats(prefs.apiFallbackStats, true, now()),
+      });
             await readAccounts(false, false);
           } else {
             try {
@@ -916,7 +993,12 @@ export function createCodexController(orca, {
         }
       }
 
-      await savePrefs({ ...prefs, autoFallbackActive: automatically, fallbackOrigin: origin });
+      await savePrefs({
+        ...prefs,
+        autoFallbackActive: automatically,
+        fallbackOrigin: origin,
+        apiFallbackStats: normalizeApiStats(prefs.apiFallbackStats, true, now()),
+      });
       if (switchedHome) await readAccounts(false, false);
       const modelNote = origin.appliedModel ? `（模型：${origin.appliedModel}）` : '';
       const targetName = isRelay ? formatHostLabel(origin.targetBaseUrl || origin.appliedBaseUrl) : origin.appliedProvider;
@@ -1096,7 +1178,12 @@ export function createCodexController(orca, {
     }
 
     if (isRelayOrigin) await relay.stop();
-    await savePrefs({ ...prefs, autoFallbackActive: false, fallbackOrigin: null });
+    await savePrefs({
+      ...prefs,
+      autoFallbackActive: false,
+      fallbackOrigin: null,
+      apiFallbackStats: normalizeApiStats(prefs.apiFallbackStats, false, now()),
+    });
     const targetAccount = recoveryTarget ?? best ?? raw?.accounts?.find((item) => item.id === raw?.activeAccountId) ?? null;
     const idx = targetAccount ? Math.max(0, raw.accounts.findIndex((item) => item.id === targetAccount.id)) : 0;
     historyStore.append({
@@ -1289,7 +1376,44 @@ export function createCodexController(orca, {
       if (target) {
         await select(target.id, true, { reason: describeAutoReason(ranked, target) });
       } else if (prefs.apiFallback && prefs.fallbackMode !== 'off' && ranked.allLow && isFallbackReady()) {
-        await switchToApiMode(true);
+        let redeemedBeforeApi = false;
+        if (prefs.preferCreditBeforeApi) {
+          const maxDaysMs = prefs.creditMaxDaysBeforeApi > 0 ? prefs.creditMaxDaysBeforeApi * 86_400_000 : Infinity;
+          const creditCandidates = ranked.accounts
+            .filter((acc) => {
+              if (!acc.switchable || acc.excluded) return false;
+              const rawAcc = raw.accounts.find((r) => r.id === acc.id);
+              const credits = rawAcc?.resetCredits;
+              if (!credits || !(credits.availableCount > 0)) return false;
+              if (Number.isFinite(maxDaysMs)) {
+                if (!Number.isFinite(credits.nextExpiresAt)) return false;
+                if (credits.nextExpiresAt - at > maxDaysMs) return false;
+              }
+              return true;
+            })
+            .map((acc) => {
+              const rawAcc = raw.accounts.find((r) => r.id === acc.id);
+              return { rawAcc, expiresAt: rawAcc?.resetCredits?.nextExpiresAt ?? Infinity };
+            })
+            .sort((a, b) => a.expiresAt - b.expiresAt);
+
+          if (creditCandidates.length > 0) {
+            const chosen = creditCandidates[0].rawAcc;
+            const res = await executeRedeemResetCredit(chosen, {
+              automatically: true,
+              reason: '全低切 API 前优先消耗重置券回血',
+            });
+            if (res?.success && !disposed) {
+              redeemedBeforeApi = true;
+              if (raw?.activeAccountId !== chosen.id && chosen.switchable) {
+                await select(chosen.id, true, { reason: '已兑换重置券回血，切至该账号跳过 API 保底' });
+              }
+            }
+          }
+        }
+        if (!redeemedBeforeApi && !disposed) {
+          await switchToApiMode(true);
+        }
       }
     }).then(snapshot);
   }
@@ -1405,8 +1529,23 @@ export function createCodexController(orca, {
     if (typeof input?.autoRedeemExpiringCredit === 'boolean') {
       next.autoRedeemExpiringCredit = input.autoRedeemExpiringCredit;
     }
+    if (typeof input?.preferCreditBeforeApi === 'boolean') {
+      next.preferCreditBeforeApi = input.preferCreditBeforeApi;
+    }
+    if (input?.creditMaxDaysBeforeApi !== undefined) {
+      const days = Math.round(Number(input.creditMaxDaysBeforeApi));
+      if (Number.isFinite(days)) next.creditMaxDaysBeforeApi = Math.max(0, Math.min(365, days));
+    }
     if (typeof input?.autoContinue === 'boolean') {
       next.autoContinue = input.autoContinue;
+    }
+    if (input?.resetApiStats === true) {
+      const inApi = resolveProviderStatus().mode === 'api';
+      next.apiFallbackStats = {
+        totalMs: 0,
+        sessionStartedAt: inApi ? now() : null,
+        entries: inApi ? 1 : 0,
+      };
     }
     const thresholdChanged = input?.fiveHourLow !== undefined || input?.weeklyLow !== undefined;
     if (input?.fiveHourLow !== undefined) next.fiveHourLow = clampThreshold(input.fiveHourLow, next.fiveHourLow);
@@ -1543,12 +1682,27 @@ export function createCodexController(orca, {
     });
   }
 
+  async function resumePausedChats() {
+    await ready;
+    if (disposed) return refusal('插件已停止。');
+    const res = await autoContinuer.trigger({ reason: '手动续跑', force: true });
+    const message = res.resumed > 0
+      ? `已续跑 ${res.resumed} 个因额度/限流暂停的 Codex 会话。`
+      : res.checked > 0
+        ? `已检查 ${res.checked} 个近期空闲会话，未发现因限流暂停的 Codex 聊天。`
+        : '近期 30 分钟内未发现空闲的 Codex 聊天。';
+    lastSwitchNotice = { id: ++noticeSeq, text: message };
+    publish();
+    return { success: true, ...res, message };
+  }
+
   return {
     read: async () => { await ready; syncConfigState(); return snapshot(); },
     refresh,
     manualSelect,
     manualSetProvider,
     autoFallbackNow,
+    resumePausedChats,
     previewCockpitSync,
     syncFromCockpit,
     manualRedeemResetCredit,

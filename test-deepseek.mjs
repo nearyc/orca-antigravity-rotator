@@ -310,3 +310,84 @@ test('worker supports switching sourceProfile template (e.g. acp -> others) with
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test('DeepSeek model CRUD, probe, scoped sync diff, quick settings, and snapshot rollback', async () => {
+  const root = await createTempProfiles();
+  const orca = makeMockOrca();
+  const calls = [];
+  const mockFetch = async (url, init) => {
+    calls.push({ url, method: init.method, body: JSON.parse(init.body) });
+    if (calls.length === 1) {
+      return { ok: true, status: 200, async text() { return '{}'; } };
+    }
+    return { ok: false, status: 404, async text() { return JSON.stringify({ error: { message: 'model not found' } }); } };
+  };
+
+  const worker = createWorker(orca, {
+    run: async () => JSON.stringify({ accounts: [], activeAccount: null }),
+    enableCodex: false,
+    enableControlServer: false,
+    dshProfilesDir: root,
+    env: { ANTHROPIC_API_KEY: 'test-key-redacted' },
+    dshFetch: mockFetch,
+  });
+
+  try {
+    await orca.handlers.get('deepseek.read')();
+
+    // #1 Add & Edit model
+    const afterAdd = await orca.handlers.get('deepseek.saveModel')({
+      providerId: 'q1',
+      model: { id: 'gpt-6.4-nova', name: 'GPT 6.4 Nova', contextWindow: 1000000, reasoningEfforts: 'low, high', input: ['text', 'image'] },
+    });
+    assert.equal(afterAdd.enabledCount, 4);
+    assert.ok(afterAdd.snapshots.length >= 1);
+
+    // #1 Probe model (200 OK & 404 fail)
+    const probedOk = await orca.handlers.get('deepseek.probeModel')({ providerId: 'q1', modelId: 'gpt-6.4-nova' });
+    assert.equal(probedOk.probeResults['q1/gpt-6.4-nova'].ok, true);
+    assert.equal(calls[0].url, 'https://chat-test.q1.com/v1/responses');
+    assert.equal(calls[0].body.model, 'gpt-6.4-nova');
+
+    const probedFail = await orca.handlers.get('deepseek.probeModel')({ providerId: 'q1', modelId: 'gpt-6.4-nova' });
+    assert.equal(probedFail.probeResults['q1/gpt-6.4-nova'].ok, false);
+    assert.match(probedFail.probeResults['q1/gpt-6.4-nova'].detail, /model not found/);
+
+    // #3 Quick settings
+    const afterQuick = await orca.handlers.get('deepseek.updateQuickSettings')({
+      agentTeamEnabled: true,
+      agentTeamMaxTasks: 128,
+      permissionPreset: 'workspace-write',
+    });
+    assert.equal(afterQuick.quickSettings.agentTeamEnabled, true);
+    assert.equal(afterQuick.quickSettings.agentTeamMaxTasks, 128);
+    assert.equal(afterQuick.quickSettings.permissionPreset, 'workspace-write');
+
+    // #2 Scoped sync preview & execute (models only, skip plugins and otherPatches)
+    const previewModelsOnly = await orca.handlers.get('deepseek.previewSync')({
+      scopes: { models: true, defaultModel: false, otherPatches: false, plugins: false, extraFiles: false },
+    });
+    const desktopPreview = previewModelsOnly.targets.find((t) => t.name === 'desktop');
+    assert.ok(desktopPreview.diff.addedModels.includes('q1/gpt-6.4-nova'));
+    assert.equal(desktopPreview.pkgChanged, false);
+
+    await orca.handlers.get('deepseek.syncAll')({
+      installDeps: false,
+      scopes: { models: true, defaultModel: false, otherPatches: false, plugins: false, extraFiles: false },
+    });
+    const desktopPatchAfter = parseCordisPatchYaml(await fs.readFile(path.join(root, 'desktop', 'cordis.patch.yml'), 'utf8'));
+    assert.ok(!desktopPatchAfter.entries.some((e) => e.id === 'agent-team'));
+    const desktopPkgAfter = JSON.parse(await fs.readFile(path.join(root, 'desktop', 'package.json'), 'utf8'));
+    assert.deepEqual(desktopPkgAfter.dependencies, {});
+
+    // #4 Snapshot rollback restores pre-add state
+    const current = await orca.handlers.get('deepseek.read')();
+    const earliestSnap = current.snapshots[current.snapshots.length - 1];
+    const restored = await orca.handlers.get('deepseek.restoreSnapshot')({ snapshotId: earliestSnap.id });
+    assert.equal(restored.enabledCount, 3);
+    assert.equal(restored.quickSettings.agentTeamEnabled, false);
+  } finally {
+    worker.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

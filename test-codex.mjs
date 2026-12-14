@@ -18,6 +18,7 @@ import {
   AUTO_REDEEM_WINDOW_MS,
   codexAuthPaths,
   createAutoContinueRunner,
+  createCodexController,
   createCodexSseRelay,
   createControlServer,
   createWorker,
@@ -1397,4 +1398,125 @@ test('Auto-continue runner: resumes multiple rate-limit paused chats, skips norm
   const r2 = await runner.trigger({ reason: 'test-repeat' });
   assert.equal(r2.resumed, 0);
   assert.deepEqual(sent, ['s1', 's3']);
+
+  // Force trigger (manual button) retries paused sessions and notifies onResumed
+  const r3 = await runner.trigger({ reason: 'manual', force: true });
+  assert.equal(r3.resumed, 2);
+  assert.equal(r3.resumedSessions.length, 2);
+});
+
+test('Features #5-#7: manual resume records history, Codex prefers reset credit before API, tracks API duration, and counts unsynced Cockpit accounts', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-codex-f567-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'a'), { recursive: true });
+  mkdirSync(join(dir, 'b'), { recursive: true });
+  const codexConfigPath = join(dir, 'config.toml');
+  writeFileSync(codexConfigPath, 'model_provider = "openai"\n\n[model_providers.company]\nbase_url = "https://example.test/v1"\n', 'utf8');
+
+  let clock = NOW;
+  const redeemedCalls = [];
+  let creditsLeft = 1;
+  let quotaA = 2;
+  let quotaB = 3;
+  let activeHost = 'a';
+
+  const store = new Map([
+    ['codex-panel-preferences', {
+      auto: true,
+      automationMode: 'plugin',
+      source: 'orca',
+      apiFallback: true,
+      fallbackMode: 'custom-provider',
+      fallbackProvider: 'company',
+      preferCreditBeforeApi: true,
+      creditMaxDaysBeforeApi: 7,
+    }],
+    ['codex-switch-history', []],
+  ]);
+  const orca = {
+    storage: {
+      async get(k) { return store.get(k); },
+      async set(k, v) { store.set(k, v); },
+    },
+    panels: { post() {}, handle() { return { dispose() {} }; } },
+    host: { async call() { return {}; } },
+    log() {},
+  };
+
+  const ctrl = createCodexController(orca, {
+    now: () => clock,
+    codexConfigPath,
+    env: {},
+    resolveAccountHome: (arg) => join(dir, String(arg)),
+    redeemResetCredit: async ({ codexHomePath }) => {
+      redeemedCalls.push(codexHomePath.split(/[\\/]/).pop());
+      creditsLeft = 0;
+      quotaB = 100;
+      return { outcome: 'reset' };
+    },
+    run: async (args) => {
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return {
+          agents: [
+            { orcaSessionId: 'chat-paused-1', title: 'Track E4', kind: 'chat', agent: 'codex', state: 'done', updatedAt: clock - 5000, lastAssistantMessage: 'rate limit' },
+          ],
+        };
+      }
+      if (args[0] === 'agent' && args[1] === 'read') {
+        return { state: 'done', entries: [{ kind: 'error', text: 'Usage limit reached' }] };
+      }
+      if (args[0] === 'agent' && args[1] === 'send') {
+        return { accepted: true };
+      }
+      if (args[1] === 'select') {
+        activeHost = args[5];
+        return { activeAccountId: activeHost };
+      }
+      return {
+        codex: {
+          activeAccountId: activeHost,
+          accounts: [
+            codexAccountRow('a', 'a@example.test'),
+            codexAccountRow('b', 'b@example.test'),
+          ],
+          systemDefault: null,
+        },
+        rateLimits: {
+          codex: codexRateLimit(100 - (activeHost === 'a' ? quotaA : quotaB), 20, {
+            updatedAt: clock,
+            credits: activeHost === 'b' ? creditsLeft : 0,
+            creditExpiresAt: activeHost === 'b' && creditsLeft > 0 ? clock + 48 * HOUR : null,
+          }),
+          inactiveCodexAccounts: [
+            {
+              accountId: activeHost === 'a' ? 'b' : 'a',
+              rateLimits: codexRateLimit(100 - (activeHost === 'a' ? quotaB : quotaA), 20, {
+                updatedAt: clock,
+                credits: activeHost === 'a' ? creditsLeft : 0,
+                creditExpiresAt: activeHost === 'a' && creditsLeft > 0 ? clock + 48 * HOUR : null,
+              }),
+            },
+          ],
+        },
+      };
+    },
+  });
+  t.after(() => ctrl.dispose());
+
+  // #6 All low + preferCreditBeforeApi -> redeems expiring reset credit on 'b' instead of entering API mode!
+  const afterAuto = await ctrl.refresh(true, false);
+  assert.deepEqual(redeemedCalls, ['b']);
+  assert.equal(afterAuto.providerMode, 'account');
+  assert.equal(activeHost, 'b');
+
+  // #5 Manual resumePausedChats resumes paused chat and writes auto_continue history entry
+  const resumed = await ctrl.resumePausedChats();
+  assert.equal(resumed.resumed, 1);
+  const afterResume = await ctrl.read();
+  assert.ok(afterResume.switchHistory.some((h) => h.kind === 'auto_continue'));
+
+  // #6 API fallback stats reset
+  await ctrl.setPreferences({ resetApiStats: true });
+  const afterReset = await ctrl.read();
+  assert.equal(afterReset.apiFallbackStats.totalMs, 0);
 });

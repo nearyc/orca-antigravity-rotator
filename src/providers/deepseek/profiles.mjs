@@ -23,10 +23,32 @@ export const SYNC_SKIP_FILES = new Set([
   'node_modules',
   '.plugin-manager',
 ]);
+export const DEFAULT_SYNC_SCOPES = Object.freeze({
+  models: true,
+  defaultModel: true,
+  otherPatches: true,
+  plugins: true,
+  extraFiles: true,
+});
+export const PERMISSION_PRESETS = Object.freeze({
+  'read-only': { sandbox: 'read-only', approval: 'ask' },
+  'workspace-write': { sandbox: 'workspace-write', approval: 'ask' },
+  'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
+});
 
 export function defaultDshProfilesDir(env = process.env, homeDir = os.homedir()) {
   if (env?.DSH_PROFILES_DIR) return path.resolve(env.DSH_PROFILES_DIR);
   return path.join(homeDir, '.dsh', 'profiles');
+}
+
+export function normalizeSyncScopes(scopes) {
+  return {
+    models: scopes?.models !== false,
+    defaultModel: scopes?.defaultModel !== false,
+    otherPatches: scopes?.otherPatches !== false,
+    plugins: scopes?.plugins !== false,
+    extraFiles: scopes?.extraFiles !== false,
+  };
 }
 
 // --- Lightweight YAML parser/serializer for cordis.patch.yml ---
@@ -310,7 +332,7 @@ export function serializeCordisPatchYaml({ headerComments = [], entries = [] }) 
 
 async function writeFileAtomic(filePath, content) {
   const dir = path.dirname(filePath);
-  const tmpPath = path.join(dir, `.${path.basename(filePath)}.tmp-${process.pid}-${Date.now()}`);
+  const tmpPath = path.join(dir, `.${path.basename(filePath)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`);
   await fs.writeFile(tmpPath, content, 'utf8');
   await fs.rename(tmpPath, filePath);
 }
@@ -354,17 +376,24 @@ export async function listDshProfiles(profilesDir) {
   return names;
 }
 
-// --- Sync planning (sourceProfile -> other profiles) ---
+// --- Sync planning & Diff (sourceProfile -> other profiles) ---
 
-export function mergeCordisPatchEntries(sourceEntries, targetEntries) {
+function isPatchInScope(id, scopes) {
+  if (id === 'llm-pi-ai' || id === 'llm-deepseek') return scopes.models;
+  if (id === 'agent-default-model') return scopes.defaultModel;
+  return scopes.otherPatches;
+}
+
+export function mergeCordisPatchEntries(sourceEntries, targetEntries, scopesInput = DEFAULT_SYNC_SCOPES) {
+  const scopes = normalizeSyncScopes(scopesInput);
   const targetIds = new Set(targetEntries.map((e) => e?.id).filter(Boolean));
   const sourceById = new Map();
   for (const entry of sourceEntries) {
-    if (entry && typeof entry === 'object' && entry.id) {
+    if (entry && typeof entry === 'object' && entry.id && isPatchInScope(entry.id, scopes)) {
       sourceById.set(entry.id, cloneJson(entry));
     }
   }
-  const defaultEntry = sourceById.get('agent-default-model');
+  const defaultEntry = scopes.defaultModel ? sourceById.get('agent-default-model') : null;
   const defaultProvider = defaultEntry?.config?.provider;
   const defaultModel = defaultEntry?.config?.model;
 
@@ -389,8 +418,7 @@ export function mergeCordisPatchEntries(sourceEntries, targetEntries) {
   }
 
   for (const entry of sourceEntries) {
-    if (entry && typeof entry === 'object' && entry.id && !seenIds.has(entry.id)) {
-      // Do not propagate acp-only entry to non-acp profiles that didn't have it.
+    if (entry && typeof entry === 'object' && entry.id && sourceById.has(entry.id) && !seenIds.has(entry.id)) {
       if (entry.id === 'acp' && !targetIds.has('acp')) continue;
       result.push(cloneJson(entry));
       seenIds.add(entry.id);
@@ -398,6 +426,58 @@ export function mergeCordisPatchEntries(sourceEntries, targetEntries) {
   }
 
   return result;
+}
+
+function indexModels(entries) {
+  const map = new Map();
+  const piAi = entries.find((e) => e?.id === 'llm-pi-ai');
+  const providers = piAi?.config?.providers ?? {};
+  for (const [pid, cfg] of Object.entries(providers)) {
+    const models = Array.isArray(cfg?.models) ? cfg.models : [];
+    for (const m of models) {
+      if (m?.id) map.set(`${pid}/${m.id}`, m);
+    }
+  }
+  return map;
+}
+
+function computePatchDiff(targetEntries, mergedEntries) {
+  const oldModels = indexModels(targetEntries);
+  const newModels = indexModels(mergedEntries);
+  const addedModels = [];
+  const removedModels = [];
+  const updatedModels = [];
+
+  for (const [key, m] of newModels.entries()) {
+    if (!oldModels.has(key)) addedModels.push(key);
+    else if (!deepEqual(oldModels.get(key), m)) updatedModels.push(key);
+  }
+  for (const key of oldModels.keys()) {
+    if (!newModels.has(key)) removedModels.push(key);
+  }
+
+  const oldDef = targetEntries.find((e) => e?.id === 'agent-default-model')?.config;
+  const newDef = mergedEntries.find((e) => e?.id === 'agent-default-model')?.config;
+  const oldDefStr = oldDef?.provider && oldDef?.model ? `${oldDef.provider}/${oldDef.model}` : null;
+  const newDefStr = newDef?.provider && newDef?.model ? `${newDef.provider}/${newDef.model}` : null;
+  const defaultModelChange = oldDefStr !== newDefStr || oldDef?.reasoningEffort !== newDef?.reasoningEffort
+    ? { from: oldDefStr || '未设置', to: newDefStr || '未设置' }
+    : null;
+
+  const oldById = new Map(targetEntries.filter((e) => e?.id).map((e) => [e.id, e]));
+  const changedPatchIds = [];
+  for (const entry of mergedEntries) {
+    if (!entry?.id || entry.id === 'llm-pi-ai' || entry.id === 'agent-default-model') continue;
+    if (!deepEqual(oldById.get(entry.id), entry)) changedPatchIds.push(entry.id);
+  }
+
+  return {
+    addedModels,
+    removedModels,
+    updatedModels,
+    defaultModelChange,
+    changedPatchIds,
+  };
 }
 
 export function mergeProfilePackageJson(sourcePkg, targetPkg) {
@@ -426,6 +506,18 @@ export function mergeProfilePackageJson(sourcePkg, targetPkg) {
   return next;
 }
 
+function computePkgDiff(targetPkg, mergedPkg) {
+  if (!targetPkg || !mergedPkg) return { addedPlugins: [], updatedDeps: [] };
+  const oldBundles = new Set(Array.isArray(targetPkg?.dsh?.profile?.bundles) ? targetPkg.dsh.profile.bundles : []);
+  const newBundles = Array.isArray(mergedPkg?.dsh?.profile?.bundles) ? mergedPkg.dsh.profile.bundles : [];
+  const addedPlugins = newBundles.filter((b) => !oldBundles.has(b));
+
+  const oldDeps = targetPkg?.dependencies ?? {};
+  const newDeps = mergedPkg?.dependencies ?? {};
+  const updatedDeps = Object.keys(newDeps).filter((k) => oldDeps[k] !== newDeps[k]);
+  return { addedPlugins, updatedDeps };
+}
+
 async function listExtraFiles(dir, prefix = '') {
   const items = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
   const files = [];
@@ -445,7 +537,9 @@ async function listExtraFiles(dir, prefix = '') {
 export async function planDshSync({
   profilesDir = defaultDshProfilesDir(),
   sourceProfile = DEFAULT_SOURCE_PROFILE,
+  scopes: scopesInput = DEFAULT_SYNC_SCOPES,
 } = {}) {
+  const scopes = normalizeSyncScopes(scopesInput);
   const allProfiles = await listDshProfiles(profilesDir);
   const activeSource = allProfiles.includes(sourceProfile)
     ? sourceProfile
@@ -460,7 +554,7 @@ export async function planDshSync({
   const sourcePatchRaw = await readTextSafe(path.join(sourceDir, 'cordis.patch.yml'));
   const sourceParsed = parseCordisPatchYaml(sourcePatchRaw ?? '[]');
   const sourcePkg = await readJsonSafe(path.join(sourceDir, 'package.json'));
-  const extraFiles = await listExtraFiles(sourceDir);
+  const extraFiles = scopes.extraFiles ? await listExtraFiles(sourceDir) : [];
 
   const targets = [];
   for (const name of allProfiles) {
@@ -468,12 +562,14 @@ export async function planDshSync({
     const dir = path.join(profilesDir, name);
     const targetPatchRaw = await readTextSafe(path.join(dir, 'cordis.patch.yml'));
     const targetParsed = parseCordisPatchYaml(targetPatchRaw ?? '[]');
-    const mergedEntries = mergeCordisPatchEntries(sourceParsed.entries, targetParsed.entries);
+    const mergedEntries = mergeCordisPatchEntries(sourceParsed.entries, targetParsed.entries, scopes);
     const patchChanged = !deepEqual(targetParsed.entries, mergedEntries);
+    const patchDiff = computePatchDiff(targetParsed.entries, mergedEntries);
 
     const targetPkg = await readJsonSafe(path.join(dir, 'package.json'));
-    const mergedPkg = targetPkg ? mergeProfilePackageJson(sourcePkg, targetPkg) : null;
-    const pkgChanged = Boolean(targetPkg && !deepEqual(targetPkg, mergedPkg));
+    const mergedPkg = scopes.plugins && targetPkg ? mergeProfilePackageJson(sourcePkg, targetPkg) : targetPkg;
+    const pkgChanged = Boolean(scopes.plugins && targetPkg && !deepEqual(targetPkg, mergedPkg));
+    const pkgDiff = computePkgDiff(targetPkg, mergedPkg);
 
     const changedExtraFiles = [];
     for (const rel of extraFiles) {
@@ -489,6 +585,11 @@ export async function planDshSync({
       pkgChanged,
       extraChangedCount: changedExtraFiles.length,
       changedExtraFiles,
+      diff: {
+        ...patchDiff,
+        ...pkgDiff,
+        changedExtraFiles,
+      },
       inSync: !patchChanged && !pkgChanged && changedExtraFiles.length === 0,
       headerComments: targetParsed.headerComments.length ? targetParsed.headerComments : sourceParsed.headerComments,
       mergedEntries,
@@ -500,6 +601,7 @@ export async function planDshSync({
     profilesDir,
     profiles: allProfiles,
     sourceProfile: activeSource,
+    scopes,
     targets,
   };
 }
@@ -507,10 +609,11 @@ export async function planDshSync({
 export async function executeDshSync({
   profilesDir = defaultDshProfilesDir(),
   sourceProfile = DEFAULT_SOURCE_PROFILE,
+  scopes = DEFAULT_SYNC_SCOPES,
   installDeps = true,
   runCmd = execFileAsync,
 } = {}) {
-  const plan = await planDshSync({ profilesDir, sourceProfile });
+  const plan = await planDshSync({ profilesDir, sourceProfile, scopes });
   const results = [];
 
   for (const target of plan.targets) {
@@ -560,16 +663,158 @@ export async function executeDshSync({
 
   return {
     sourceProfile: plan.sourceProfile,
+    scopes: plan.scopes,
     results,
   };
 }
 
-// --- Read & Model Switch / Default Model ---
+// --- Snapshots (Backup & Rollback) ---
+
+export async function captureDshSnapshot({
+  profilesDir = defaultDshProfilesDir(),
+  reason = '配置变更前备份',
+  sourceProfile = DEFAULT_SOURCE_PROFILE,
+  profileNames = null,
+  now = Date.now,
+} = {}) {
+  const names = profileNames ?? (await listDshProfiles(profilesDir));
+  const files = {};
+  for (const name of names) {
+    const dir = path.join(profilesDir, name);
+    const patch = await readTextSafe(path.join(dir, 'cordis.patch.yml'));
+    const pkg = await readTextSafe(path.join(dir, 'package.json'));
+    if (patch !== null || pkg !== null) {
+      files[name] = { patch, pkg };
+    }
+  }
+  const at = now();
+  return {
+    id: `snap-${at}-${Math.random().toString(16).slice(2, 7)}`,
+    createdAt: at,
+    reason,
+    sourceProfile,
+    profiles: Object.keys(files),
+    files,
+  };
+}
+
+export async function restoreDshSnapshot({
+  profilesDir = defaultDshProfilesDir(),
+  snapshot,
+} = {}) {
+  if (!snapshot?.files || typeof snapshot.files !== 'object') {
+    throw new Error('快照数据无效，无法恢复。');
+  }
+  const restored = [];
+  for (const [name, content] of Object.entries(snapshot.files)) {
+    const dir = path.join(profilesDir, name);
+    await fs.mkdir(dir, { recursive: true });
+    if (typeof content?.patch === 'string') {
+      await writeFileAtomic(path.join(dir, 'cordis.patch.yml'), content.patch);
+    }
+    if (typeof content?.pkg === 'string') {
+      await writeFileAtomic(path.join(dir, 'package.json'), content.pkg);
+    }
+    restored.push(name);
+  }
+  return { restored };
+}
+
+// --- Quick Settings (agent-team, permission, reasoningEffort) ---
+
+function extractQuickSettings(entries, activeDefaultModelObj) {
+  const teamEntry = entries.find((e) => e?.id === 'agent-team');
+  const permEntry = entries.find((e) => e?.id === 'permission');
+  const defEntry = entries.find((e) => e?.id === 'agent-default-model');
+  const availableEfforts = activeDefaultModelObj?.reasoningEfforts && typeof activeDefaultModelObj.reasoningEfforts === 'object'
+    ? Object.keys(activeDefaultModelObj.reasoningEfforts)
+    : [];
+
+  return {
+    agentTeamEnabled: teamEntry?.config?.defaultEnabled === true,
+    agentTeamMaxTasks: Number.isFinite(Number(teamEntry?.config?.maxTasks))
+      ? Math.max(1, Math.round(Number(teamEntry.config.maxTasks)))
+      : 256,
+    permissionPreset: typeof permEntry?.config?.defaultPreset === 'string' ? permEntry.config.defaultPreset : '',
+    reasoningEffort: typeof defEntry?.config?.reasoningEffort === 'string' ? defEntry.config.reasoningEffort : '',
+    availableEfforts,
+  };
+}
+
+export async function updateDshQuickSettings({
+  profilesDir = defaultDshProfilesDir(),
+  sourceProfile = DEFAULT_SOURCE_PROFILE,
+  agentTeamEnabled = undefined,
+  agentTeamMaxTasks = undefined,
+  permissionPreset = undefined,
+  reasoningEffort = undefined,
+} = {}) {
+  const patchPath = path.join(profilesDir, sourceProfile, 'cordis.patch.yml');
+  const patchRaw = await readTextSafe(patchPath);
+  if (patchRaw === null) throw new Error(`未找到 ${patchPath}`);
+  const parsed = parseCordisPatchYaml(patchRaw);
+
+  if (typeof agentTeamEnabled === 'boolean' || agentTeamMaxTasks !== undefined) {
+    let teamEntry = parsed.entries.find((e) => e?.id === 'agent-team');
+    if (!teamEntry) {
+      teamEntry = {
+        id: 'agent-team',
+        name: '@deepseek-ai/dsh-agent-team',
+        config: {},
+      };
+      parsed.entries.push(teamEntry);
+    }
+    teamEntry.config = { ...(teamEntry.config ?? {}) };
+    if (typeof agentTeamEnabled === 'boolean') {
+      teamEntry.config.defaultEnabled = agentTeamEnabled;
+    }
+    if (agentTeamMaxTasks !== undefined) {
+      const n = Math.max(1, Math.min(4096, Math.round(Number(agentTeamMaxTasks) || 256)));
+      teamEntry.config.maxTasks = n;
+    } else if (teamEntry.config.maxTasks === undefined && teamEntry.config.defaultEnabled) {
+      teamEntry.config.maxTasks = 256;
+    }
+  }
+
+  if (typeof permissionPreset === 'string' && permissionPreset in PERMISSION_PRESETS) {
+    let permEntry = parsed.entries.find((e) => e?.id === 'permission');
+    if (!permEntry) {
+      permEntry = {
+        id: 'permission',
+        name: '@deepseek-ai/dsh-permission-presets',
+        config: {
+          presets: cloneJson(PERMISSION_PRESETS),
+          defaultPreset: permissionPreset,
+        },
+      };
+      parsed.entries.push(permEntry);
+    } else {
+      permEntry.config = {
+        ...(permEntry.config ?? {}),
+        presets: permEntry.config?.presets ?? cloneJson(PERMISSION_PRESETS),
+        defaultPreset: permissionPreset,
+      };
+    }
+  }
+
+  if (typeof reasoningEffort === 'string' && reasoningEffort.trim()) {
+    const defEntry = parsed.entries.find((e) => e?.id === 'agent-default-model');
+    if (defEntry?.config) {
+      defEntry.config = { ...defEntry.config, reasoningEffort: reasoningEffort.trim() };
+    }
+  }
+
+  await writeFileAtomic(patchPath, serializeCordisPatchYaml(parsed));
+  return { ok: true };
+}
+
+// --- Read, Model CRUD & Probe ---
 
 export async function readDshProfileSnapshot({
   profilesDir = defaultDshProfilesDir(),
   sourceProfile = DEFAULT_SOURCE_PROFILE,
   disabledModels = {},
+  env = process.env,
 } = {}) {
   const syncPlan = await planDshSync({ profilesDir, sourceProfile });
   const activeSource = syncPlan.sourceProfile;
@@ -590,6 +835,7 @@ export async function readDshProfileSnapshot({
   const providers = [];
   let enabledCount = 0;
   let totalCount = 0;
+  let activeDefaultModelObj = null;
 
   for (const [providerId, cfg] of Object.entries(rawProviders)) {
     const activeModels = Array.isArray(cfg?.models) ? cfg.models : [];
@@ -601,10 +847,12 @@ export async function readDshProfileSnapshot({
       if (!m?.id) continue;
       enabledCount += 1;
       totalCount += 1;
+      const isDefault = providerId === defaultProvider && m.id === defaultModel;
+      if (isDefault) activeDefaultModelObj = m;
       mergedModels.push({
         ...cloneJson(m),
         enabled: true,
-        isDefault: providerId === defaultProvider && m.id === defaultModel,
+        isDefault,
       });
     }
     for (const [disabledId, entry] of Object.entries(disabledMap)) {
@@ -619,11 +867,13 @@ export async function readDshProfileSnapshot({
       });
     }
 
+    const apiKeyEnv = cfg?.apiKeyEnv ?? '';
     providers.push({
       id: providerId,
       api: cfg?.api ?? '',
       baseURL: cfg?.baseURL ?? '',
-      apiKeyEnv: cfg?.apiKeyEnv ?? '',
+      apiKeyEnv,
+      apiKeyPresent: Boolean(apiKeyEnv && env?.[apiKeyEnv]),
       models: mergedModels,
     });
   }
@@ -631,6 +881,7 @@ export async function readDshProfileSnapshot({
   const pkg = await readJsonSafe(path.join(sourceDir, 'package.json'));
   const bundles = Array.isArray(pkg?.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles : [];
   const extensions = bundles.filter((b) => !HOST_BUNDLES.has(b));
+  const quickSettings = extractQuickSettings(parsed.entries, activeDefaultModelObj);
 
   return {
     profilesDir,
@@ -639,6 +890,7 @@ export async function readDshProfileSnapshot({
     defaultModel: defaultProvider && defaultModel
       ? { provider: defaultProvider, model: defaultModel, reasoningEffort: defaultEffort }
       : null,
+    quickSettings,
     providers,
     enabledCount,
     totalCount,
@@ -649,9 +901,243 @@ export async function readDshProfileSnapshot({
       patchChanged: t.patchChanged,
       pkgChanged: t.pkgChanged,
       extraChangedCount: t.extraChangedCount,
+      diff: t.diff,
     })),
     allInSync: syncPlan.targets.every((t) => t.inSync),
   };
+}
+
+function sanitizeModelPayload(input, fallback = {}) {
+  const id = String(input?.id ?? '').trim();
+  if (!id) throw new Error('API Model ID 不能为空。');
+  const name = String(input?.name ?? '').trim() || id;
+  const next = { ...cloneJson(fallback), id, name };
+
+  if (input?.contextWindow !== undefined && input.contextWindow !== '' && input.contextWindow !== null) {
+    const cw = Math.round(Number(input.contextWindow));
+    if (Number.isFinite(cw) && cw > 0) next.contextWindow = cw;
+    else delete next.contextWindow;
+  } else if (input?.contextWindow === '' || input?.contextWindow === null) {
+    delete next.contextWindow;
+  }
+
+  if (Array.isArray(input?.input) && input.input.length > 0) {
+    next.input = Array.from(new Set(input.input.map((x) => String(x).trim()).filter(Boolean)));
+  } else if (!Array.isArray(next.input) || next.input.length === 0) {
+    next.input = ['text', 'image'];
+  }
+
+  if (input?.reasoningEfforts !== undefined) {
+    const rawEfforts = Array.isArray(input.reasoningEfforts)
+      ? input.reasoningEfforts
+      : typeof input.reasoningEfforts === 'string'
+        ? input.reasoningEfforts.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean)
+        : input.reasoningEfforts && typeof input.reasoningEfforts === 'object'
+          ? Object.keys(input.reasoningEfforts)
+          : [];
+    if (rawEfforts.length > 0) {
+      const map = {};
+      for (const lvl of rawEfforts) map[lvl] = lvl;
+      next.reasoningEfforts = map;
+    } else {
+      delete next.reasoningEfforts;
+    }
+  }
+
+  return next;
+}
+
+export async function upsertDshModel({
+  profilesDir = defaultDshProfilesDir(),
+  sourceProfile = DEFAULT_SOURCE_PROFILE,
+  disabledModels = {},
+  providerId,
+  originalId = null,
+  model,
+} = {}) {
+  const patchPath = path.join(profilesDir, sourceProfile, 'cordis.patch.yml');
+  const patchRaw = await readTextSafe(patchPath);
+  if (patchRaw === null) throw new Error(`未找到 ${patchPath}`);
+
+  const parsed = parseCordisPatchYaml(patchRaw);
+  const piAiEntry = parsed.entries.find((e) => e?.id === 'llm-pi-ai');
+  const providerCfg = piAiEntry?.config?.providers?.[providerId];
+  if (!providerCfg) throw new Error(`未找到 Provider：${providerId}`);
+  if (!Array.isArray(providerCfg.models)) providerCfg.models = [];
+
+  const nextDisabled = cloneJson(disabledModels ?? {});
+  const targetId = String(model?.id ?? '').trim();
+  if (!targetId) throw new Error('API Model ID 不能为空。');
+
+  const isEditing = Boolean(originalId);
+  const activeIdx = isEditing ? providerCfg.models.findIndex((m) => m?.id === originalId) : -1;
+  const disabledEntry = isEditing ? nextDisabled?.[providerId]?.[originalId] : null;
+
+  const conflictActive = providerCfg.models.some((m, i) => m?.id === targetId && i !== activeIdx);
+  const conflictDisabled = Boolean(nextDisabled?.[providerId]?.[targetId] && targetId !== originalId);
+  if (conflictActive || conflictDisabled) {
+    throw new Error(`Provider ${providerId} 下已存在模型 ID：${targetId}`);
+  }
+
+  if (isEditing && activeIdx !== -1) {
+    const updated = sanitizeModelPayload(model, providerCfg.models[activeIdx]);
+    providerCfg.models[activeIdx] = updated;
+    const defEntry = parsed.entries.find((e) => e?.id === 'agent-default-model');
+    if (defEntry?.config?.provider === providerId && defEntry?.config?.model === originalId) {
+      defEntry.config.model = updated.id;
+    }
+    await writeFileAtomic(patchPath, serializeCordisPatchYaml(parsed));
+    return { disabledModels: nextDisabled, model: updated };
+  }
+
+  if (isEditing && disabledEntry) {
+    const base = disabledEntry?.model ?? disabledEntry;
+    const updated = sanitizeModelPayload(model, base);
+    delete nextDisabled[providerId][originalId];
+    nextDisabled[providerId][updated.id] = {
+      order: typeof disabledEntry?.order === 'number' ? disabledEntry.order : providerCfg.models.length,
+      model: updated,
+    };
+    return { disabledModels: nextDisabled, model: updated };
+  }
+
+  const created = sanitizeModelPayload(model);
+  providerCfg.models.push(created);
+  await writeFileAtomic(patchPath, serializeCordisPatchYaml(parsed));
+  return { disabledModels: nextDisabled, model: created };
+}
+
+export async function deleteDshModel({
+  profilesDir = defaultDshProfilesDir(),
+  sourceProfile = DEFAULT_SOURCE_PROFILE,
+  disabledModels = {},
+  providerId,
+  modelId,
+} = {}) {
+  const patchPath = path.join(profilesDir, sourceProfile, 'cordis.patch.yml');
+  const patchRaw = await readTextSafe(patchPath);
+  if (patchRaw === null) throw new Error(`未找到 ${patchPath}`);
+
+  const parsed = parseCordisPatchYaml(patchRaw);
+  const defEntry = parsed.entries.find((e) => e?.id === 'agent-default-model');
+  if (defEntry?.config?.provider === providerId && defEntry?.config?.model === modelId) {
+    throw new Error(`模型 ${modelId} 当前为默认模型，请先切换默认模型后再删除。`);
+  }
+
+  const piAiEntry = parsed.entries.find((e) => e?.id === 'llm-pi-ai');
+  const providerCfg = piAiEntry?.config?.providers?.[providerId];
+  const nextDisabled = cloneJson(disabledModels ?? {});
+  let touchedYaml = false;
+
+  if (Array.isArray(providerCfg?.models)) {
+    const idx = providerCfg.models.findIndex((m) => m?.id === modelId);
+    if (idx !== -1) {
+      providerCfg.models.splice(idx, 1);
+      touchedYaml = true;
+    }
+  }
+  if (nextDisabled?.[providerId]?.[modelId]) {
+    delete nextDisabled[providerId][modelId];
+    if (Object.keys(nextDisabled[providerId]).length === 0) delete nextDisabled[providerId];
+  }
+
+  if (touchedYaml) {
+    await writeFileAtomic(patchPath, serializeCordisPatchYaml(parsed));
+  }
+  return { disabledModels: nextDisabled };
+}
+
+export async function probeDshModel({
+  profilesDir = defaultDshProfilesDir(),
+  sourceProfile = DEFAULT_SOURCE_PROFILE,
+  providerId,
+  modelId,
+  env = process.env,
+  fetchFn = globalThis.fetch,
+  timeoutMs = 12_000,
+} = {}) {
+  const patchPath = path.join(profilesDir, sourceProfile, 'cordis.patch.yml');
+  const patchRaw = await readTextSafe(patchPath);
+  if (patchRaw === null) throw new Error(`未找到 ${patchPath}`);
+
+  const parsed = parseCordisPatchYaml(patchRaw);
+  const piAiEntry = parsed.entries.find((e) => e?.id === 'llm-pi-ai');
+  const providerCfg = piAiEntry?.config?.providers?.[providerId];
+  if (!providerCfg) throw new Error(`未找到 Provider：${providerId}`);
+
+  const apiKeyEnv = String(providerCfg.apiKeyEnv ?? '').trim();
+  const apiKey = apiKeyEnv ? String(env?.[apiKeyEnv] ?? '').trim() : '';
+  if (apiKeyEnv && !apiKey) {
+    return {
+      ok: false,
+      keyPresent: false,
+      apiKeyEnv,
+      status: 0,
+      latencyMs: 0,
+      detail: `环境变量 ${apiKeyEnv} 未设置`,
+    };
+  }
+
+  const baseURL = String(providerCfg.baseURL ?? '').replace(/\/+$/, '');
+  const api = String(providerCfg.api ?? 'openai-completions');
+  if (!baseURL) {
+    return { ok: false, keyPresent: Boolean(apiKey), apiKeyEnv, status: 0, latencyMs: 0, detail: '未配置 baseURL' };
+  }
+
+  let url;
+  const headers = { 'content-type': 'application/json' };
+  let body;
+
+  if (api === 'openai-responses') {
+    url = `${baseURL}/responses`;
+    if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+    body = { model: modelId, input: 'ping', max_output_tokens: 16 };
+  } else if (api === 'anthropic-messages') {
+    url = `${baseURL}/messages`;
+    if (apiKey) headers['x-api-key'] = apiKey;
+    headers['anthropic-version'] = '2023-06-01';
+    body = { model: modelId, max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] };
+  } else if (api === 'google-generative-ai') {
+    url = `${baseURL}/models/${encodeURIComponent(modelId)}:generateContent`;
+    if (apiKey) headers['x-goog-api-key'] = apiKey;
+    body = { contents: [{ parts: [{ text: 'ping' }] }], generationConfig: { maxOutputTokens: 1 } };
+  } else {
+    url = `${baseURL}/chat/completions`;
+    if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+    body = { model: modelId, max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] };
+  }
+
+  const startedAt = Date.now();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetchFn(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: ctrl.signal,
+    });
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    if (res.ok) {
+      return { ok: true, keyPresent: true, apiKeyEnv, status: res.status, latencyMs, detail: `连通正常 (${latencyMs}ms)` };
+    }
+    const rawText = await res.text().catch(() => '');
+    let errDetail = `HTTP ${res.status}`;
+    try {
+      const json = JSON.parse(rawText);
+      const msg = json?.error?.message || json?.message || json?.detail;
+      if (msg) errDetail = `HTTP ${res.status}: ${String(msg).slice(0, 120)}`;
+    } catch {
+      if (rawText) errDetail = `HTTP ${res.status}: ${rawText.slice(0, 120)}`;
+    }
+    return { ok: false, keyPresent: true, apiKeyEnv, status: res.status, latencyMs, detail: errDetail };
+  } catch (err) {
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    const detail = err?.name === 'AbortError' ? `请求超时 (>${timeoutMs}ms)` : (err?.message || String(err));
+    return { ok: false, keyPresent: true, apiKeyEnv, status: 0, latencyMs, detail };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function toggleDshModel({

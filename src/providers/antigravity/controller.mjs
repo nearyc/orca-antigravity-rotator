@@ -82,6 +82,20 @@ export function createAntigravityController(orca, {
     run,
     now,
     log: (msg) => orca.log(msg),
+    onResumed: ({ reason, resumed, sessions }) => {
+      const titles = sessions.slice(0, 3).map((s) => s.title).join('、');
+      const more = sessions.length > 3 ? ` 等 ${resumed} 个` : '';
+      historyStore.append({
+        kind: 'auto_continue',
+        fromId: null,
+        fromEmail: null,
+        toId: null,
+        toEmail: null,
+        reason: `${reason} · 续跑 ${resumed} 个限流会话（${titles}${more}）`,
+        success: true,
+      });
+      publish();
+    },
   });
   const historyStore = createHistoryStore({
     storage: orca.storage,
@@ -109,6 +123,20 @@ export function createAntigravityController(orca, {
     }, probeRetryMs);
   }
 
+  function normalizeApiStats(rawStats, inApiMode, at) {
+    let totalMs = Number.isFinite(rawStats?.totalMs) && rawStats.totalMs >= 0 ? rawStats.totalMs : 0;
+    let sessionStartedAt = Number.isFinite(rawStats?.sessionStartedAt) ? rawStats.sessionStartedAt : null;
+    let entries = Number.isFinite(rawStats?.entries) && rawStats.entries >= 0 ? Math.floor(rawStats.entries) : 0;
+    if (inApiMode && sessionStartedAt === null) {
+      sessionStartedAt = at;
+      entries += 1;
+    } else if (!inApiMode && sessionStartedAt !== null) {
+      totalMs += Math.max(0, at - sessionStartedAt);
+      sessionStartedAt = null;
+    }
+    return { totalMs, sessionStartedAt, entries };
+  }
+
   const ready = Promise.all([
     Promise.resolve().then(() => orca.storage.get(PREF_KEY)).catch(() => null),
     Promise.resolve().then(() => orca.storage.get(HISTORY_KEY)).catch(() => null),
@@ -124,6 +152,7 @@ export function createAntigravityController(orca, {
       fiveHourLow: clampThreshold(saved?.fiveHourLow, FIVE_HOUR_THRESHOLD),
       weeklyLow: clampThreshold(saved?.weeklyLow, WEEKLY_THRESHOLD),
       autoContinue: saved?.autoContinue === true,
+      apiFallbackStats: normalizeApiStats(saved?.apiFallbackStats, providerState.mode === 'api', now()),
       excludedKeys: sanitizeExcluded(saved?.excludedKeys),
     };
     historyStore.load(savedHistory);
@@ -166,8 +195,18 @@ export function createAntigravityController(orca, {
 
   function syncProviderState() {
     providerState = readProviderState(settingsPath);
-    if (providerState.mode === 'account' && prefs.autoFallbackActive) {
-      void savePrefs({ ...prefs, autoFallbackActive: false });
+    const inApi = providerState.mode === 'api';
+    const nextStats = normalizeApiStats(prefs.apiFallbackStats, inApi, now());
+    const statsChanged =
+      nextStats.totalMs !== prefs.apiFallbackStats?.totalMs ||
+      nextStats.sessionStartedAt !== prefs.apiFallbackStats?.sessionStartedAt ||
+      nextStats.entries !== prefs.apiFallbackStats?.entries;
+    if ((!inApi && prefs.autoFallbackActive) || statsChanged) {
+      void savePrefs({
+        ...prefs,
+        autoFallbackActive: inApi ? prefs.autoFallbackActive : false,
+        apiFallbackStats: nextStats,
+      });
     }
     return providerState;
   }
@@ -183,6 +222,20 @@ export function createAntigravityController(orca, {
     const syncIssue = buildSyncIssue(raw, prefs.source, prefs.masked);
     const unswitchableCount = prefs.source === 'cockpit'
       ? accounts.filter((account) => !account.switchable).length : 0;
+    const unsyncedCockpitCount = prefs.source === 'cockpit'
+      ? accounts.filter((account) => {
+          const rawEntry = raw?.accounts.find((item) => item.id === account.id);
+          return rawEntry?.unswitchableReason === 'not_in_orca';
+        }).length
+      : 0;
+    const stats = prefs.apiFallbackStats ?? { totalMs: 0, sessionStartedAt: null, entries: 0 };
+    const activeApiMs = inApiMode && Number.isFinite(stats.sessionStartedAt) ? Math.max(0, at - stats.sessionStartedAt) : 0;
+    const apiFallbackStats = {
+      totalMs: (stats.totalMs || 0) + activeApiMs,
+      activeMs: activeApiMs,
+      sessionStartedAt: inApiMode ? stats.sessionStartedAt : null,
+      entries: stats.entries || 0,
+    };
     const recoveryLabel = nextRecovery
       ? maskableLabel(prefs.masked, nextRecovery.email, `账号 ${nextRecovery.index + 1}`)
       : null;
@@ -239,7 +292,7 @@ export function createAntigravityController(orca, {
       identityUnavailable: raw?.identityUnavailable === true,
       routeStatus: raw?.routeStatus ?? null,
       routeSummary: routeSummaryText(raw?.routeStatus ?? null, prefs.source, raw, providerState.mode),
-      syncIssue, unswitchableCount, selectedAccountId,
+      syncIssue, unswitchableCount, unsyncedCockpitCount, apiFallbackStats, selectedAccountId,
       lastSwitchNotice: lastSwitchNotice
         ? { id: lastSwitchNotice.id, text: prefs.masked ? (lastSwitchNotice.maskedText ?? lastSwitchNotice.text) : lastSwitchNotice.text }
         : null,
@@ -457,9 +510,8 @@ export function createAntigravityController(orca, {
     try {
       providerState = writeProviderMode(settingsPath, targetMode);
       const nextAutoFallbackActive = targetMode === 'api' && automatically;
-      if (prefs.autoFallbackActive !== nextAutoFallbackActive) {
-        await savePrefs({ ...prefs, autoFallbackActive: nextAutoFallbackActive });
-      }
+      const nextApiStats = normalizeApiStats(prefs.apiFallbackStats, targetMode === 'api', now());
+      await savePrefs({ ...prefs, autoFallbackActive: nextAutoFallbackActive, apiFallbackStats: nextApiStats });
       if (!quietNotice) {
         const hasEnvKey = Boolean(env?.GEMINI_API_KEY?.trim());
         if (targetMode === 'api') {
@@ -748,6 +800,13 @@ export function createAntigravityController(orca, {
     const thresholdChanged = input?.fiveHourLow !== undefined || input?.weeklyLow !== undefined;
     if (input?.fiveHourLow !== undefined) next.fiveHourLow = clampThreshold(input.fiveHourLow, next.fiveHourLow);
     if (input?.weeklyLow !== undefined) next.weeklyLow = clampThreshold(input.weeklyLow, next.weeklyLow);
+    if (input?.resetApiStats === true) {
+      next.apiFallbackStats = {
+        totalMs: 0,
+        sessionStartedAt: providerState.mode === 'api' ? now() : null,
+        entries: providerState.mode === 'api' ? 1 : 0,
+      };
+    }
     const changeSource = (input?.source === 'orca' || input?.source === 'cockpit') && input.source !== prefs.source;
     if (changeSource) {
       if (operation) return refusal('正在同步账号，请稍后更换来源。');
@@ -843,12 +902,27 @@ export function createAntigravityController(orca, {
     });
   }
 
+  async function resumePausedChats() {
+    await ready;
+    if (disposed) return refusal('插件已停止。');
+    const res = await autoContinuer.trigger({ reason: '手动续跑', force: true });
+    const message = res.resumed > 0
+      ? `已续跑 ${res.resumed} 个因额度/限流暂停的 Antigravity 会话。`
+      : res.checked > 0
+        ? `已检查 ${res.checked} 个近期空闲会话，未发现因限流暂停的 Antigravity 聊天。`
+        : '近期 30 分钟内未发现空闲的 Antigravity 聊天。';
+    lastSwitchNotice = { id: ++noticeSeq, text: message };
+    publish();
+    return { success: true, ...res, message };
+  }
+
   return {
     read: async () => { await ready; syncProviderState(); return snapshot(); },
     refresh,
     manualSelect,
     manualSetProvider,
     autoFallbackNow,
+    resumePausedChats,
     previewCockpitSync,
     syncFromCockpit,
     toggleSkip,

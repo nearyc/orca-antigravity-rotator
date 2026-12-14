@@ -19,16 +19,22 @@ import { parseCodexOrcaSnapshot, parseCodexSelectResult, withCodexOrcaIdentity }
 import { createCodexController } from './providers/codex/controller.mjs';
 import { createDeepSeekController } from './providers/deepseek/controller.mjs';
 import {
+  captureDshSnapshot,
   defaultDshProfilesDir,
+  deleteDshModel,
   executeDshSync,
   mergeCordisPatchEntries,
   mergeProfilePackageJson,
   parseCordisPatchYaml,
   planDshSync,
+  probeDshModel,
   readDshProfileSnapshot,
+  restoreDshSnapshot,
   serializeCordisPatchYaml,
   setDshDefaultModel,
   toggleDshModel,
+  updateDshQuickSettings,
+  upsertDshModel,
 } from './providers/deepseek/profiles.mjs';
 import {
   applyCustomProviderFallback,
@@ -53,6 +59,7 @@ export {
   applyCustomProviderFallback,
   applyOpenAiRelayFallback,
   AUTO_REDEEM_WINDOW_MS,
+  captureDshSnapshot,
   codexAuthPaths,
   consumeCodexResetCredit,
   createAutoContinueRunner,
@@ -65,6 +72,7 @@ export {
   defaultAgySettingsPath,
   defaultCodexConfigPath,
   defaultDshProfilesDir,
+  deleteDshModel,
   executeAntigravityCockpitSync,
   executeCodexCockpitSync,
   executeDshSync,
@@ -83,6 +91,7 @@ export {
   planDshSync,
   previewAntigravityCockpitSync,
   previewCodexCockpitSync,
+  probeDshModel,
   readCodexConfigState,
   readDshProfileSnapshot,
   readProviderState,
@@ -90,10 +99,13 @@ export {
   resolveCodexCliCommand,
   resolveOrcaBinary,
   restoreCustomProviderFallback,
+  restoreDshSnapshot,
   restoreOpenAiRelayFallback,
   serializeCordisPatchYaml,
   setDshDefaultModel,
   toggleDshModel,
+  updateDshQuickSettings,
+  upsertDshModel,
   withCodexOrcaIdentity,
   writeProviderMode,
 };
@@ -119,6 +131,7 @@ export function createWorker(orca, {
   enableControlServer = undefined,
   controlPort = DEFAULT_CONTROL_PORT,
   dshProfilesDir = undefined,
+  dshFetch = undefined,
 } = {}) {
   const antigravity = createAntigravityController(orca, {
     run,
@@ -146,6 +159,7 @@ export function createWorker(orca, {
     profilesDir: dshProfilesDir,
     env,
     now,
+    ...(dshFetch ? { fetchFn: dshFetch } : {}),
   });
 
   // In production (`run === runOrca`) both platforms run concurrently on the shared timer.
@@ -176,6 +190,7 @@ export function createWorker(orca, {
     orca.panels.handle('accounts.syncOrca', () => antigravity.syncOrca()),
     orca.panels.handle('accounts.previewCockpitSync', () => antigravity.previewCockpitSync()),
     orca.panels.handle('accounts.syncFromCockpit', () => antigravity.syncFromCockpit()),
+    orca.panels.handle('accounts.resumePausedChats', () => antigravity.resumePausedChats()),
     orca.panels.handle('provider.set', (input) => antigravity.manualSetProvider(input?.mode)),
     orca.panels.handle('preferences.set', (input) => antigravity.setPreferences(input)),
     orca.panels.handle('history.clear', () => antigravity.clearSwitchHistory()),
@@ -189,14 +204,20 @@ export function createWorker(orca, {
     orca.panels.handle('codex.redeemResetCredit', (input) => codex.manualRedeemResetCredit(input?.id)),
     orca.panels.handle('codex.previewCockpitSync', () => codex.previewCockpitSync()),
     orca.panels.handle('codex.syncFromCockpit', () => codex.syncFromCockpit()),
+    orca.panels.handle('codex.resumePausedChats', () => codex.resumePausedChats()),
     orca.panels.handle('codex.preferencesSet', (input) => codex.setPreferences(input)),
     orca.panels.handle('codex.historyClear', () => codex.clearSwitchHistory()),
     orca.panels.handle('deepseek.read', () => deepseek.read()),
     orca.panels.handle('deepseek.refresh', () => deepseek.refresh()),
     orca.panels.handle('deepseek.toggleModel', (input) => deepseek.toggleModel(input?.providerId, input?.modelId, input?.enabled)),
+    orca.panels.handle('deepseek.saveModel', (input) => deepseek.saveModel(input)),
+    orca.panels.handle('deepseek.deleteModel', (input) => deepseek.removeModel(input?.providerId, input?.modelId)),
+    orca.panels.handle('deepseek.probeModel', (input) => deepseek.probeModel(input?.providerId, input?.modelId)),
     orca.panels.handle('deepseek.setDefaultModel', (input) => deepseek.setDefaultModel(input?.providerId, input?.modelId, input?.reasoningEffort)),
-    orca.panels.handle('deepseek.previewSync', () => deepseek.previewSync()),
+    orca.panels.handle('deepseek.updateQuickSettings', (input) => deepseek.updateQuickSettings(input)),
+    orca.panels.handle('deepseek.previewSync', (input) => deepseek.previewSync(input)),
     orca.panels.handle('deepseek.syncAll', (input) => deepseek.syncAll(input)),
+    orca.panels.handle('deepseek.restoreSnapshot', (input) => deepseek.restoreSnapshot(input?.snapshotId)),
     orca.panels.handle('deepseek.preferencesSet', (input) => deepseek.setPreferences(input)),
   ];
 
