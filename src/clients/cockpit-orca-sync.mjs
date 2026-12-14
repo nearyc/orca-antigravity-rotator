@@ -305,6 +305,12 @@ export function planAntigravityCockpitSync(cockpitAccounts, orcaState) {
   };
 }
 
+function extractCockpitRoster(listRes) {
+  if (Array.isArray(listRes)) return listRes;
+  if (Array.isArray(listRes?.accounts)) return listRes.accounts;
+  return [];
+}
+
 export async function previewAntigravityCockpitSync({
   home = homedir(),
   env = process.env,
@@ -315,7 +321,7 @@ export async function previewAntigravityCockpitSync({
 } = {}) {
   const server = await cockpitDiscover();
   const listRes = await cockpitRequest(server, { platform: 'antigravity', operation: 'list' }, 6000);
-  const cockpitAccounts = Array.isArray(listRes?.accounts) ? listRes.accounts : [];
+  const cockpitAccounts = extractCockpitRoster(listRes);
   const conn = readOrcaRuntimeConnection(userDataDir);
   const orcaState = await rpcCall(conn, 'accounts.antigravityList', { runtime: 'host' });
   return planAntigravityCockpitSync(cockpitAccounts, orcaState);
@@ -331,12 +337,15 @@ export async function executeAntigravityCockpitSync({
 } = {}) {
   const server = await cockpitDiscover();
   const listRes = await cockpitRequest(server, { platform: 'antigravity', operation: 'list' }, 6000);
-  const cockpitAccounts = Array.isArray(listRes?.accounts) ? listRes.accounts : [];
+  const cockpitAccounts = extractCockpitRoster(listRes);
   const conn = readOrcaRuntimeConnection(userDataDir);
   const initialOrca = await rpcCall(conn, 'accounts.antigravityList', { runtime: 'host' });
   const plan = planAntigravityCockpitSync(cockpitAccounts, initialOrca);
   if (plan.alreadySynced) {
     return { added: 0, removed: 0, errors: [], plan };
+  }
+  if (cockpitAccounts.length === 0 && plan.toRemove.length > 0) {
+    throw new Error('Cockpit 返回的 Antigravity 账号列表为空，已中止同步以防误删 Orca 账号。');
   }
 
   const originalActiveId = cleanText(initialOrca?.selectedAccountId || initialOrca?.activeAccountId) || null;
@@ -361,6 +370,23 @@ export async function executeAntigravityCockpitSync({
       added += 1;
     } catch (err) {
       errors.push(`添加 ${cAcc.email || cAcc.id} 失败：${err?.message || 'ERR'}`);
+    }
+  }
+
+  if (plan.toRemove.length > 0) {
+    let latestOrca = null;
+    try {
+      latestOrca = await rpcCall(conn, 'accounts.antigravityList', { runtime: 'host' });
+    } catch { /* Fall back to direct removal if list refresh fails. */ }
+    const removeIds = new Set(plan.toRemove.map((a) => a.id));
+    const currentSelected = cleanText(latestOrca?.selectedAccountId || latestOrca?.activeAccountId) || null;
+    if (currentSelected && removeIds.has(currentSelected)) {
+      const survivor = (latestOrca?.accounts ?? []).find((a) => a?.id && !removeIds.has(a.id));
+      if (survivor) {
+        try {
+          await rpcCall(conn, 'accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: survivor.id });
+        } catch { /* Let remove report if select failed. */ }
+      }
     }
   }
 

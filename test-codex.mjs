@@ -1257,7 +1257,8 @@ test('Cockpit-to-Orca sync: decrypts Cockpit Codex accounts, mirrors adds/remove
     cockpitRequest: async (_srv, cmd, _to, _ws, opts) => {
       agyOps.push({ kind: 'cockpit', cmd, allowWrite: opts?.allowWrite ?? false });
       if (cmd.operation === 'list') {
-        return { accounts: [{ id: 'cpt-a', email: 'a@example.test' }, { id: 'cpt-b', email: 'b@example.test' }] };
+        // Real Cockpit `list` returns a plain array directly!
+        return [{ id: 'cpt-a', email: 'a@example.test' }, { id: 'cpt-b', email: 'b@example.test' }];
       }
       return { ok: true };
     },
