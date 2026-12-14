@@ -66,7 +66,7 @@
   .tab-pill.danger { background: color-mix(in srgb, var(--danger) 15%, transparent); color: var(--danger); }
 
   /* Controls */
-  button, select, input[type="text"] { font: inherit; color: var(--card-fg); border: 1px solid var(--border); border-radius: 7px; background: var(--card); min-width: 0; max-width: 100%; }
+  button, select, input[type="text"], input[type="number"] { font: inherit; color: var(--card-fg); border: 1px solid var(--border); border-radius: 7px; background: var(--card); min-width: 0; max-width: 100%; }
   button, summary, select { cursor: pointer; }
   button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 28px; padding: 3px 10px; font-size: 12px; font-weight: 550; white-space: nowrap; box-shadow: var(--shadow-xs); transition: background .12s ease, border-color .12s ease, opacity .12s ease; }
   button:not(:disabled):hover { background: var(--accent); color: var(--accent-fg); }
@@ -76,7 +76,10 @@
   button.ghost { background: transparent; border-color: transparent; box-shadow: none; color: var(--quiet); padding: 2px 6px; min-height: 23px; font-size: 11px; }
   button.ghost:not(:disabled):hover { background: var(--accent); color: var(--fg); }
   button.compact { min-height: 24px; padding: 2px 8px; font-size: 11.5px; box-shadow: none; }
-  select, input[type="text"] { width: 100%; height: 28px; padding: 0 8px; font-size: 12px; }
+  select, input[type="text"], input[type="number"] { width: 100%; height: 28px; padding: 0 8px; font-size: 12px; }
+  .threshold-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .threshold-item { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--quiet); min-width: 0; }
+  .threshold-item input[type="number"] { flex: 1; min-width: 52px; font-variant-numeric: tabular-nums; }
   select { text-overflow: ellipsis; }
   :focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 
@@ -293,6 +296,14 @@
         </div>
         <div class="divider"></div>
         <div class="field">
+          <div class="field-head"><span>切换阈值（低于即切，1~99%）</span></div>
+          <div class="threshold-grid">
+            <label class="threshold-item" for="agy-five-hour-low"><span>5h &lt;</span><input id="agy-five-hour-low" type="number" min="1" max="99" step="1" value="10" disabled><span>%</span></label>
+            <label class="threshold-item" for="agy-weekly-low"><span>周 &lt;</span><input id="agy-weekly-low" type="number" min="1" max="99" step="1" value="1" disabled><span>%</span></label>
+          </div>
+        </div>
+        <div class="divider"></div>
+        <div class="field">
           <div class="field-head">
             <span>计费：<strong id="provider-mode">—</strong></span>
             <button id="toggle-provider" class="compact" type="button" disabled>切至 API</button>
@@ -419,6 +430,16 @@
           <div class="seg-sm" role="group" aria-label="Codex 协作模式">
             <button id="codex-mode-plugin" type="button" aria-pressed="true" title="按 5h<10% / 周<1% / 60m 择优自动切号" disabled>插件策略</button>
             <button id="codex-mode-native" type="button" aria-pressed="false" title="仅监控推荐，由 Orca 原生自动切号接管" disabled>Orca 原生</button>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="field">
+          <div class="field-head"><span>切换阈值（低于即切，1~99%）</span></div>
+          <div class="threshold-grid">
+            <label class="threshold-item" for="codex-five-hour-low"><span>5h &lt;</span><input id="codex-five-hour-low" type="number" min="1" max="99" step="1" value="10" disabled><span>%</span></label>
+            <label class="threshold-item" for="codex-weekly-low"><span>周 &lt;</span><input id="codex-weekly-low" type="number" min="1" max="99" step="1" value="1" disabled><span>%</span></label>
           </div>
         </div>
 
@@ -860,6 +881,7 @@
     $('recommend').disabled = blocked || !live || !state?.recommendedId;
     $('recommend').textContent = state?.switching || agyPending === 'accounts.rotateNow' ? '切换中…' : '切换推荐';
     $('auto').disabled = $('mask').disabled = $('api-fallback').disabled = blocked || !state;
+    $('agy-five-hour-low').disabled = $('agy-weekly-low').disabled = blocked || !state;
     $('agy-src-orca').disabled = $('agy-src-cockpit').disabled = blocked || !state;
     $('toggle-provider').disabled = blocked || !state || !!state?.providerError;
     if (!state) return;
@@ -870,6 +892,8 @@
       $('auto').checked = state.auto;
       $('api-fallback').checked = !!state.apiFallback;
       $('mask').checked = state.masked;
+      if (document.activeElement !== $('agy-five-hour-low')) $('agy-five-hour-low').value = String(fiveHourLow);
+      if (document.activeElement !== $('agy-weekly-low')) $('agy-weekly-low').value = String(weeklyLow);
     }
     $('agy-src-orca').setAttribute('aria-pressed', String(!cockpit));
     $('agy-src-cockpit').setAttribute('aria-pressed', String(cockpit));
@@ -1094,6 +1118,7 @@
     $('codex-cockpit-active-refresh').disabled = blocked || !state;
     $('codex-auto-redeem').disabled = blocked || !state;
     $('codex-mask').disabled = blocked || !state;
+    $('codex-five-hour-low').disabled = $('codex-weekly-low').disabled = blocked || !state;
     if (!state) return;
 
     const cockpit = state.source === 'cockpit';
@@ -1113,6 +1138,8 @@
       $('codex-api-fallback').checked = !!state.apiFallback;
       $('codex-auto-redeem').checked = !!state.autoRedeemExpiringCredit;
       $('codex-mask').checked = !!state.masked;
+      if (document.activeElement !== $('codex-five-hour-low')) $('codex-five-hour-low').value = String(fiveHourLow);
+      if (document.activeElement !== $('codex-weekly-low')) $('codex-weekly-low').value = String(weeklyLow);
       if (lastSyncedFallbackProvider !== (state.fallbackProvider || '')) {
         lastSyncedFallbackProvider = state.fallbackProvider || '';
         if (document.activeElement !== $('codex-fallback-provider')) {
@@ -1514,6 +1541,31 @@
   $('agy-src-orca').addEventListener('click', () => agyAction('preferences.set', { source: 'orca' }));
   $('agy-src-cockpit').addEventListener('click', () => agyAction('preferences.set', { source: 'cockpit' }));
   $('auto').addEventListener('change', (event) => agyAction('preferences.set', { auto: event.target.checked }));
+  function parseThresholdInput(el, fallback) {
+    const num = Number(el.value);
+    if (!Number.isFinite(num)) {
+      el.value = String(fallback);
+      return null;
+    }
+    const clamped = Math.max(1, Math.min(99, Math.round(num)));
+    el.value = String(clamped);
+    return clamped;
+  }
+
+  $('agy-five-hour-low').addEventListener('change', (event) => {
+    const val = parseThresholdInput(event.target, agyState?.fiveHourLow ?? 10);
+    if (val !== null && val !== agyState?.fiveHourLow) {
+      void agyAction('preferences.set', { fiveHourLow: val }, `5h 切换阈值已设为 ${val}%`);
+    }
+  });
+  $('agy-five-hour-low').addEventListener('keydown', (event) => { if (event.key === 'Enter') event.target.blur(); });
+  $('agy-weekly-low').addEventListener('change', (event) => {
+    const val = parseThresholdInput(event.target, agyState?.weeklyLow ?? 1);
+    if (val !== null && val !== agyState?.weeklyLow) {
+      void agyAction('preferences.set', { weeklyLow: val }, `周额度切换阈值已设为 ${val}%`);
+    }
+  });
+  $('agy-weekly-low').addEventListener('keydown', (event) => { if (event.key === 'Enter') event.target.blur(); });
   $('api-fallback').addEventListener('change', (event) => agyAction('preferences.set', { apiFallback: event.target.checked }));
   $('mask').addEventListener('change', (event) => agyAction('preferences.set', { masked: event.target.checked }));
   $('agy-resume').addEventListener('click', () => agyAction('preferences.set', { resume: true }, '已恢复自动轮换。'));
@@ -1577,6 +1629,20 @@
   $('codex-api-fallback').addEventListener('change', (event) => codexAction('codex.preferencesSet', { apiFallback: event.target.checked }));
   $('codex-auto-redeem').addEventListener('change', (event) => codexAction('codex.preferencesSet', { autoRedeemExpiringCredit: event.target.checked }));
   $('codex-mask').addEventListener('change', (event) => codexAction('codex.preferencesSet', { masked: event.target.checked }));
+  $('codex-five-hour-low').addEventListener('change', (event) => {
+    const val = parseThresholdInput(event.target, codexState?.fiveHourLow ?? 10);
+    if (val !== null && val !== codexState?.fiveHourLow) {
+      void codexAction('codex.preferencesSet', { fiveHourLow: val }, `Codex 5h 切换阈值已设为 ${val}%`);
+    }
+  });
+  $('codex-five-hour-low').addEventListener('keydown', (event) => { if (event.key === 'Enter') event.target.blur(); });
+  $('codex-weekly-low').addEventListener('change', (event) => {
+    const val = parseThresholdInput(event.target, codexState?.weeklyLow ?? 1);
+    if (val !== null && val !== codexState?.weeklyLow) {
+      void codexAction('codex.preferencesSet', { weeklyLow: val }, `Codex 周额度切换阈值已设为 ${val}%`);
+    }
+  });
+  $('codex-weekly-low').addEventListener('keydown', (event) => { if (event.key === 'Enter') event.target.blur(); });
   $('codex-redeem-cancel').addEventListener('click', closeRedeemModal);
   $('codex-redeem-modal').addEventListener('click', (event) => {
     if (event.target === $('codex-redeem-modal')) closeRedeemModal();

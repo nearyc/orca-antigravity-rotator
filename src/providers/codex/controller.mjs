@@ -5,6 +5,7 @@ import { explain, OrcaFailure, refusal, runOrca } from '../../clients/orca-cli.m
 import {
   CIRCUIT_MAX,
   CIRCUIT_WINDOW,
+  clampThreshold,
   config,
   COOLDOWN,
   FIVE_HOUR_THRESHOLD,
@@ -113,6 +114,8 @@ export function createCodexController(orca, {
     apiFallback: false,
     autoFallbackActive: false,
     autoRedeemExpiringCredit: false,
+    fiveHourLow: FIVE_HOUR_THRESHOLD,
+    weeklyLow: WEEKLY_THRESHOLD,
     fallbackOrigin: null,
     excludedKeys: [],
   };
@@ -217,6 +220,8 @@ export function createCodexController(orca, {
       apiFallback: saved?.apiFallback === true,
       autoFallbackActive,
       autoRedeemExpiringCredit: saved?.autoRedeemExpiringCredit === true,
+      fiveHourLow: clampThreshold(saved?.fiveHourLow, FIVE_HOUR_THRESHOLD),
+      weeklyLow: clampThreshold(saved?.weeklyLow, WEEKLY_THRESHOLD),
       fallbackOrigin: originStillActive ? origin : null,
       excludedKeys: sanitizeExcluded(saved?.excludedKeys),
     };
@@ -245,8 +250,8 @@ export function createCodexController(orca, {
 
   function rankingOptions() {
     return {
-      fiveHourLow: FIVE_HOUR_THRESHOLD,
-      weeklyLow: WEEKLY_THRESHOLD,
+      fiveHourLow: prefs.fiveHourLow,
+      weeklyLow: prefs.weeklyLow,
       excludedKeys: new Set(prefs.excludedKeys),
       extractWindows: extractCodexWindows,
     };
@@ -259,8 +264,8 @@ export function createCodexController(orca, {
   function describeAutoReason(ranked, target) {
     const cur = ranked.current;
     if (cur?.low) {
-      if (cur.lowReason === 'weekly') return `周额度低于 ${WEEKLY_THRESHOLD}%（余 ${cur.weekly.remaining}%）`;
-      return `5h 额度低于 ${FIVE_HOUR_THRESHOLD}%（余 ${cur.fiveHour.remaining}%）`;
+      if (cur.lowReason === 'weekly') return `周额度低于 ${prefs.weeklyLow}%（余 ${cur.weekly.remaining}%）`;
+      return `5h 额度低于 ${prefs.fiveHourLow}%（余 ${cur.fiveHour.remaining}%）`;
     }
     if (cur?.score != null && target?.score != null) {
       return `用满 ${UPGRADE_MINUTES} 分钟均衡轮换（${(cur.score * 100).toFixed(1)} 分 → ${(target.score * 100).toFixed(1)} 分）`;
@@ -458,7 +463,7 @@ export function createCodexController(orca, {
       } else if (best) {
         policy = '当前为自动 API 保底模式 · 检测到可用账号恢复，等待下一次自动切回';
       } else {
-        policy = `当前为自动 API 保底模式 · 正在监控，任一可用账号恢复至 5h ≥ ${FIVE_HOUR_THRESHOLD}% 且周 ≥ ${WEEKLY_THRESHOLD}% 将自动切回`;
+        policy = `当前为自动 API 保底模式 · 正在监控，任一可用账号恢复至 5h ≥ ${prefs.fiveHourLow}% 且周 ≥ ${prefs.weeklyLow}% 将自动切回`;
       }
     } else if (!canAutoSwitch) policy = '自动轮换未开启';
     else if (paused) policy = '上次切换未确认；关闭后重新开启可恢复自动轮换';
@@ -481,7 +486,7 @@ export function createCodexController(orca, {
             policy = '所有可用账号已低于阈值，但 System Default 当前不是 API Key 登录';
           }
         } else {
-          policy = `所有可用账号额度均低于阈值（5h < ${FIVE_HOUR_THRESHOLD}% 或周 < ${WEEKLY_THRESHOLD}%），等待切 API 保底`;
+          policy = `所有可用账号额度均低于阈值（5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}%），等待切 API 保底`;
         }
       } else {
         policy = '当前额度低，暂无可切换且额度充足的备用账号';
@@ -489,7 +494,7 @@ export function createCodexController(orca, {
     } else if (chooseAutomaticTarget({ current, alternative }, activeSince, at, UPGRADE_MINUTES)) {
       policy = '已找到符合轮换条件的账号，等待下一次自动检查';
     } else {
-      policy = `监控中：5h < ${FIVE_HOUR_THRESHOLD}% 或周 < ${WEEKLY_THRESHOLD}% 提前切换，满 ${UPGRADE_MINUTES} 分钟有更高分才切换`;
+      policy = `监控中：5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}% 提前切换，满 ${UPGRADE_MINUTES} 分钟有更高分才切换`;
     }
 
     const recommendedId = !error && !limit && !raw?.identityUnavailable && best && !best.active ? best.id : null;
@@ -555,9 +560,9 @@ export function createCodexController(orca, {
       poolSummary,
       switchHistory: historyStore.project(raw?.accounts, prefs.masked),
       intervalSeconds: POLL_SECONDS,
-      lowQuota: FIVE_HOUR_THRESHOLD,
-      fiveHourLow: FIVE_HOUR_THRESHOLD,
-      weeklyLow: WEEKLY_THRESHOLD,
+      lowQuota: prefs.fiveHourLow,
+      fiveHourLow: prefs.fiveHourLow,
+      weeklyLow: prefs.weeklyLow,
       upgradeMinutes: UPGRADE_MINUTES,
       policy,
       recommendedId,
@@ -801,7 +806,7 @@ export function createCodexController(orca, {
           toId: 'mode:system-api',
           toEmail: null,
           reason: reason || (automatically
-            ? `所有可用 Codex 账号低于阈值（5h < ${FIVE_HOUR_THRESHOLD}% 或周 < ${WEEKLY_THRESHOLD}%），切至 System Default API`
+            ? `所有可用 Codex 账号低于阈值（5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}%），切至 System Default API`
             : '手动切至 System Default API 保底'),
           success: true,
         });
@@ -913,7 +918,7 @@ export function createCodexController(orca, {
         toId: 'mode:api',
         toEmail: null,
         reason: reason || (automatically
-          ? `所有可用 Codex 账号低于阈值（5h < ${FIVE_HOUR_THRESHOLD}% 或周 < ${WEEKLY_THRESHOLD}%），切至 ${isRelay ? `API 网关「${targetName}」` : `自定义 Provider「${targetName}」`}`
+          ? `所有可用 Codex 账号低于阈值（5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}%），切至 ${isRelay ? `API 网关「${targetName}」` : `自定义 Provider「${targetName}」`}`
           : `手动切至 ${isRelay ? `API 网关「${targetName}」` : `自定义 Provider「${targetName}」`}`),
         success: true,
       });
@@ -963,7 +968,7 @@ export function createCodexController(orca, {
         toId: target.id,
         toEmail: target.email ?? null,
         reason: automatically
-          ? `检测到 Codex 账号额度恢复（5h ≥ ${FIVE_HOUR_THRESHOLD}% 且周 ≥ ${WEEKLY_THRESHOLD}%），自动切回托管账号`
+          ? `检测到 Codex 账号额度恢复（5h ≥ ${prefs.fiveHourLow}% 且周 ≥ ${prefs.weeklyLow}%），自动切回托管账号`
           : '手动从 System Default API 切回托管账号',
         success: true,
       });
@@ -1081,7 +1086,7 @@ export function createCodexController(orca, {
       toId: targetAccount?.id ?? null,
       toEmail: targetAccount?.email ?? null,
       reason: automatically
-        ? `检测到 Codex 账号额度恢复（5h ≥ ${FIVE_HOUR_THRESHOLD}% 且周 ≥ ${WEEKLY_THRESHOLD}%），已还原 ${isRelayOrigin ? 'openai_base_url 与 auth.json' : 'config.toml'}`
+        ? `检测到 Codex 账号额度恢复（5h ≥ ${prefs.fiveHourLow}% 且周 ≥ ${prefs.weeklyLow}%），已还原 ${isRelayOrigin ? 'openai_base_url 与 auth.json' : 'config.toml'}`
         : `手动还原 ${isRelayOrigin ? '~/.codex 配置与 auth.json' : '~/.codex/config.toml'} 并切回账号模式`,
       success: true,
     });
@@ -1380,6 +1385,9 @@ export function createCodexController(orca, {
     if (typeof input?.autoRedeemExpiringCredit === 'boolean') {
       next.autoRedeemExpiringCredit = input.autoRedeemExpiringCredit;
     }
+    const thresholdChanged = input?.fiveHourLow !== undefined || input?.weeklyLow !== undefined;
+    if (input?.fiveHourLow !== undefined) next.fiveHourLow = clampThreshold(input.fiveHourLow, next.fiveHourLow);
+    if (input?.weeklyLow !== undefined) next.weeklyLow = clampThreshold(input.weeklyLow, next.weeklyLow);
     if (next.fallbackMode === 'custom-provider' && !next.fallbackProvider) {
       configState = readCodexConfigState(codexConfigPath);
       if (configState.customProviders.length === 1) {
@@ -1441,7 +1449,7 @@ export function createCodexController(orca, {
       return refusal('无法保存 Codex 面板偏好。');
     } finally { saving = false; }
     if (changeSource && !disposed) await refresh(false, false);
-    else if ((shouldResume || input?.autoRedeemExpiringCredit === true || (fallbackJustArmed && isFallbackReady())) && !disposed) {
+    else if ((shouldResume || input?.autoRedeemExpiringCredit === true || (fallbackJustArmed && isFallbackReady()) || (thresholdChanged && next.auto)) && !disposed) {
       await refresh(true, false);
     }
     return { success: true };

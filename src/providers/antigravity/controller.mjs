@@ -4,6 +4,7 @@ import { explain, OrcaFailure, refusal, runOrca } from '../../clients/orca-cli.m
 import {
   CIRCUIT_MAX,
   CIRCUIT_WINDOW,
+  clampThreshold,
   config,
   COOLDOWN,
   FIVE_HOUR_THRESHOLD,
@@ -41,7 +42,16 @@ export function createAntigravityController(orca, {
   previewSyncFromCockpit = () => previewAntigravityCockpitSync({ env }),
   runSyncFromCockpit = () => executeAntigravityCockpitSync({ env }),
 } = {}) {
-  let prefs = { auto: false, masked: false, source: 'orca', apiFallback: false, autoFallbackActive: false, excludedKeys: [] };
+  let prefs = {
+    auto: false,
+    masked: false,
+    source: 'orca',
+    apiFallback: false,
+    autoFallbackActive: false,
+    fiveHourLow: FIVE_HOUR_THRESHOLD,
+    weeklyLow: WEEKLY_THRESHOLD,
+    excludedKeys: [],
+  };
   let raw = null;
   let providerState = readProviderState(settingsPath);
   let activeSince = null;
@@ -103,6 +113,8 @@ export function createAntigravityController(orca, {
       source: saved?.source === 'cockpit' ? 'cockpit' : 'orca',
       apiFallback: saved?.apiFallback === true,
       autoFallbackActive: saved?.autoFallbackActive === true && providerState.mode === 'api',
+      fiveHourLow: clampThreshold(saved?.fiveHourLow, FIVE_HOUR_THRESHOLD),
+      weeklyLow: clampThreshold(saved?.weeklyLow, WEEKLY_THRESHOLD),
       excludedKeys: sanitizeExcluded(saved?.excludedKeys),
     };
     historyStore.load(savedHistory);
@@ -110,8 +122,8 @@ export function createAntigravityController(orca, {
 
   function rankingOptions() {
     return {
-      fiveHourLow: FIVE_HOUR_THRESHOLD,
-      weeklyLow: WEEKLY_THRESHOLD,
+      fiveHourLow: prefs.fiveHourLow,
+      weeklyLow: prefs.weeklyLow,
       excludedKeys: new Set(prefs.excludedKeys),
     };
   }
@@ -124,8 +136,8 @@ export function createAntigravityController(orca, {
   function describeAutoReason(ranked, target) {
     const cur = ranked.current;
     if (cur?.low) {
-      if (cur.lowReason === 'weekly') return `周额度低于 ${WEEKLY_THRESHOLD}%（余 ${cur.weekly.remaining}%）`;
-      return `5h 额度低于 ${FIVE_HOUR_THRESHOLD}%（余 ${cur.fiveHour.remaining}%）`;
+      if (cur.lowReason === 'weekly') return `周额度低于 ${prefs.weeklyLow}%（余 ${cur.weekly.remaining}%）`;
+      return `5h 额度低于 ${prefs.fiveHourLow}%（余 ${cur.fiveHour.remaining}%）`;
     }
     if (cur?.score != null && target?.score != null) {
       return `用满 ${UPGRADE_MINUTES} 分钟均衡轮换（${(cur.score * 100).toFixed(1)} 分 → ${(target.score * 100).toFixed(1)} 分）`;
@@ -182,7 +194,7 @@ export function createAntigravityController(orca, {
       else if (!raw.chatHostUsesAgy && !raw.chatUsesAgy && raw.routeStatus !== 'probing') policy = '当前为自动 API 保底模式 · 未确认本机聊天使用 Antigravity';
       else if (limit) policy = `当前为自动 API 保底模式 · ${limit}`;
       else if (best) policy = '当前为自动 API 保底模式 · 检测到可用账号恢复，等待下一次自动切回';
-      else policy = `当前为自动 API 保底模式 · 正在监控，任一可用账号恢复至 5h ≥ ${FIVE_HOUR_THRESHOLD}% 且周 ≥ ${WEEKLY_THRESHOLD}% 将自动切回`;
+      else policy = `当前为自动 API 保底模式 · 正在监控，任一可用账号恢复至 5h ≥ ${prefs.fiveHourLow}% 且周 ≥ ${prefs.weeklyLow}% 将自动切回`;
     } else if (!prefs.auto) policy = '自动轮换未开启';
     else if (paused) policy = '上次切换未确认；关闭后重新开启可恢复自动轮换';
     else if (error || !raw) policy = '等待成功读取账号';
@@ -192,10 +204,10 @@ export function createAntigravityController(orca, {
     else if (limit) policy = limit;
     else if (current.low && !alternative) {
       policy = prefs.apiFallback
-        ? (allLow ? `所有可用账号额度均低于阈值（5h < ${FIVE_HOUR_THRESHOLD}% 或周 < ${WEEKLY_THRESHOLD}%），等待切 API 保底` : '当前额度低，但仍有账号额度未知或过期，暂不切 API 保底')
+        ? (allLow ? `所有可用账号额度均低于阈值（5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}%），等待切 API 保底` : '当前额度低，但仍有账号额度未知或过期，暂不切 API 保底')
         : '当前额度低，暂无可切换且额度充足的备用账号';
     } else if (chooseAutomaticTarget({ current, alternative }, activeSince, at, UPGRADE_MINUTES)) policy = '已找到符合轮换条件的账号，等待下一次自动检查';
-    else policy = `监控中：5h < ${FIVE_HOUR_THRESHOLD}% 或周 < ${WEEKLY_THRESHOLD}% 提前切换，满 ${UPGRADE_MINUTES} 分钟有更高分才切换`;
+    else policy = `监控中：5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}% 提前切换，满 ${UPGRADE_MINUTES} 分钟有更高分才切换`;
     const recommendedId = !error && !limit && !raw?.identityUnavailable && best && !best.active ? best.id : null;
     const recommendation = error ? '账号读取失败，无法推荐。'
       : !raw ? '正在读取账号。'
@@ -222,8 +234,8 @@ export function createAntigravityController(orca, {
         ? { id: lastSwitchNotice.id, text: prefs.masked ? (lastSwitchNotice.maskedText ?? lastSwitchNotice.text) : lastSwitchNotice.text }
         : null,
       poolSummary, switchHistory: historyStore.project(raw?.accounts, prefs.masked),
-      intervalSeconds: POLL_SECONDS, lowQuota: FIVE_HOUR_THRESHOLD,
-      fiveHourLow: FIVE_HOUR_THRESHOLD, weeklyLow: WEEKLY_THRESHOLD,
+      intervalSeconds: POLL_SECONDS, lowQuota: prefs.fiveHourLow,
+      fiveHourLow: prefs.fiveHourLow, weeklyLow: prefs.weeklyLow,
       upgradeMinutes: UPGRADE_MINUTES,
       policy, model: null, recommendedId, recommendation,
       nextId: !error && !raw?.identityUnavailable && current ? alternative?.id ?? null : null,
@@ -448,13 +460,13 @@ export function createAntigravityController(orca, {
             toId: 'mode:api',
             toEmail: null,
             reason: reason || (automatically
-              ? `所有可用账号均低于阈值（5h < ${FIVE_HOUR_THRESHOLD}% 或周 < ${WEEKLY_THRESHOLD}%），切至 API 保底`
+              ? `所有可用账号均低于阈值（5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}%），切至 API 保底`
               : '手动切至 API 模式'),
             success: true,
           });
           if (automatically) {
             safety.recordSwitch(now());
-            notify('已自动切换至 API 保底模式', `所有可用账号 Gemini 额度均低于阈值（5h < ${FIVE_HOUR_THRESHOLD}% 或周 < ${WEEKLY_THRESHOLD}%），已写入 modelProvider: gemini。新开聊天或重开会话生效${keyHint}。`);
+            notify('已自动切换至 API 保底模式', `所有可用账号 Gemini 额度均低于阈值（5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}%），已写入 modelProvider: gemini。新开聊天或重开会话生效${keyHint}。`);
           }
         } else {
           const text = '已移除 modelProvider 并切回账号模式。若原对话仍在 API 模式运行，请新建聊天或重开会话以使用账号额度。';
@@ -522,7 +534,7 @@ export function createAntigravityController(orca, {
       toId: best.id,
       toEmail: best.email ?? null,
       reason: automatically
-        ? `检测到可用账号额度恢复（5h ≥ ${FIVE_HOUR_THRESHOLD}% 且周 ≥ ${WEEKLY_THRESHOLD}%），自动切回`
+        ? `检测到可用账号额度恢复（5h ≥ ${prefs.fiveHourLow}% 且周 ≥ ${prefs.weeklyLow}%），自动切回`
         : '手动切回账号模式并选中可用账号',
       success: true,
     });
@@ -538,7 +550,7 @@ export function createAntigravityController(orca, {
     if (automatically) {
       notify(
         '已自动切回 Antigravity 账号模式',
-        `检测到 ${label} 额度恢复至 5h ≥ ${FIVE_HOUR_THRESHOLD}% 且周 ≥ ${WEEKLY_THRESHOLD}%，已移除 modelProvider 并优先使用账号额度。`,
+        `检测到 ${label} 额度恢复至 5h ≥ ${prefs.fiveHourLow}% 且周 ≥ ${prefs.weeklyLow}%，已移除 modelProvider 并优先使用账号额度。`,
       );
     }
     return { success: true };
@@ -716,6 +728,9 @@ export function createAntigravityController(orca, {
     if (typeof input?.masked === 'boolean') next.masked = input.masked;
     if (typeof input?.auto === 'boolean') next.auto = input.auto;
     if (typeof input?.apiFallback === 'boolean') next.apiFallback = input.apiFallback;
+    const thresholdChanged = input?.fiveHourLow !== undefined || input?.weeklyLow !== undefined;
+    if (input?.fiveHourLow !== undefined) next.fiveHourLow = clampThreshold(input.fiveHourLow, next.fiveHourLow);
+    if (input?.weeklyLow !== undefined) next.weeklyLow = clampThreshold(input.weeklyLow, next.weeklyLow);
     const changeSource = (input?.source === 'orca' || input?.source === 'cockpit') && input.source !== prefs.source;
     if (changeSource) {
       if (operation) return refusal('正在同步账号，请稍后更换来源。');
@@ -743,7 +758,7 @@ export function createAntigravityController(orca, {
       return refusal('无法保存面板偏好。');
     } finally { saving = false; }
     if (changeSource && !disposed) await refresh(false, false);
-    else if (shouldResume && !disposed) await refresh(true, false);
+    else if ((shouldResume || (thresholdChanged && next.auto)) && !disposed) await refresh(true, false);
     return { success: true };
   }
 

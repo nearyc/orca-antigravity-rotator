@@ -1287,3 +1287,67 @@ test('Cockpit-to-Orca sync: decrypts Cockpit Codex accounts, mirrors adds/remove
   const emptyCodexPlan = planCodexCockpitSync([], { accounts: [] });
   assert.equal(emptyCodexPlan.alreadySynced, true);
 });
+
+test('Custom 5h and weekly low thresholds: default 10%/1%, clamp 1..99, persist per platform, and trigger rotation', async (t) => {
+  const sharedStore = new Map([
+    ['account-panel-preferences', { pool: 'gemini', auto: true }],
+    ['account-switch-history', []],
+    ['codex-panel-preferences', { auto: true, automationMode: 'plugin', source: 'orca' }],
+    ['codex-switch-history', []],
+  ]);
+
+  let activeCodex = 'a';
+  const runAgy = async (args) => {
+    if (args[1] === 'select') return { activeAccountId: args[5] };
+    return {
+      accounts: [
+        { id: 'agy-a', email: 'a@example.test', usage: { status: 'ok', updatedAt: NOW, buckets: [{ label: 'Gemini', remainingPercent: 18, resetTime: NOW + HOUR }] } },
+        { id: 'agy-b', email: 'b@example.test', usage: { status: 'ok', updatedAt: NOW, buckets: [{ label: 'Gemini', remainingPercent: 90, resetTime: NOW + HOUR }] } },
+      ],
+      activeAccountId: 'agy-a',
+      chatUsesAgy: true,
+      currentAccount: { identityKnown: true, email: 'a@example.test' },
+    };
+  };
+  const runCodex = async (args) => {
+    if (args[1] === 'select') {
+      activeCodex = args[5];
+      return { accounts: [codexAccountRow('a', 'a@example.test'), codexAccountRow('b', 'b@example.test')], activeAccountId: activeCodex, activeAccountIdsByRuntime: { host: activeCodex, wsl: {} } };
+    }
+    return {
+      codex: {
+        accounts: [codexAccountRow('a', 'a@example.test'), codexAccountRow('b', 'b@example.test')],
+        activeAccountId: activeCodex,
+        activeAccountIdsByRuntime: { host: activeCodex, wsl: {} },
+        systemDefault: { hasAuth: true, authKind: 'oauth', email: 'a@example.test', providerAccountId: 'pid-a' },
+      },
+      rateLimits: {
+        codex: codexRateLimit(75, 92, { updatedAt: NOW }), // 5h=25%, weekly=8%
+        inactiveCodexAccounts: [{ accountId: 'b', rateLimits: codexRateLimit(10, 10, { updatedAt: NOW }) }], // 5h=90%, weekly=90%
+      },
+    };
+  };
+
+  const h1 = codexHarness(t, { run: runAgy, runCodex, store: sharedStore });
+  const initAgy = await h1.handlers.get('accounts.read')();
+  const initCodex = await h1.handlers.get('codex.read')();
+  assert.equal(initAgy.fiveHourLow, 10);
+  assert.equal(initAgy.weeklyLow, 1);
+  assert.equal(initCodex.fiveHourLow, 10);
+  assert.equal(initCodex.weeklyLow, 1);
+
+  // Raise Antigravity 5h threshold to 25 (clamped above 18% -> switches) and Codex thresholds to 30%/10% (above 25%/8% -> switches to b).
+  await h1.handlers.get('preferences.set')({ fiveHourLow: 25, weeklyLow: 0 }); // 0 clamps to 1
+  await h1.handlers.get('codex.preferencesSet')({ fiveHourLow: 30, weeklyLow: 10 });
+  assert.equal(activeCodex, 'b');
+
+  // Verify clamping of >99 down to 99 and persistence across restarts.
+  await h1.handlers.get('codex.preferencesSet')({ fiveHourLow: 150 }); // 150 clamps to 99
+  const h2 = codexHarness(t, { run: runAgy, runCodex, store: sharedStore });
+  const reloadedAgy = await h2.handlers.get('accounts.read')();
+  const reloadedCodex = await h2.handlers.get('codex.read')();
+  assert.equal(reloadedAgy.fiveHourLow, 25);
+  assert.equal(reloadedAgy.weeklyLow, 1);
+  assert.equal(reloadedCodex.fiveHourLow, 99);
+  assert.equal(reloadedCodex.weeklyLow, 10);
+});
