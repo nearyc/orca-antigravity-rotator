@@ -1,6 +1,7 @@
 import { createCockpitCodexSource, createCockpitSource } from './clients/cockpit-client.mjs';
 import { orcaCommandEnv, resolveOrcaBinary, runOrca } from './clients/orca-cli.mjs';
 import { POLL_SECONDS } from './core/config.mjs';
+import { createControlServer, DEFAULT_CONTROL_PORT } from './core/control-server.mjs';
 import { parseAccountResult } from './providers/antigravity/accounts.mjs';
 import { createAntigravityController } from './providers/antigravity/controller.mjs';
 import { defaultAgySettingsPath, readProviderState, writeProviderMode } from './providers/antigravity/fallback.mjs';
@@ -33,6 +34,8 @@ export {
   consumeCodexResetCredit,
   createCodexController,
   createCodexSseRelay,
+  createControlServer,
+  DEFAULT_CONTROL_PORT,
   defaultAgySettingsPath,
   defaultCodexConfigPath,
   findExpiringResetCreditCandidate,
@@ -70,6 +73,8 @@ export function createWorker(orca, {
   redeemResetCredit = undefined,
   resolveAccountHome = undefined,
   codexSseRelay = undefined,
+  enableControlServer = undefined,
+  controlPort = DEFAULT_CONTROL_PORT,
 } = {}) {
   const antigravity = createAntigravityController(orca, {
     run,
@@ -96,6 +101,16 @@ export function createWorker(orca, {
   // In production (`run === runOrca`) both platforms run concurrently on the shared timer.
   // Legacy Antigravity-only unit test harnesses pass a mock `run` without Codex options.
   const codexAutoActive = enableCodex ?? (run === runOrca || Boolean(runCodex) || Boolean(readCockpitCodex));
+  const controlActive = enableControlServer ?? (run === runOrca);
+  const controlServer = controlActive
+    ? createControlServer({
+        antigravity,
+        codex,
+        preferredPort: controlPort,
+        log: (msg) => orca.log(msg),
+      })
+    : null;
+  if (controlServer) void controlServer.start();
 
   const subscriptions = [
     orca.commands.register('rotate-now', () => antigravity.manualSelect('recommended')),
@@ -137,6 +152,7 @@ export function createWorker(orca, {
     dispose() {
       antigravity.dispose();
       codex.dispose();
+      void controlServer?.stop();
       cancel(timer);
       for (const subscription of subscriptions) subscription?.dispose();
     },

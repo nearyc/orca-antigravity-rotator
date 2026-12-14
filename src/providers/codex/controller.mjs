@@ -1444,11 +1444,24 @@ export function createCodexController(orca, {
     return { success: true };
   }
 
+  function autoFallbackNow(reason) {
+    if (operation || saving || switching || disposed) return refusal('正在读取或切换，请稍后再试。');
+    return exclusive(async () => {
+      await ready;
+      syncConfigState();
+      if (configState.error) return refusal(configState.error);
+      if (!prefs.apiFallback || prefs.fallbackMode === 'off') return refusal('未开启「全低切 API」保底。');
+      if (!raw) await readAccounts(false, false);
+      return switchToApiMode(true, { reason });
+    });
+  }
+
   return {
     read: async () => { await ready; syncConfigState(); return snapshot(); },
     refresh,
     manualSelect,
     manualSetProvider,
+    autoFallbackNow,
     manualRedeemResetCredit,
     toggleSkip,
     setPreferences,

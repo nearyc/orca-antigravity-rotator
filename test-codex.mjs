@@ -17,6 +17,7 @@ import {
   AUTO_REDEEM_WINDOW_MS,
   codexAuthPaths,
   createCodexSseRelay,
+  createControlServer,
   createWorker,
   findExpiringResetCreditCandidate,
   parseCodexOrcaSnapshot,
@@ -1010,4 +1011,148 @@ test('Codex SSE relay: rejects WebSocket upgrades with 426, streams HTTP SSE, an
   assert.equal(st.relayActive, true);
   assert.equal(readCodexConfigState(legacyCfg).openaiBaseUrl, `http://127.0.0.1:${st.relayPort}/v1`);
   assert.equal(readFileSync(backupAuthPath, 'utf8'), origOAuth);
+});
+
+test('Control API & MCP server: guards Origin, reports compact status, and resolves recover actions cleanly', async (t) => {
+  let state = {
+    platform: 'codex',
+    providerMode: 'account',
+    autoFallbackActive: false,
+    apiFallback: true,
+    auto: false,
+    allLow: false,
+    paused: false,
+    nextId: 'b',
+    automationMode: 'plugin',
+    fallbackMode: 'openai-relay',
+    relayActive: false,
+    poolSummary: { usableCount: 1, eligibleCount: 2, nextRecoveryAt: NOW + HOUR },
+    accounts: [{
+      id: 'a',
+      active: true,
+      low: true,
+      valid: true,
+      fiveHour: { remaining: 0, valid: true, resetsAt: NOW + HOUR },
+      weekly: { remaining: 50, valid: true, resetsAt: NOW + 100 * HOUR },
+    }],
+    switchHistory: [],
+    error: null,
+    policy: '自动轮换未开启',
+  };
+  let refreshCount = 0;
+  let manualSelectCount = 0;
+  let autoFallbackCount = 0;
+  const mockCtrl = {
+    read: async () => structuredClone(state),
+    refresh: async () => { refreshCount += 1; return structuredClone(state); },
+    manualSelect: async (mode) => {
+      assert.equal(mode, 'next');
+      manualSelectCount += 1;
+      state = {
+        ...state,
+        nextId: null,
+        accounts: [{ ...state.accounts[0], id: 'b', low: false, fiveHour: { remaining: 95, valid: true, resetsAt: NOW + 5 * HOUR } }],
+        switchHistory: [{ kind: 'manual', at: NOW + 10, reason: 'switched to b', success: true }],
+      };
+      return { success: true };
+    },
+    autoFallbackNow: async () => {
+      autoFallbackCount += 1;
+      state = { ...state, providerMode: 'api', autoFallbackActive: true, relayActive: true };
+      return { success: true };
+    },
+    manualSetProvider: async () => ({ success: false, reason: 'should prefer autoFallbackNow' }),
+  };
+
+  const srv = createControlServer({ antigravity: mockCtrl, codex: mockCtrl, preferredPort: 0 });
+  const started = await srv.start();
+  t.after(() => srv.stop());
+  assert.ok(started?.port > 0);
+  const base = `http://127.0.0.1:${started.port}`;
+
+  // 1. Browser Origin header MUST be rejected (403)
+  const originRes = await fetch(`${base}/status`, { headers: { Origin: 'https://evil.example' } });
+  assert.equal(originRes.status, 403);
+
+  // 2. Health & compact status
+  const health = await (await fetch(`${base}/health`)).json();
+  assert.equal(health.ok, true);
+  assert.equal(health.mcpUrl, `${base}/mcp`);
+
+  const statusBody = await (await fetch(`${base}/status?platform=codex`)).json();
+  assert.equal(statusBody.platform, 'codex');
+  assert.equal(statusBody.hasAlternative, true);
+  assert.equal(statusBody.accounts, undefined);
+
+  // 3. Recover switches to reserve account even when auto=false
+  const rec1 = await (await fetch(`${base}/recover`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ platform: 'codex' }),
+  })).json();
+  assert.equal(rec1.action, 'switched_account');
+  assert.equal(rec1.retryRecommended, true);
+  assert.equal(refreshCount, 1);
+  assert.equal(manualSelectCount, 1);
+
+  // 4. Subsequent recover with failedSince <= lastSwitchAt reports already_switched (do not re-switch!)
+  const recAlready = await (await fetch(`${base}/recover`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ platform: 'codex', failedSince: NOW }),
+  })).json();
+  assert.equal(recAlready.action, 'already_switched');
+  assert.equal(recAlready.retryRecommended, true);
+  assert.equal(manualSelectCount, 1);
+
+  // 5. No reserve accounts + apiFallback=true triggers autoFallbackNow -> switched_to_api, then already_in_api
+  state = { ...state, nextId: null, allLow: true, switchHistory: [] };
+  const recApi = await (await fetch(`${base}/recover`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ platform: 'codex', allowApiFallback: true }),
+  })).json();
+  assert.equal(recApi.action, 'switched_to_api');
+  assert.equal(recApi.retryRecommended, true);
+  assert.equal(autoFallbackCount, 1);
+
+  const recInApi = await (await fetch(`${base}/recover`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ platform: 'codex' }),
+  })).json();
+  assert.equal(recInApi.action, 'already_in_api');
+  assert.equal(recInApi.retryRecommended, true);
+
+  // 6. Streamable HTTP MCP: GET returns 405, initialize/tools-list/tools-call work cleanly
+  const mcpGet = await fetch(`${base}/mcp`);
+  assert.equal(mcpGet.status, 405);
+
+  const init = await (await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+  })).json();
+  assert.equal(init.result.serverInfo.name, 'account-rotator');
+  assert.ok(init.result.instructions.length < 140);
+
+  const tools = await (await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+  })).json();
+  assert.deepEqual(tools.result.tools.map((x) => x.name), ['rotator_status', 'rotator_recover']);
+
+  const call = await (await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'rotator_recover', arguments: { platform: 'codex' } },
+    }),
+  })).json();
+  const parsed = JSON.parse(call.result.content[0].text);
+  assert.equal(parsed.action, 'already_in_api');
 });

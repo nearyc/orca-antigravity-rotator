@@ -744,11 +744,23 @@ export function createAntigravityController(orca, {
     return { success: true };
   }
 
+  function autoFallbackNow(reason) {
+    if (operation || saving || switching || disposed) return refusal('正在读取或切换，请稍后再试。');
+    return exclusive(async () => {
+      await ready;
+      syncProviderState();
+      if (providerState.error) return refusal(providerState.error);
+      if (!prefs.apiFallback) return refusal('未开启「全低切 API」保底。');
+      return switchProviderMode('api', true, { reason });
+    });
+  }
+
   return {
     read: async () => { await ready; syncProviderState(); return snapshot(); },
     refresh,
     manualSelect,
     manualSetProvider,
+    autoFallbackNow,
     toggleSkip,
     syncOrca,
     setPreferences,

@@ -10,7 +10,7 @@
   "author": { "name": "syharipf" },
   "repository": "https://github.com/Syharipf/orca-agy-rotator",
   "icon": "images/icon.png",
-  "engines": { "orca": ">=1.4.248" },
+  "engines": { "orca": ">=1.4.276" },
   "execution": "trusted-worker",
   "pluginApi": 1,
   "main": "src/worker.mjs",
@@ -44,7 +44,13 @@
         "command": "toggle-panel"
       }
     ],
-    "events": [{ "on": "workspace.changed" }]
+    "events": [{ "on": "workspace.changed" }],
+    "mcpServers": [
+      {
+        "name": "account-rotator",
+        "url": "http://127.0.0.1:18472/mcp"
+      }
+    ]
   },
   "capabilities": [
     { "kind": "workspace:read" },

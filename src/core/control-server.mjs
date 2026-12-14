@@ -1,0 +1,576 @@
+import http from 'node:http';
+import { cleanText } from './switch-history.mjs';
+
+export const DEFAULT_CONTROL_PORT = 18472;
+export const MCP_PROTOCOL_VERSION = '2025-03-26';
+
+// Kept intentionally tiny so every agent session pays minimal context overhead.
+export const MCP_INSTRUCTIONS = 'Check or recover Codex/Antigravity quota before reporting exhaustion or stalling.';
+
+const SWITCH_HISTORY_KINDS = new Set([
+  'auto',
+  'manual',
+  'api_fallback',
+  'api_recover',
+  'provider_manual',
+  'reset_credit',
+]);
+
+const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
+
+export const MCP_TOOLS = [
+  {
+    name: 'rotator_status',
+    description: 'Get compact quota, billing mode, and recent switch state for codex or antigravity.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        platform: {
+          type: 'string',
+          enum: ['codex', 'antigravity'],
+          description: 'Omit to inspect both platforms.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'rotator_recover',
+    description: 'Refresh quota and switch account or API fallback if exhausted. Returns action: retry/wake when already_switched, already_in_api, switched_account, or switched_to_api.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        platform: {
+          type: 'string',
+          enum: ['codex', 'antigravity'],
+        },
+        allowApiFallback: {
+          type: 'boolean',
+          description: 'Allow API fallback if enabled and no reserve account is available (default true).',
+        },
+        failedSince: {
+          type: 'number',
+          description: 'Optional epoch ms when the quota error occurred.',
+        },
+      },
+      required: ['platform'],
+      additionalProperties: false,
+    },
+  },
+];
+
+function normalizePlatform(value) {
+  const cleaned = cleanText(value).toLowerCase();
+  if (cleaned === 'codex') return 'codex';
+  if (cleaned === 'antigravity' || cleaned === 'agy') return 'antigravity';
+  return null;
+}
+
+function latestSwitchEntry(state) {
+  const list = Array.isArray(state?.switchHistory) ? state.switchHistory : [];
+  for (const entry of list) {
+    if (entry?.success && SWITCH_HISTORY_KINDS.has(entry.kind) && Number.isFinite(entry.at)) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+function compactWindow(win) {
+  if (!win) return null;
+  return {
+    remaining: Number.isFinite(win.remaining) ? win.remaining : null,
+    valid: Boolean(win.valid),
+    resetsAt: Number.isFinite(win.resetsAt) ? win.resetsAt : null,
+  };
+}
+
+export function buildCompactPlatformStatus(state) {
+  if (!state) return null;
+  const active = Array.isArray(state.accounts) ? state.accounts.find((a) => a.active) : null;
+  const last = latestSwitchEntry(state);
+  const inApiMode = state.providerMode === 'api';
+  const result = {
+    platform: state.platform ?? null,
+    providerMode: inApiMode ? 'api' : 'account',
+    autoFallbackActive: Boolean(state.autoFallbackActive),
+    apiFallbackEnabled: Boolean(state.apiFallback),
+    autoRotateEnabled: Boolean(state.auto),
+    allLow: Boolean(state.allLow),
+    paused: Boolean(state.paused),
+    hasAlternative: Boolean(state.nextId),
+    usableCount: state.poolSummary?.usableCount ?? 0,
+    eligibleCount: state.poolSummary?.eligibleCount ?? 0,
+    nextRecoveryAt: state.poolSummary?.nextRecoveryAt ?? null,
+    current: active
+      ? {
+          fiveHour: compactWindow(active.fiveHour),
+          weekly: compactWindow(active.weekly),
+          low: Boolean(active.low),
+          valid: Boolean(active.valid),
+        }
+      : null,
+    lastSwitchAt: last?.at ?? null,
+    lastSwitchKind: last?.kind ?? null,
+    lastSwitchReason: last?.reason ?? null,
+    error: state.error ?? null,
+    policy: state.policy ?? null,
+  };
+  if (state.platform === 'codex') {
+    result.automationMode = state.automationMode ?? 'plugin';
+    result.fallbackMode = state.fallbackMode ?? 'off';
+    result.relayActive = Boolean(state.relayActive);
+  }
+  return result;
+}
+
+function writeJson(res, statusCode, payload, extraHeaders = {}) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function readJsonBody(req, maxBytes = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        req.destroy();
+        reject(new Error('PAYLOAD_TOO_LARGE'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error('INVALID_JSON'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function listenOnPort(server, port) {
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      const addr = server.address();
+      resolve(typeof addr === 'object' && addr ? addr.port : port);
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, '127.0.0.1');
+  });
+}
+
+function jsonRpcError(id, code, message) {
+  return { jsonrpc: '2.0', id: id ?? null, error: { code, message } };
+}
+
+export function createControlServer({
+  antigravity,
+  codex,
+  preferredPort = DEFAULT_CONTROL_PORT,
+  log = () => {},
+} = {}) {
+  let server = null;
+  let boundPort = null;
+  let generation = 0;
+
+  const controllers = { antigravity, codex };
+
+  async function getStatus(platform = null) {
+    if (platform) {
+      const ctrl = controllers[platform];
+      if (!ctrl) throw new Error(`Unsupported platform: ${platform}`);
+      return buildCompactPlatformStatus(await ctrl.read());
+    }
+    const [agyState, codexState] = await Promise.all([
+      antigravity.read(),
+      codex.read(),
+    ]);
+    return {
+      antigravity: buildCompactPlatformStatus(agyState),
+      codex: buildCompactPlatformStatus(codexState),
+    };
+  }
+
+  async function recoverPlatform({ platform, allowApiFallback = true, failedSince = null } = {}) {
+    const normalized = normalizePlatform(platform);
+    if (!normalized || !controllers[normalized]) {
+      return {
+        action: 'blocked',
+        retryRecommended: false,
+        reason: 'platform must be "codex" or "antigravity".',
+      };
+    }
+    const ctrl = controllers[normalized];
+    const failedAt = Number.isFinite(failedSince) ? failedSince : null;
+    const allowApi = allowApiFallback !== false;
+
+    const beforeState = await ctrl.read();
+    const prevSwitchAt = latestSwitchEntry(beforeState)?.at ?? 0;
+
+    // Force a fresh quota read and let the controller apply its normal auto-switch/recovery rules immediately.
+    await ctrl.refresh(true, true);
+    const afterState = await ctrl.read();
+    const afterSwitch = latestSwitchEntry(afterState);
+    const afterSwitchAt = afterSwitch?.at ?? 0;
+    const compact = buildCompactPlatformStatus(afterState);
+
+    if (afterState.providerMode === 'api') {
+      const switchedNow = beforeState.providerMode !== 'api';
+      return {
+        action: switchedNow ? 'switched_to_api' : 'already_in_api',
+        retryRecommended: true,
+        reason: switchedNow
+          ? 'All usable accounts were exhausted; switched to API fallback mode. Retry or re-wake now.'
+          : 'Already running in API fallback mode. Retry or re-wake now.',
+        status: compact,
+      };
+    }
+
+    if (afterSwitchAt > prevSwitchAt) {
+      return {
+        action: 'switched_account',
+        retryRecommended: true,
+        reason: afterSwitch?.reason || 'Switched to a healthy account during fresh quota check. Retry or re-wake now.',
+        status: compact,
+      };
+    }
+
+    if (failedAt !== null && afterSwitchAt >= failedAt) {
+      return {
+        action: 'already_switched',
+        retryRecommended: true,
+        reason: afterSwitch?.reason || 'An account switch already completed after failedSince. Retry or re-wake now.',
+        status: compact,
+      };
+    }
+
+    if (afterState.error) {
+      return {
+        action: 'blocked',
+        retryRecommended: false,
+        reason: afterState.error,
+        status: compact,
+      };
+    }
+
+    if (afterState.paused) {
+      return {
+        action: 'blocked',
+        retryRecommended: false,
+        reason: afterState.policy || 'Automation is paused awaiting confirmation.',
+        status: compact,
+      };
+    }
+
+    if (afterState.nextId) {
+      const switched = await ctrl.manualSelect('next');
+      const finalState = await ctrl.read();
+      const finalCompact = buildCompactPlatformStatus(finalState);
+      if (switched?.success) {
+        return {
+          action: 'switched_account',
+          retryRecommended: true,
+          reason: 'Switched to next available reserve account. Retry or re-wake now.',
+          status: finalCompact,
+        };
+      }
+      return {
+        action: 'blocked',
+        retryRecommended: false,
+        reason: switched?.reason || 'Unable to switch to reserve account.',
+        status: finalCompact,
+      };
+    }
+
+    if (allowApi && afterState.apiFallback) {
+      const fallbackRes = typeof ctrl.autoFallbackNow === 'function'
+        ? await ctrl.autoFallbackNow('LLM 报无额度触发紧急 API 保底')
+        : await ctrl.manualSetProvider('api');
+      const finalState = await ctrl.read();
+      const finalCompact = buildCompactPlatformStatus(finalState);
+      if (fallbackRes?.success && finalState.providerMode === 'api') {
+        return {
+          action: 'switched_to_api',
+          retryRecommended: true,
+          reason: 'No reserve accounts available; activated API fallback mode. Retry or re-wake now.',
+          status: finalCompact,
+        };
+      }
+      return {
+        action: 'blocked',
+        retryRecommended: false,
+        reason: fallbackRes?.reason || 'API fallback is enabled but could not be activated.',
+        status: finalCompact,
+      };
+    }
+
+    return {
+      action: 'no_capacity',
+      retryRecommended: false,
+      reason: allowApi
+        ? 'No healthy reserve accounts available and API fallback is disabled.'
+        : 'No healthy reserve accounts available.',
+      status: compact,
+    };
+  }
+
+  async function handleMcpMessage(msg) {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+      return jsonRpcError(null, -32600, 'Invalid Request');
+    }
+    const { id, method, params } = msg;
+    // Notifications have no `id` and expect no JSON-RPC body.
+    if (id === undefined && typeof method === 'string' && method.startsWith('notifications/')) {
+      return null;
+    }
+    if (method === 'initialize') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          capabilities: { tools: {} },
+          serverInfo: { name: 'account-rotator', version: '1.1.0' },
+          instructions: MCP_INSTRUCTIONS,
+        },
+      };
+    }
+    if (method === 'ping') {
+      return { jsonrpc: '2.0', id, result: {} };
+    }
+    if (method === 'tools/list') {
+      return { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } };
+    }
+    if (method === 'tools/call') {
+      const toolName = params?.name;
+      const args = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
+      try {
+        if (toolName === 'rotator_status') {
+          const platform = args.platform === undefined ? null : normalizePlatform(args.platform);
+          if (args.platform !== undefined && !platform) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: JSON.stringify({ error: 'platform must be "codex" or "antigravity".' }) }],
+              },
+            };
+          }
+          const data = await getStatus(platform);
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { content: [{ type: 'text', text: JSON.stringify(data) }] },
+          };
+        }
+        if (toolName === 'rotator_recover') {
+          const data = await recoverPlatform({
+            platform: args.platform,
+            allowApiFallback: args.allowApiFallback,
+            failedSince: args.failedSince,
+          });
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { content: [{ type: 'text', text: JSON.stringify(data) }] },
+          };
+        }
+        return jsonRpcError(id, -32601, `Unknown tool: ${toolName}`);
+      } catch (err) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ error: err?.message || 'Internal error' }) }],
+          },
+        };
+      }
+    }
+    return jsonRpcError(id, -32601, `Method not found: ${method}`);
+  }
+
+  async function handleRequest(req, res) {
+    // Reject browser cross-origin requests and non-loopback Host headers (DNS rebinding guard).
+    if (req.headers?.origin) {
+      writeJson(res, 403, { error: 'Origin header rejected for local control API.' });
+      return;
+    }
+    const host = String(req.headers?.host || '');
+    if (host && !LOOPBACK_HOST_RE.test(host)) {
+      writeJson(res, 403, { error: 'Non-loopback Host header rejected.' });
+      return;
+    }
+
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    } catch {
+      writeJson(res, 400, { error: 'Invalid URL.' });
+      return;
+    }
+
+    const pathname = parsedUrl.pathname;
+
+    if (req.method === 'GET' && pathname === '/health') {
+      writeJson(res, 200, {
+        ok: true,
+        service: 'account-rotator-control',
+        port: boundPort,
+        mcpUrl: boundPort ? `http://127.0.0.1:${boundPort}/mcp` : null,
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/status') {
+      const rawPlatform = parsedUrl.searchParams.get('platform');
+      const platform = rawPlatform ? normalizePlatform(rawPlatform) : null;
+      if (rawPlatform && !platform) {
+        writeJson(res, 400, { error: 'platform must be "codex" or "antigravity".' });
+        return;
+      }
+      try {
+        writeJson(res, 200, await getStatus(platform));
+      } catch (err) {
+        writeJson(res, 500, { error: err?.message || 'Status read failed.' });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/recover') {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        writeJson(res, 400, { error: err?.message || 'Invalid JSON body.' });
+        return;
+      }
+      try {
+        const result = await recoverPlatform(body);
+        const code = result.action === 'blocked' && !result.status ? 400 : 200;
+        writeJson(res, code, result);
+      } catch (err) {
+        writeJson(res, 500, { error: err?.message || 'Recovery failed.' });
+      }
+      return;
+    }
+
+    if (pathname === '/mcp') {
+      if (req.method === 'GET') {
+        res.writeHead(405, { Allow: 'POST, DELETE' });
+        res.end();
+        return;
+      }
+      if (req.method === 'DELETE') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (req.method === 'POST') {
+        let payload;
+        try {
+          payload = await readJsonBody(req);
+        } catch {
+          writeJson(res, 400, jsonRpcError(null, -32700, 'Parse error'));
+          return;
+        }
+        if (Array.isArray(payload)) {
+          const replies = [];
+          for (const item of payload) {
+            const reply = await handleMcpMessage(item);
+            if (reply !== null) replies.push(reply);
+          }
+          if (!replies.length) {
+            res.writeHead(202);
+            res.end();
+            return;
+          }
+          writeJson(res, 200, replies);
+          return;
+        }
+        const reply = await handleMcpMessage(payload);
+        if (reply === null) {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        writeJson(res, 200, reply);
+        return;
+      }
+    }
+
+    writeJson(res, 404, { error: 'Not found.' });
+  }
+
+  async function start() {
+    if (server && boundPort) return { port: boundPort, mcpUrl: `http://127.0.0.1:${boundPort}/mcp` };
+    const myGen = generation;
+    const candidate = http.createServer((req, res) => {
+      void handleRequest(req, res).catch((err) => {
+        if (!res.headersSent) writeJson(res, 500, { error: err?.message || 'Internal error' });
+      });
+    });
+    candidate.headersTimeout = 30_000;
+    candidate.keepAliveTimeout = 15_000;
+
+    try {
+      const port = await listenOnPort(candidate, preferredPort);
+      if (myGen !== generation) {
+        try { candidate.closeAllConnections?.(); } catch { /* Best-effort cleanup. */ }
+        try { candidate.close(); } catch { /* Best-effort cleanup. */ }
+        return null;
+      }
+      server = candidate;
+      boundPort = port;
+      log(`账号轮换本地控制 API 与 MCP 已启动：http://127.0.0.1:${port}/mcp`);
+      return { port, mcpUrl: `http://127.0.0.1:${port}/mcp` };
+    } catch (err) {
+      try { candidate.close(); } catch { /* Best-effort cleanup. */ }
+      log(`无法启动本地控制 API / MCP（端口 ${preferredPort}）：${err?.code || err?.message || 'ERR'}`);
+      return null;
+    }
+  }
+
+  async function stop() {
+    generation += 1;
+    const active = server;
+    server = null;
+    boundPort = null;
+    if (!active) return;
+    await new Promise((resolve) => {
+      try { active.closeAllConnections?.(); } catch { /* Node <18.2 fallback. */ }
+      active.close(() => resolve());
+    });
+  }
+
+  return {
+    start,
+    stop,
+    getPort: () => boundPort,
+    getStatus,
+    recoverPlatform,
+  };
+}
