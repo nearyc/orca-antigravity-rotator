@@ -277,6 +277,7 @@
       <div class="switch-strip">
         <label class="toggle"><input id="auto" type="checkbox" disabled><span>自动轮换</span></label>
         <label class="toggle"><input id="api-fallback" type="checkbox" disabled><span>全低切 API</span></label>
+        <label class="toggle" title="切号或切入 API 保底后，自动续跑近期因额度/限流暂停的 Antigravity 聊天"><input id="agy-auto-continue" type="checkbox" disabled><span>切号后自动继续</span></label>
         <label class="toggle"><input id="mask" type="checkbox" disabled><span>隐藏邮箱</span></label>
       </div>
     </section>
@@ -401,6 +402,7 @@
         <label class="toggle"><input id="codex-auto" type="checkbox" disabled><span>自动轮换</span></label>
         <label class="toggle"><input id="codex-api-fallback" type="checkbox" disabled><span>全低切 API</span></label>
         <label class="toggle" title="重置券距过期 ≤ 10 分钟且账号非 100% 满额时自动兑换，防止过期浪费"><input id="codex-auto-redeem" type="checkbox" disabled><span>到期前 10m 用券</span></label>
+        <label class="toggle" title="切号或切入 API 保底后，自动续跑近期因额度/限流暂停的 Codex 聊天"><input id="codex-auto-continue" type="checkbox" disabled><span>切号后自动继续</span></label>
         <label class="toggle"><input id="codex-mask" type="checkbox" disabled><span>隐藏邮箱</span></label>
       </div>
     </section>
@@ -880,7 +882,7 @@
     $('switch-next').textContent = agyPending === 'accounts.switchNext' ? '切换中…' : '换下一号';
     $('recommend').disabled = blocked || !live || !state?.recommendedId;
     $('recommend').textContent = state?.switching || agyPending === 'accounts.rotateNow' ? '切换中…' : '切换推荐';
-    $('auto').disabled = $('mask').disabled = $('api-fallback').disabled = blocked || !state;
+    $('auto').disabled = $('mask').disabled = $('api-fallback').disabled = $('agy-auto-continue').disabled = blocked || !state;
     $('agy-five-hour-low').disabled = $('agy-weekly-low').disabled = blocked || !state;
     $('agy-src-orca').disabled = $('agy-src-cockpit').disabled = blocked || !state;
     $('toggle-provider').disabled = blocked || !state || !!state?.providerError;
@@ -891,6 +893,7 @@
     if (!agyBusy) {
       $('auto').checked = state.auto;
       $('api-fallback').checked = !!state.apiFallback;
+      $('agy-auto-continue').checked = !!state.autoContinue;
       $('mask').checked = state.masked;
       if (document.activeElement !== $('agy-five-hour-low')) $('agy-five-hour-low').value = String(fiveHourLow);
       if (document.activeElement !== $('agy-weekly-low')) $('agy-weekly-low').value = String(weeklyLow);
@@ -1117,6 +1120,7 @@
     $('codex-fallback-mode').disabled = blocked || !state;
     $('codex-cockpit-active-refresh').disabled = blocked || !state;
     $('codex-auto-redeem').disabled = blocked || !state;
+    $('codex-auto-continue').disabled = blocked || !state;
     $('codex-mask').disabled = blocked || !state;
     $('codex-five-hour-low').disabled = $('codex-weekly-low').disabled = blocked || !state;
     if (!state) return;
@@ -1137,6 +1141,7 @@
       $('codex-auto').checked = !!state.auto;
       $('codex-api-fallback').checked = !!state.apiFallback;
       $('codex-auto-redeem').checked = !!state.autoRedeemExpiringCredit;
+      $('codex-auto-continue').checked = !!state.autoContinue;
       $('codex-mask').checked = !!state.masked;
       if (document.activeElement !== $('codex-five-hour-low')) $('codex-five-hour-low').value = String(fiveHourLow);
       if (document.activeElement !== $('codex-weekly-low')) $('codex-weekly-low').value = String(weeklyLow);
@@ -1567,6 +1572,7 @@
   });
   $('agy-weekly-low').addEventListener('keydown', (event) => { if (event.key === 'Enter') event.target.blur(); });
   $('api-fallback').addEventListener('change', (event) => agyAction('preferences.set', { apiFallback: event.target.checked }));
+  $('agy-auto-continue').addEventListener('change', (event) => agyAction('preferences.set', { autoContinue: event.target.checked }));
   $('mask').addEventListener('change', (event) => agyAction('preferences.set', { masked: event.target.checked }));
   $('agy-resume').addEventListener('click', () => agyAction('preferences.set', { resume: true }, '已恢复自动轮换。'));
   $('toggle-provider').addEventListener('click', () => {
@@ -1628,6 +1634,7 @@
   $('codex-auto').addEventListener('change', (event) => codexAction('codex.preferencesSet', { auto: event.target.checked }));
   $('codex-api-fallback').addEventListener('change', (event) => codexAction('codex.preferencesSet', { apiFallback: event.target.checked }));
   $('codex-auto-redeem').addEventListener('change', (event) => codexAction('codex.preferencesSet', { autoRedeemExpiringCredit: event.target.checked }));
+  $('codex-auto-continue').addEventListener('change', (event) => codexAction('codex.preferencesSet', { autoContinue: event.target.checked }));
   $('codex-mask').addEventListener('change', (event) => codexAction('codex.preferencesSet', { masked: event.target.checked }));
   $('codex-five-hour-low').addEventListener('change', (event) => {
     const val = parseThresholdInput(event.target, codexState?.fiveHourLow ?? 10);

@@ -17,6 +17,7 @@ import {
   applyOpenAiRelayFallback,
   AUTO_REDEEM_WINDOW_MS,
   codexAuthPaths,
+  createAutoContinueRunner,
   createCodexSseRelay,
   createControlServer,
   createWorker,
@@ -1350,4 +1351,49 @@ test('Custom 5h and weekly low thresholds: default 10%/1%, clamp 1..99, persist 
   assert.equal(reloadedAgy.weeklyLow, 1);
   assert.equal(reloadedCodex.fiveHourLow, 99);
   assert.equal(reloadedCodex.weeklyLow, 10);
+});
+
+test('Auto-continue runner: resumes multiple rate-limit paused chats, skips normal done/working/terminals, and deduplicates per turn', async () => {
+  const sent = [];
+  const runner = createAutoContinueRunner({
+    agent: 'codex',
+    now: () => NOW,
+    staggerMs: 0,
+    run: async (args) => {
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return {
+          agents: [
+            { orcaSessionId: 's1', kind: 'chat', agent: 'codex', state: 'done', updatedAt: NOW - 10_000, lastAssistantMessage: "Codex couldn't finish this response" },
+            { orcaSessionId: 's2', kind: 'chat', agent: 'codex', state: 'done', updatedAt: NOW - 20_000, lastAssistantMessage: 'All tests passed.' },
+            { orcaSessionId: 's3', kind: 'chat', agent: 'codex', state: 'done', updatedAt: NOW - 30_000, lastAssistantMessage: '' },
+            { orcaSessionId: 's4', kind: 'chat', agent: 'codex', state: 'working', updatedAt: NOW - 5_000, lastAssistantMessage: 'rate limit' },
+            { orcaSessionId: 's5', kind: 'terminal', agent: 'codex', state: 'done', updatedAt: NOW - 5_000, lastAssistantMessage: 'rate limit' },
+            { orcaSessionId: 's6', kind: 'chat', agent: 'antigravity', state: 'done', updatedAt: NOW - 5_000, lastAssistantMessage: 'quota exceeded' },
+            { orcaSessionId: 's7', kind: 'chat', agent: 'codex', state: 'done', updatedAt: NOW - 60 * 60_000, lastAssistantMessage: 'rate limit' },
+          ],
+        };
+      }
+      if (args[0] === 'agent' && args[1] === 'read') {
+        const id = args[2];
+        if (id === 's1') return { state: 'done', entries: [{ kind: 'error', text: 'Usage limit reached' }] };
+        if (id === 's2') return { state: 'done', entries: [{ kind: 'message', role: 'assistant', text: 'All tests passed.' }] };
+        if (id === 's3') return { state: 'done', entries: [{ kind: 'message', role: 'assistant', text: '429 Too Many Requests' }] };
+        throw new Error('unexpected read ' + id);
+      }
+      if (args[0] === 'agent' && args[1] === 'send') {
+        sent.push(args[2]);
+        return { accepted: true };
+      }
+      return {};
+    },
+  });
+
+  const r1 = await runner.trigger({ reason: 'test' });
+  assert.equal(r1.resumed, 2);
+  assert.deepEqual(sent, ['s1', 's3']);
+
+  // Second trigger with same updatedAt must NOT resend!
+  const r2 = await runner.trigger({ reason: 'test-repeat' });
+  assert.equal(r2.resumed, 0);
+  assert.deepEqual(sent, ['s1', 's3']);
 });

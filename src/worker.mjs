@@ -9,6 +9,7 @@ import {
   previewCodexCockpitSync,
 } from './clients/cockpit-orca-sync.mjs';
 import { orcaCommandEnv, resolveOrcaBinary, runOrca } from './clients/orca-cli.mjs';
+import { createAutoContinueRunner, isRateLimitPausedTurn } from './core/auto-continue.mjs';
 import { POLL_SECONDS } from './core/config.mjs';
 import { createControlServer, DEFAULT_CONTROL_PORT } from './core/control-server.mjs';
 import { parseAccountResult } from './providers/antigravity/accounts.mjs';
@@ -41,6 +42,7 @@ export {
   AUTO_REDEEM_WINDOW_MS,
   codexAuthPaths,
   consumeCodexResetCredit,
+  createAutoContinueRunner,
   createCodexController,
   createCodexSseRelay,
   createControlServer,
@@ -51,6 +53,7 @@ export {
   executeAntigravityCockpitSync,
   executeCodexCockpitSync,
   findExpiringResetCreditCandidate,
+  isRateLimitPausedTurn,
   orcaCommandEnv,
   parseAccountResult,
   parseCodexOrcaSnapshot,

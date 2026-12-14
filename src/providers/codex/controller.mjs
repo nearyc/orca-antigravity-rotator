@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { CockpitError, createCockpitCodexSource, normalizedEmail } from '../../clients/cockpit-client.mjs';
 import { executeCodexCockpitSync, previewCodexCockpitSync } from '../../clients/cockpit-orca-sync.mjs';
 import { explain, OrcaFailure, refusal, runOrca } from '../../clients/orca-cli.mjs';
+import { createAutoContinueRunner } from '../../core/auto-continue.mjs';
 import {
   CIRCUIT_MAX,
   CIRCUIT_WINDOW,
@@ -116,6 +117,7 @@ export function createCodexController(orca, {
     autoRedeemExpiringCredit: false,
     fiveHourLow: FIVE_HOUR_THRESHOLD,
     weeklyLow: WEEKLY_THRESHOLD,
+    autoContinue: false,
     fallbackOrigin: null,
     excludedKeys: [],
   };
@@ -134,6 +136,13 @@ export function createCodexController(orca, {
   let statusQueue = Promise.resolve();
   let noticeSeq = 0;
   let lastSwitchNotice = null;
+
+  const autoContinuer = createAutoContinueRunner({
+    agent: 'codex',
+    run,
+    now,
+    log: (msg) => orca.log(msg),
+  });
 
   const safety = createSafetyTracker({
     cooldownMs: COOLDOWN,
@@ -222,6 +231,7 @@ export function createCodexController(orca, {
       autoRedeemExpiringCredit: saved?.autoRedeemExpiringCredit === true,
       fiveHourLow: clampThreshold(saved?.fiveHourLow, FIVE_HOUR_THRESHOLD),
       weeklyLow: clampThreshold(saved?.weeklyLow, WEEKLY_THRESHOLD),
+      autoContinue: saved?.autoContinue === true,
       fallbackOrigin: originStillActive ? origin : null,
       excludedKeys: sanitizeExcluded(saved?.excludedKeys),
     };
@@ -540,6 +550,7 @@ export function createCodexController(orca, {
       apiFallback: prefs.apiFallback,
       autoFallbackActive,
       autoRedeemExpiringCredit: prefs.autoRedeemExpiringCredit,
+      autoContinue: prefs.autoContinue,
       autoRedeemWindowMinutes: Math.round(AUTO_REDEEM_WINDOW_MS / 60_000),
       providerMode: providerStatus.mode,
       activeFallbackKind: providerStatus.activeFallbackKind,
@@ -746,6 +757,9 @@ export function createCodexController(orca, {
       if (automatically && !skipNotify) {
         notify('已自动切换 Codex 账号', formatCodexSwitchNotice(prefs.masked ? maskedLabel : rawLabel));
       }
+      if (prefs.autoContinue) {
+        void autoContinuer.trigger({ reason: '切换 Codex 账号' });
+      }
       return { success: true };
     } catch (err) {
       paused = true;
@@ -813,6 +827,9 @@ export function createCodexController(orca, {
         if (automatically) {
           safety.recordSwitch(now());
           notify('Codex 已自动切至 API 保底', text);
+        }
+        if (prefs.autoContinue) {
+          void autoContinuer.trigger({ reason: '切入 Codex System API 保底' });
         }
         return { success: true };
       }
@@ -925,6 +942,9 @@ export function createCodexController(orca, {
       if (automatically) {
         safety.recordSwitch(now());
         notify(isRelay ? 'Codex 已自动切至 API 网关保底' : 'Codex 已自动切至自定义 Provider 保底', text);
+      }
+      if (prefs.autoContinue) {
+        void autoContinuer.trigger({ reason: '切入 Codex API 保底' });
       }
       return { success: true };
     } catch (err) {
@@ -1384,6 +1404,9 @@ export function createCodexController(orca, {
     if (typeof input?.apiFallback === 'boolean') next.apiFallback = input.apiFallback;
     if (typeof input?.autoRedeemExpiringCredit === 'boolean') {
       next.autoRedeemExpiringCredit = input.autoRedeemExpiringCredit;
+    }
+    if (typeof input?.autoContinue === 'boolean') {
+      next.autoContinue = input.autoContinue;
     }
     const thresholdChanged = input?.fiveHourLow !== undefined || input?.weeklyLow !== undefined;
     if (input?.fiveHourLow !== undefined) next.fiveHourLow = clampThreshold(input.fiveHourLow, next.fiveHourLow);

@@ -1,6 +1,7 @@
 import { CockpitError, createCockpitSource, normalizedEmail } from '../../clients/cockpit-client.mjs';
 import { executeAntigravityCockpitSync, previewAntigravityCockpitSync } from '../../clients/cockpit-orca-sync.mjs';
 import { explain, OrcaFailure, refusal, runOrca } from '../../clients/orca-cli.mjs';
+import { createAutoContinueRunner } from '../../core/auto-continue.mjs';
 import {
   CIRCUIT_MAX,
   CIRCUIT_WINDOW,
@@ -50,6 +51,7 @@ export function createAntigravityController(orca, {
     autoFallbackActive: false,
     fiveHourLow: FIVE_HOUR_THRESHOLD,
     weeklyLow: WEEKLY_THRESHOLD,
+    autoContinue: false,
     excludedKeys: [],
   };
   let raw = null;
@@ -75,6 +77,12 @@ export function createAntigravityController(orca, {
     circuitMax: CIRCUIT_MAX,
   });
 
+  const autoContinuer = createAutoContinueRunner({
+    agent: 'antigravity',
+    run,
+    now,
+    log: (msg) => orca.log(msg),
+  });
   const historyStore = createHistoryStore({
     storage: orca.storage,
     key: HISTORY_KEY,
@@ -115,6 +123,7 @@ export function createAntigravityController(orca, {
       autoFallbackActive: saved?.autoFallbackActive === true && providerState.mode === 'api',
       fiveHourLow: clampThreshold(saved?.fiveHourLow, FIVE_HOUR_THRESHOLD),
       weeklyLow: clampThreshold(saved?.weeklyLow, WEEKLY_THRESHOLD),
+      autoContinue: saved?.autoContinue === true,
       excludedKeys: sanitizeExcluded(saved?.excludedKeys),
     };
     historyStore.load(savedHistory);
@@ -224,6 +233,7 @@ export function createAntigravityController(orca, {
     return {
       revision, syncedAt, error, switching, paused, auto: prefs.auto, masked: prefs.masked,
       source: prefs.source, apiFallback: prefs.apiFallback,
+      autoContinue: prefs.autoContinue,
       autoFallbackActive,
       providerMode: providerState.mode, providerError: providerState.error, allLow,
       identityUnavailable: raw?.identityUnavailable === true,
@@ -407,6 +417,9 @@ export function createAntigravityController(orca, {
       if (automatically && !skipNotify) {
         notify('已自动切换 Antigravity 账号', message);
       }
+      if (prefs.autoContinue) {
+        void autoContinuer.trigger({ reason: '切换 Antigravity 账号' });
+      }
       return { success: true };
     } catch (err) {
       paused = true;
@@ -467,6 +480,9 @@ export function createAntigravityController(orca, {
           if (automatically) {
             safety.recordSwitch(now());
             notify('已自动切换至 API 保底模式', `所有可用账号 Gemini 额度均低于阈值（5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}%），已写入 modelProvider: gemini。新开聊天或重开会话生效${keyHint}。`);
+          }
+          if (targetMode === 'api' && prefs.autoContinue) {
+            void autoContinuer.trigger({ reason: '切入 Antigravity API 保底' });
           }
         } else {
           const text = '已移除 modelProvider 并切回账号模式。若原对话仍在 API 模式运行，请新建聊天或重开会话以使用账号额度。';
@@ -728,6 +744,7 @@ export function createAntigravityController(orca, {
     if (typeof input?.masked === 'boolean') next.masked = input.masked;
     if (typeof input?.auto === 'boolean') next.auto = input.auto;
     if (typeof input?.apiFallback === 'boolean') next.apiFallback = input.apiFallback;
+    if (typeof input?.autoContinue === 'boolean') next.autoContinue = input.autoContinue;
     const thresholdChanged = input?.fiveHourLow !== undefined || input?.weeklyLow !== undefined;
     if (input?.fiveHourLow !== undefined) next.fiveHourLow = clampThreshold(input.fiveHourLow, next.fiveHourLow);
     if (input?.weeklyLow !== undefined) next.weeklyLow = clampThreshold(input.weeklyLow, next.weeklyLow);
