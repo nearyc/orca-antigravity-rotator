@@ -56,7 +56,7 @@
   .number { font-variant-numeric: tabular-nums; }
 
   /* Platform tabs */
-  .tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--muted); }
+  .tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--muted); }
   .tab { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px; min-width: 0; border: 1px solid transparent; border-radius: calc(var(--radius) - 3px); background: transparent; color: var(--quiet); font-size: 12.5px; font-weight: 600; padding: 3px 8px; transition: background .12s ease, color .12s ease, border-color .12s ease; }
   .tab[aria-selected="true"] { background: var(--card); color: var(--card-fg); border-color: var(--border); box-shadow: var(--shadow-xs); }
   .tab:not([aria-selected="true"]):hover { color: var(--fg); background: color-mix(in srgb, var(--card) 45%, transparent); }
@@ -201,6 +201,16 @@
   .history-item.failed { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
   .history-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
   .history-route { font-size: 11.5px; font-weight: 600; overflow-wrap: anywhere; }
+  .dsh-provider-list { display: grid; gap: 9px; }
+  .dsh-provider-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .dsh-model-list { display: grid; gap: 6px; }
+  .dsh-model-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); min-width: 0; }
+  .dsh-model-row.disabled { opacity: .65; }
+  .dsh-model-info { display: grid; gap: 2px; min-width: 0; flex: 1; }
+  .dsh-model-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; font-weight: 600; }
+  .dsh-model-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .dsh-profile-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 6px; }
+  .dsh-profile-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); font-size: 11.5px; }
   .rules { margin: 0; padding-inline-start: 16px; display: grid; gap: 4px; font-size: 11px; color: var(--quiet); }
   [hidden] { display: none !important; }
 
@@ -226,6 +236,10 @@
     <button id="tab-btn-codex" class="tab" type="button" role="tab" aria-selected="false" aria-controls="tab-codex">
       <span>Codex</span>
       <span id="tab-pill-codex" class="tab-pill">—</span>
+    </button>
+    <button id="tab-btn-deepseek" class="tab" type="button" role="tab" aria-selected="false" aria-controls="tab-deepseek">
+      <span>DeepSeek</span>
+      <span id="tab-pill-deepseek" class="tab-pill">—</span>
     </button>
   </nav>
 
@@ -533,6 +547,79 @@
       </div>
     </details>
   </div>
+
+  <!-- ==================== DeepSeek (dsh) Tab ==================== -->
+  <div id="tab-deepseek" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-deepseek" hidden>
+    <div id="dsh-notice" class="message" role="status" aria-atomic="true" hidden></div>
+    <div id="dsh-error" class="message error" role="alert" hidden></div>
+
+    <section class="card" aria-label="DeepSeek 配置概览">
+      <div class="hero-top">
+        <div class="badges">
+          <span class="badge info">源：web</span>
+          <span id="dsh-sync-badge" class="badge">—</span>
+        </div>
+        <span id="dsh-updated" class="sync-pill" role="status">读取中…</span>
+      </div>
+      <p id="dsh-title" class="hero-title">DeepSeek (dsh) 多端配置与模型</p>
+
+      <div class="action-bar">
+        <button id="dsh-refresh" type="button" disabled>刷新</button>
+        <span class="quiet" style="padding:0 4px;">以 web 为准</span>
+        <button id="dsh-sync-all" class="primary" type="button" disabled>同步到全部 Profile</button>
+      </div>
+
+      <div class="stat-grid">
+        <div class="stat">
+          <span class="stat-label">已启用模型</span>
+          <span id="dsh-stat-models" class="stat-value number">—</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">默认模型</span>
+          <span id="dsh-stat-default" class="stat-value">—</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">Profile 同步</span>
+          <span id="dsh-stat-sync" class="stat-value number">—</span>
+        </div>
+      </div>
+
+      <div class="switch-strip">
+        <label class="toggle" title="在界面上开关模型或切换默认模型后，自动把配置同步到 acp / desktop / dsh-tui"><input id="dsh-auto-sync" type="checkbox" disabled><span>变更后自动同步其他 Profile</span></label>
+      </div>
+    </section>
+
+    <section class="card" aria-label="Profile 同步状态">
+      <div class="section-head">
+        <h2 class="section-title">目标 Profile 同步状态</h2>
+        <span id="dsh-extensions-summary" class="quiet"></span>
+      </div>
+      <div id="dsh-profile-list" class="dsh-profile-grid"></div>
+      <p id="dsh-profile-empty" class="quiet" hidden>未发现其他 Profile。</p>
+    </section>
+
+    <section class="stack" aria-label="Provider 与模型开关">
+      <div class="section-head">
+        <h2 class="section-title">模型开关（web）</h2>
+        <span class="quiet">关闭后将从配置文件移除，可随时重新开启</span>
+      </div>
+      <div id="dsh-providers" class="dsh-provider-list"></div>
+      <p id="dsh-empty" class="quiet">正在读取…</p>
+    </section>
+
+    <details class="card">
+      <summary>
+        <span class="summary-left"><span class="chev">▸</span><span>说明</span></span>
+      </summary>
+      <div class="details-body">
+        <ul class="rules">
+          <li>同步会将 <code>web</code> 的模型/Provider/通用 patch 条目（<code>cordis.patch.yml</code>）、扩展插件（<code>package.json</code>）与额外配置文件同步到 <code>acp</code>、<code>desktop</code>、<code>dsh-tui</code> 等。</li>
+          <li>各端特有的宿主入口（如 <code>dsh-acp-app</code>、<code>dsh-tui</code>）及桌面端 UI 偏好会被保留，不会被覆盖破坏。</li>
+          <li>被关闭的模型定义会安全保存在插件存储中，重新开启即可无损恢复。</li>
+        </ul>
+      </div>
+    </details>
+  </div>
 </main>
 
 <div id="codex-redeem-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="codex-redeem-title" hidden>
@@ -567,6 +654,18 @@
     </div>
   </div>
 </div>
+<div id="dsh-sync-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="dsh-sync-title" hidden>
+  <div class="modal-card">
+    <h2 id="dsh-sync-title" class="modal-title">确认将 web 配置同步到全部 Profile？</h2>
+    <div id="dsh-sync-preview-list" class="modal-grid"></div>
+    <label class="toggle"><input id="dsh-sync-install-deps" type="checkbox" checked><span>若插件依赖有变化，自动运行 pnpm install</span></label>
+    <p class="quiet">保留各端特有入口与桌面 UI 设置，对齐模型、通用配置与扩展插件。</p>
+    <div class="modal-actions">
+      <button id="dsh-sync-cancel" type="button">取消</button>
+      <button id="dsh-sync-confirm" class="primary" type="button">确认同步</button>
+    </div>
+  </div>
+</div>
 <script>
   const $ = (id) => document.getElementById(id);
   const scoreFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
@@ -584,11 +683,12 @@
   let activeTab = 'antigravity';
   try {
     const savedTab = globalThis.localStorage?.getItem('orca-rotator-active-tab');
-    if (savedTab === 'codex' || savedTab === 'antigravity') activeTab = savedTab;
+    if (savedTab === 'codex' || savedTab === 'antigravity' || savedTab === 'deepseek') activeTab = savedTab;
   } catch { /* ignore */ }
 
   let agyState = null;
   let codexState = null;
+  let dshState = null;
   let agyBusy = false;
   let agyPending = null;
   let agyNoticeId = 0;
@@ -603,12 +703,14 @@
   let pendingSyncPlatform = null;
 
   function setActiveTab(tab) {
-    activeTab = tab === 'codex' ? 'codex' : 'antigravity';
+    activeTab = tab === 'codex' ? 'codex' : tab === 'deepseek' ? 'deepseek' : 'antigravity';
     try { globalThis.localStorage?.setItem('orca-rotator-active-tab', activeTab); } catch { /* ignore */ }
     $('tab-btn-antigravity').setAttribute('aria-selected', String(activeTab === 'antigravity'));
     $('tab-btn-codex').setAttribute('aria-selected', String(activeTab === 'codex'));
+    $('tab-btn-deepseek').setAttribute('aria-selected', String(activeTab === 'deepseek'));
     $('tab-antigravity').hidden = activeTab !== 'antigravity';
     $('tab-codex').hidden = activeTab !== 'codex';
+    $('tab-deepseek').hidden = activeTab !== 'deepseek';
   }
 
   function resetCountdown(resetsAt, now) {
@@ -1480,9 +1582,193 @@
     }
   }
 
+  /* ==================== DeepSeek (dsh) Render & Actions ==================== */
+  let dshNoticeId = 0;
+
+  function showDshNotice(text) {
+    const id = ++dshNoticeId;
+    const el = $('dsh-notice');
+    el.textContent = text;
+    el.hidden = !text;
+    if (text) setTimeout(() => { if (dshNoticeId === id) el.hidden = true; }, 4500);
+  }
+
+  async function dshAction(method, input, fallbackNotice) {
+    if (!host) return null;
+    try {
+      const next = await host.request(method, input);
+      if (next && typeof next === 'object' && 'providers' in next) {
+        receiveDsh(next);
+      }
+      if (fallbackNotice && !next?.error) showDshNotice(fallbackNotice);
+      return next;
+    } catch (err) {
+      $('dsh-error').textContent = err?.message || String(err);
+      $('dsh-error').hidden = false;
+      return null;
+    }
+  }
+
+  function receiveDsh(next) {
+    dshState = next;
+    renderDsh();
+  }
+
+  function renderDsh() {
+    const s = dshState;
+    if (!s) return;
+    const blocked = Boolean(s.busy) || !host;
+
+    $('dsh-refresh').disabled = blocked;
+    $('dsh-sync-all').disabled = blocked || !s.targets?.length;
+    $('dsh-auto-sync').disabled = blocked;
+    $('dsh-auto-sync').checked = Boolean(s.autoSync);
+
+    if (s.notice) showDshNotice(s.notice);
+    $('dsh-error').textContent = s.error || '';
+    $('dsh-error').hidden = !s.error;
+    $('dsh-updated').textContent = s.updatedAt ? ageText(s.updatedAt, Date.now()) : '已就绪';
+
+    const pill = $('tab-pill-deepseek');
+    pill.textContent = s.totalCount ? `${s.enabledCount}/${s.totalCount}` : '—';
+    pill.className = `tab-pill${s.allInSync ? ' good' : ' warn'}`;
+
+    const syncBadge = $('dsh-sync-badge');
+    syncBadge.textContent = s.allInSync ? '全部已同步' : '有待同步';
+    syncBadge.className = `badge ${s.allInSync ? 'good' : 'warn'}`;
+
+    $('dsh-stat-models').textContent = `${s.enabledCount} / ${s.totalCount}`;
+    $('dsh-stat-default').textContent = s.defaultModel ? s.defaultModel.model : '未设置';
+    const syncedCount = (s.targets || []).filter((t) => t.inSync).length;
+    const totalTargets = (s.targets || []).length;
+    $('dsh-stat-sync').textContent = totalTargets ? `${syncedCount} / ${totalTargets}` : '0';
+
+    $('dsh-extensions-summary').textContent = s.extensions?.length
+      ? `扩展插件：${s.extensions.join('、')}`
+      : '暂无额外扩展插件';
+
+    const profileList = $('dsh-profile-list');
+    const targets = s.targets || [];
+    $('dsh-profile-empty').hidden = targets.length > 0;
+    profileList.replaceChildren(...targets.map((t) => {
+      const item = node('div', null, 'dsh-profile-item');
+      item.append(node('strong', t.name));
+      const parts = [];
+      if (t.patchChanged) parts.push('配置');
+      if (t.pkgChanged) parts.push('插件');
+      if (t.extraChangedCount > 0) parts.push(`文件×${t.extraChangedCount}`);
+      const badge = node('span', t.inSync ? '已同步' : `待同步(${parts.join('/')})`, `badge ${t.inSync ? 'good' : 'warn'}`);
+      item.append(badge);
+      return item;
+    }));
+
+    const providersEl = $('dsh-providers');
+    const providers = s.providers || [];
+    $('dsh-empty').hidden = providers.length > 0;
+    if (!providers.length) $('dsh-empty').textContent = '未在 web/cordis.patch.yml 中找到 Provider。';
+
+    providersEl.replaceChildren(...providers.map((p) => {
+      const card = node('div', null, 'card');
+      const head = node('div', null, 'dsh-provider-head');
+      const left = node('div', null, 'badges');
+      left.append(node('strong', p.id));
+      if (p.api) left.append(node('span', p.api, 'badge outline'));
+      head.append(left);
+      if (p.baseURL) head.append(node('span', p.baseURL, 'quiet'));
+      card.append(head);
+
+      const list = node('div', null, 'dsh-model-list');
+      for (const m of p.models || []) {
+        const row = node('div', null, `dsh-model-row${m.enabled ? '' : ' disabled'}`);
+        const info = node('div', null, 'dsh-model-info');
+        const title = node('div', null, 'dsh-model-title');
+        title.append(node('span', m.name || m.id));
+        if (m.name && m.id && m.name !== m.id) {
+          title.append(node('code', m.id));
+        }
+        if (m.isDefault) {
+          title.append(node('span', '默认', 'badge good'));
+        }
+        if (Number.isFinite(m.contextWindow)) {
+          title.append(node('span', `${Math.round(m.contextWindow / 1000)}k`, 'badge'));
+        }
+        info.append(title);
+
+        const actions = node('div', null, 'dsh-model-actions');
+        if (m.enabled && !m.isDefault) {
+          const defBtn = node('button', '设为默认', 'ghost compact');
+          defBtn.type = 'button';
+          defBtn.disabled = blocked;
+          defBtn.addEventListener('click', () => {
+            void dshAction('deepseek.setDefaultModel', { providerId: p.id, modelId: m.id });
+          });
+          actions.append(defBtn);
+        }
+
+        const toggleLabel = node('label', null, 'toggle');
+        toggleLabel.title = m.isDefault ? '当前默认模型不可直接关闭，请先切换默认模型' : (m.enabled ? '关闭此模型' : '启用此模型');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = Boolean(m.enabled);
+        cb.disabled = blocked || Boolean(m.isDefault);
+        cb.addEventListener('change', (ev) => {
+          void dshAction('deepseek.toggleModel', {
+            providerId: p.id,
+            modelId: m.id,
+            enabled: ev.target.checked,
+          });
+        });
+        toggleLabel.append(cb);
+        actions.append(toggleLabel);
+
+        row.append(info, actions);
+        list.append(row);
+      }
+      card.append(list);
+      return card;
+    }));
+  }
+
   /* ==================== Event Bindings ==================== */
   $('tab-btn-antigravity').addEventListener('click', () => setActiveTab('antigravity'));
   $('tab-btn-codex').addEventListener('click', () => setActiveTab('codex'));
+  $('tab-btn-deepseek').addEventListener('click', () => setActiveTab('deepseek'));
+
+  $('dsh-refresh').addEventListener('click', () => dshAction('deepseek.refresh'));
+  $('dsh-auto-sync').addEventListener('change', (ev) => {
+    void dshAction('deepseek.preferencesSet', { autoSync: ev.target.checked });
+  });
+
+  function closeDshSyncModal() {
+    $('dsh-sync-modal').hidden = true;
+  }
+
+  $('dsh-sync-all').addEventListener('click', async () => {
+    if (!host) return;
+    const preview = await dshAction('deepseek.previewSync');
+    if (!preview?.targets) return;
+    const list = $('dsh-sync-preview-list');
+    list.replaceChildren(...preview.targets.map((t) => {
+      const row = node('div', null, 'modal-row');
+      row.append(node('span', t.name, 'quiet'));
+      const diffs = [];
+      if (t.patchChanged) diffs.push('模型与配置');
+      if (t.pkgChanged) diffs.push('插件依赖');
+      if (t.extraChangedCount > 0) diffs.push(`文件×${t.extraChangedCount}`);
+      row.append(node('strong', t.inSync ? '已同步' : `将更新：${diffs.join('、')}`));
+      return row;
+    }));
+    $('dsh-sync-modal').hidden = false;
+  });
+  $('dsh-sync-cancel').addEventListener('click', closeDshSyncModal);
+  $('dsh-sync-modal').addEventListener('click', (ev) => {
+    if (ev.target === $('dsh-sync-modal')) closeDshSyncModal();
+  });
+  $('dsh-sync-confirm').addEventListener('click', () => {
+    const installDeps = $('dsh-sync-install-deps').checked;
+    closeDshSyncModal();
+    void dshAction('deepseek.syncAll', { installDeps });
+  });
 
   function closeSyncModal() {
     pendingSyncPlatform = null;
@@ -1658,6 +1944,7 @@
     if (event.key === 'Escape') {
       if (!$('codex-redeem-modal').hidden) closeRedeemModal();
       if (!$('cockpit-sync-modal').hidden) closeSyncModal();
+      if (!$('dsh-sync-modal').hidden) closeDshSyncModal();
     }
   });
   $('codex-redeem-confirm').addEventListener('click', () => {
@@ -1683,8 +1970,10 @@
     }
     $('refresh').disabled = false;
     $('codex-refresh').disabled = false;
+    $('dsh-refresh').disabled = false;
     host.on('accounts.changed', receiveAgy);
     host.on('codex.changed', receiveCodex);
+    host.on('deepseek.changed', receiveDsh);
     await Promise.all([
       host.request('accounts.read').then(receiveAgy).catch(() => {
         if (agyState) return;
@@ -1695,6 +1984,11 @@
         if (codexState) return;
         $('codex-sync').textContent = '失败';
         $('codex-empty').textContent = '请点击刷新重试。';
+      }),
+      host.request('deepseek.read').then(receiveDsh).catch(() => {
+        if (dshState) return;
+        $('dsh-updated').textContent = '失败';
+        $('dsh-empty').textContent = '请点击刷新重试。';
       }),
     ]);
   }

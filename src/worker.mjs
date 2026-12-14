@@ -17,6 +17,19 @@ import { createAntigravityController } from './providers/antigravity/controller.
 import { defaultAgySettingsPath, readProviderState, writeProviderMode } from './providers/antigravity/fallback.mjs';
 import { parseCodexOrcaSnapshot, parseCodexSelectResult, withCodexOrcaIdentity } from './providers/codex/accounts.mjs';
 import { createCodexController } from './providers/codex/controller.mjs';
+import { createDeepSeekController } from './providers/deepseek/controller.mjs';
+import {
+  defaultDshProfilesDir,
+  executeDshSync,
+  mergeCordisPatchEntries,
+  mergeProfilePackageJson,
+  parseCordisPatchYaml,
+  planDshSync,
+  readDshProfileSnapshot,
+  serializeCordisPatchYaml,
+  setDshDefaultModel,
+  toggleDshModel,
+} from './providers/deepseek/profiles.mjs';
 import {
   applyCustomProviderFallback,
   applyOpenAiRelayFallback,
@@ -46,30 +59,41 @@ export {
   createCodexController,
   createCodexSseRelay,
   createControlServer,
+  createDeepSeekController,
   decryptCockpitAccountFile,
   DEFAULT_CONTROL_PORT,
   defaultAgySettingsPath,
   defaultCodexConfigPath,
+  defaultDshProfilesDir,
   executeAntigravityCockpitSync,
   executeCodexCockpitSync,
+  executeDshSync,
   findExpiringResetCreditCandidate,
   isRateLimitPausedTurn,
+  mergeCordisPatchEntries,
+  mergeProfilePackageJson,
   orcaCommandEnv,
   parseAccountResult,
   parseCodexOrcaSnapshot,
   parseCodexSelectResult,
+  parseCordisPatchYaml,
   patchCodexConfigPreamble,
   planAntigravityCockpitSync,
   planCodexCockpitSync,
+  planDshSync,
   previewAntigravityCockpitSync,
   previewCodexCockpitSync,
   readCodexConfigState,
+  readDshProfileSnapshot,
   readProviderState,
   resolveCodexAccountHome,
   resolveCodexCliCommand,
   resolveOrcaBinary,
   restoreCustomProviderFallback,
   restoreOpenAiRelayFallback,
+  serializeCordisPatchYaml,
+  setDshDefaultModel,
+  toggleDshModel,
   withCodexOrcaIdentity,
   writeProviderMode,
 };
@@ -94,6 +118,7 @@ export function createWorker(orca, {
   codexSseRelay = undefined,
   enableControlServer = undefined,
   controlPort = DEFAULT_CONTROL_PORT,
+  dshProfilesDir = undefined,
 } = {}) {
   const antigravity = createAntigravityController(orca, {
     run,
@@ -115,6 +140,12 @@ export function createWorker(orca, {
     ...(redeemResetCredit ? { redeemResetCredit } : {}),
     ...(resolveAccountHome ? { resolveAccountHome } : {}),
     ...(codexSseRelay ? { sseRelay: codexSseRelay } : {}),
+  });
+
+  const deepseek = createDeepSeekController(orca, {
+    profilesDir: dshProfilesDir,
+    env,
+    now,
   });
 
   // In production (`run === runOrca`) both platforms run concurrently on the shared timer.
@@ -160,10 +191,18 @@ export function createWorker(orca, {
     orca.panels.handle('codex.syncFromCockpit', () => codex.syncFromCockpit()),
     orca.panels.handle('codex.preferencesSet', (input) => codex.setPreferences(input)),
     orca.panels.handle('codex.historyClear', () => codex.clearSwitchHistory()),
+    orca.panels.handle('deepseek.read', () => deepseek.read()),
+    orca.panels.handle('deepseek.refresh', () => deepseek.refresh()),
+    orca.panels.handle('deepseek.toggleModel', (input) => deepseek.toggleModel(input?.providerId, input?.modelId, input?.enabled)),
+    orca.panels.handle('deepseek.setDefaultModel', (input) => deepseek.setDefaultModel(input?.providerId, input?.modelId, input?.reasoningEffort)),
+    orca.panels.handle('deepseek.previewSync', () => deepseek.previewSync()),
+    orca.panels.handle('deepseek.syncAll', (input) => deepseek.syncAll(input)),
+    orca.panels.handle('deepseek.preferencesSet', (input) => deepseek.setPreferences(input)),
   ];
 
   void antigravity.refresh(false, false);
   if (codexAutoActive) void codex.refresh(false, false);
+  if (run === runOrca || dshProfilesDir) void deepseek.refresh();
 
   const timer = schedule(() => {
     const agyTask = antigravity.refresh(true, false);
@@ -175,6 +214,7 @@ export function createWorker(orca, {
     dispose() {
       antigravity.dispose();
       codex.dispose();
+      deepseek.dispose();
       void controlServer?.stop();
       cancel(timer);
       for (const subscription of subscriptions) subscription?.dispose();

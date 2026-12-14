@@ -1,0 +1,277 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  createWorker,
+  executeDshSync,
+  parseCordisPatchYaml,
+  planDshSync,
+  readDshProfileSnapshot,
+  serializeCordisPatchYaml,
+  setDshDefaultModel,
+  toggleDshModel,
+} from './src/worker.mjs';
+
+function makeMockOrca() {
+  const storage = new Map();
+  const handlers = new Map();
+  const emitted = [];
+  return {
+    storage: {
+      async get(k) { return storage.get(k); },
+      async set(k, v) { storage.set(k, v); },
+    },
+    panels: {
+      handle(name, fn) { handlers.set(name, fn); return { dispose() { handlers.delete(name); } }; },
+      post(event, data) { emitted.push({ event, data }); },
+    },
+    commands: { register() { return { dispose() {} }; } },
+    events: { on() { return { dispose() {} }; } },
+    statusBar: { set() {} },
+    notifications: { show() {} },
+    log() {},
+    handlers,
+    emitted,
+  };
+}
+
+const SAMPLE_WEB_PATCH = `# Your patch layer for this dsh profile
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      q1:
+        apiKeyEnv: ANTHROPIC_API_KEY
+        api: openai-responses
+        baseURL: https://chat-test.q1.com/v1
+        models:
+          - id: deepseek/deepseek-flash
+            name: deepseek-v4-flash
+            contextWindow: 1000000
+            input:
+              - text
+              - image
+          - id: gpt-6.3-astra
+            name: gpt-6.3-astra
+            contextWindow: 500000
+      q1-3:
+        apiKeyEnv: Q1_3_API_KEY
+        api: google-generative-ai
+        baseURL: https://chat-test.q1.com/v1beta
+        models:
+          - id: gemini-4-hydrogen
+            name: gemini-4-hydrogen
+            contextWindow: 500000
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: q1-3
+    model: gemini-4-hydrogen
+    reasoningEffort: low
+- id: llm-deepseek
+  name: "@deepseek-ai/dsh-llm-deepseek-api-key"
+  config:
+    models: []
+`;
+
+const SAMPLE_DESKTOP_PATCH = `# desktop patch
+- id: permission
+  name: "@deepseek-ai/dsh-permission-presets"
+  config:
+    defaultPreset: danger-full-access
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      q1:
+        models:
+          - id: old-model
+            name: old-model
+- id: locale
+  name: "@deepseek-ai/dsh-client-locale"
+  config:
+    preference: zh
+`;
+
+const SAMPLE_ACP_PATCH = `- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers: {}
+- id: acp
+  name: "@deepseek-ai/dsh-acp"
+  config:
+    provider: q1
+    model: old-model
+`;
+
+async function createTempProfiles() {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-profiles-test-'));
+  await fs.mkdir(path.join(root, 'web'), { recursive: true });
+  await fs.mkdir(path.join(root, 'desktop'), { recursive: true });
+  await fs.mkdir(path.join(root, 'acp'), { recursive: true });
+  await fs.mkdir(path.join(root, 'dsh-tui'), { recursive: true });
+
+  await fs.writeFile(path.join(root, 'web', 'cordis.patch.yml'), SAMPLE_WEB_PATCH, 'utf8');
+  await fs.writeFile(path.join(root, 'web', 'package.json'), JSON.stringify({
+    name: 'dsh-profile-web',
+    private: true,
+    dependencies: { '@local/dsh-video': 'file:C:/NeePrograms/dsh-video/local-dsh-video-0.2.1.tgz' },
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@local/dsh-video'] } },
+  }, null, 2));
+
+  await fs.writeFile(path.join(root, 'desktop', 'cordis.patch.yml'), SAMPLE_DESKTOP_PATCH, 'utf8');
+  await fs.writeFile(path.join(root, 'desktop', 'package.json'), JSON.stringify({
+    name: 'dsh-profile-desktop',
+    private: true,
+    dependencies: {},
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] } },
+  }, null, 2));
+
+  await fs.writeFile(path.join(root, 'acp', 'cordis.patch.yml'), SAMPLE_ACP_PATCH, 'utf8');
+  await fs.writeFile(path.join(root, 'acp', 'package.json'), JSON.stringify({
+    name: 'dsh-profile-acp',
+    private: true,
+    dependencies: { '@deepseek-ai/dsh-hook-protocol': '0.2.2-rc.5' },
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-acp-app'] } },
+  }, null, 2));
+
+  await fs.writeFile(path.join(root, 'dsh-tui', 'cordis.patch.yml'), SAMPLE_ACP_PATCH, 'utf8');
+  await fs.writeFile(path.join(root, 'dsh-tui', 'package.json'), JSON.stringify({
+    name: 'dsh-profile-dsh-tui',
+    private: true,
+    dependencies: { '@deepseek-harness-tui/dsh-tui': '0.20.2' },
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-harness-tui/dsh-tui'] } },
+  }, null, 2));
+
+  return root;
+}
+
+test('YAML parser round-trips cordis.patch.yml preserving comments and empty arrays', () => {
+  const parsed = parseCordisPatchYaml(SAMPLE_WEB_PATCH);
+  assert.equal(parsed.headerComments.length, 1);
+  assert.equal(parsed.entries.length, 3);
+  assert.equal(parsed.entries[0].config.providers.q1.models[0].id, 'deepseek/deepseek-flash');
+  assert.deepEqual(parsed.entries[2].config.models, []);
+
+  const reparsed = parseCordisPatchYaml(serializeCordisPatchYaml(parsed));
+  assert.deepEqual(reparsed.entries, parsed.entries);
+});
+
+test('toggleDshModel disables non-default model and restores it at original position', async () => {
+  const root = await createTempProfiles();
+  try {
+    await assert.rejects(
+      () => toggleDshModel({ profilesDir: root, disabledModels: {}, providerId: 'q1-3', modelId: 'gemini-4-hydrogen', enabled: false }),
+      /默认模型/,
+    );
+
+    const res1 = await toggleDshModel({
+      profilesDir: root,
+      disabledModels: {},
+      providerId: 'q1',
+      modelId: 'deepseek/deepseek-flash',
+      enabled: false,
+    });
+    assert.ok(res1.disabledModels.q1['deepseek/deepseek-flash']);
+
+    const snap1 = await readDshProfileSnapshot({ profilesDir: root, disabledModels: res1.disabledModels });
+    assert.equal(snap1.enabledCount, 2);
+    assert.equal(snap1.totalCount, 3);
+    const q1 = snap1.providers.find((p) => p.id === 'q1');
+    assert.equal(q1.models.find((m) => m.id === 'deepseek/deepseek-flash').enabled, false);
+
+    const res2 = await toggleDshModel({
+      profilesDir: root,
+      disabledModels: res1.disabledModels,
+      providerId: 'q1',
+      modelId: 'deepseek/deepseek-flash',
+      enabled: true,
+    });
+    assert.deepEqual(res2.disabledModels, {});
+
+    const snap2 = await readDshProfileSnapshot({ profilesDir: root, disabledModels: res2.disabledModels });
+    assert.equal(snap2.enabledCount, 3);
+    assert.equal(snap2.providers.find((p) => p.id === 'q1').models[0].id, 'deepseek/deepseek-flash');
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('executeDshSync mirrors web models and extensions while preserving target host entries', async () => {
+  const root = await createTempProfiles();
+  try {
+    const planBefore = await planDshSync({ profilesDir: root });
+    assert.equal(planBefore.targets.length, 3);
+    assert.ok(planBefore.targets.every((t) => !t.inSync));
+
+    const installCalls = [];
+    const res = await executeDshSync({
+      profilesDir: root,
+      installDeps: true,
+      runCmd: async (cmd, args, opts) => {
+        installCalls.push({ cmd, args, cwd: opts.cwd });
+      },
+    });
+    assert.equal(res.results.length, 3);
+    assert.equal(installCalls.length, 3);
+
+    const desktopPatch = parseCordisPatchYaml(await fs.readFile(path.join(root, 'desktop', 'cordis.patch.yml'), 'utf8'));
+    assert.ok(desktopPatch.entries.some((e) => e.id === 'permission'));
+    assert.ok(desktopPatch.entries.some((e) => e.id === 'locale'));
+    const desktopPiAi = desktopPatch.entries.find((e) => e.id === 'llm-pi-ai');
+    assert.equal(desktopPiAi.config.providers.q1.models[0].id, 'deepseek/deepseek-flash');
+
+    const acpPatch = parseCordisPatchYaml(await fs.readFile(path.join(root, 'acp', 'cordis.patch.yml'), 'utf8'));
+    const acpEntry = acpPatch.entries.find((e) => e.id === 'acp');
+    assert.equal(acpEntry.config.provider, 'q1-3');
+    assert.equal(acpEntry.config.model, 'gemini-4-hydrogen');
+
+    const acpPkg = JSON.parse(await fs.readFile(path.join(root, 'acp', 'package.json'), 'utf8'));
+    assert.equal(acpPkg.dependencies['@deepseek-ai/dsh-hook-protocol'], '0.2.2-rc.5');
+    assert.equal(acpPkg.dependencies['@local/dsh-video'], 'file:C:/NeePrograms/dsh-video/local-dsh-video-0.2.1.tgz');
+    assert.deepEqual(acpPkg.dsh.profile.bundles, [
+      '@deepseek-ai/dsh-base',
+      '@deepseek-ai/dsh-acp-app',
+      '@local/dsh-video',
+    ]);
+
+    const planAfter = await planDshSync({ profilesDir: root });
+    assert.ok(planAfter.targets.every((t) => t.inSync));
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('worker deepseek handlers support toggleModel with autoSync and setDefaultModel', async () => {
+  const root = await createTempProfiles();
+  const orca = makeMockOrca();
+  const worker = createWorker(orca, {
+    run: async () => JSON.stringify({ accounts: [], activeAccount: null }),
+    enableCodex: false,
+    enableControlServer: false,
+    dshProfilesDir: root,
+  });
+  try {
+    const initial = await orca.handlers.get('deepseek.read')();
+    assert.equal(initial.enabledCount, 3);
+    assert.equal(initial.allInSync, false);
+
+    await orca.handlers.get('deepseek.preferencesSet')({ autoSync: true });
+    const afterToggle = await orca.handlers.get('deepseek.toggleModel')({
+      providerId: 'q1',
+      modelId: 'gpt-6.3-astra',
+      enabled: false,
+    });
+    assert.equal(afterToggle.enabledCount, 2);
+    assert.equal(afterToggle.allInSync, true);
+
+    await setDshDefaultModel({ profilesDir: root, providerId: 'q1', modelId: 'deepseek/deepseek-flash' });
+    const snap = await orca.handlers.get('deepseek.refresh')();
+    assert.equal(snap.defaultModel.model, 'deepseek/deepseek-flash');
+  } finally {
+    worker.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
