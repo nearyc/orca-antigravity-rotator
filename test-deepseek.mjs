@@ -275,3 +275,38 @@ test('worker deepseek handlers support toggleModel with autoSync and setDefaultM
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test('worker supports switching sourceProfile template (e.g. acp -> others) without leaking host-only entries', async () => {
+  const root = await createTempProfiles();
+  const orca = makeMockOrca();
+  const acpExtraPatch = `${SAMPLE_ACP_PATCH}- id: agent-team
+  name: "@deepseek-ai/dsh-agent-team"
+  config:
+    defaultEnabled: true
+    maxTasks: 256
+`;
+  await fs.writeFile(path.join(root, 'acp', 'cordis.patch.yml'), acpExtraPatch, 'utf8');
+
+  const worker = createWorker(orca, {
+    run: async () => JSON.stringify({ accounts: [], activeAccount: null }),
+    enableCodex: false,
+    enableControlServer: false,
+    dshProfilesDir: root,
+  });
+  try {
+    const switched = await orca.handlers.get('deepseek.preferencesSet')({ sourceProfile: 'acp' });
+    assert.equal(switched.sourceProfile, 'acp');
+    assert.deepEqual(switched.profiles, ['web', 'acp', 'desktop', 'dsh-tui']);
+    assert.equal(switched.allInSync, false);
+
+    const synced = await orca.handlers.get('deepseek.syncAll')({ installDeps: false });
+    assert.equal(synced.allInSync, true);
+
+    const webPatch = parseCordisPatchYaml(await fs.readFile(path.join(root, 'web', 'cordis.patch.yml'), 'utf8'));
+    assert.ok(webPatch.entries.some((e) => e.id === 'agent-team' && e.config?.defaultEnabled === true));
+    assert.ok(!webPatch.entries.some((e) => e.id === 'acp'));
+  } finally {
+    worker.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

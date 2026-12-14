@@ -556,7 +556,7 @@
     <section class="card" aria-label="DeepSeek 配置概览">
       <div class="hero-top">
         <div class="badges">
-          <span class="badge info">源：web</span>
+          <span id="dsh-source-badge" class="badge info">模板：web</span>
           <span id="dsh-sync-badge" class="badge">—</span>
         </div>
         <span id="dsh-updated" class="sync-pill" role="status">读取中…</span>
@@ -565,7 +565,9 @@
 
       <div class="action-bar">
         <button id="dsh-refresh" type="button" disabled>刷新</button>
-        <span class="quiet" style="padding:0 4px;">以 web 为准</span>
+        <select id="dsh-source-select" aria-label="选择模板 Profile" title="选择作为同步与编辑基准的模板 Profile" style="width:auto;min-width:96px;" disabled>
+          <option value="web">模板：web</option>
+        </select>
         <button id="dsh-sync-all" class="primary" type="button" disabled>同步到全部 Profile</button>
       </div>
 
@@ -600,7 +602,7 @@
 
     <section class="stack" aria-label="Provider 与模型开关">
       <div class="section-head">
-        <h2 class="section-title">模型开关（web）</h2>
+        <h2 id="dsh-models-title" class="section-title">模型开关（web）</h2>
         <span class="quiet">关闭后将从配置文件移除，可随时重新开启</span>
       </div>
       <div id="dsh-providers" class="dsh-provider-list"></div>
@@ -613,7 +615,7 @@
       </summary>
       <div class="details-body">
         <ul class="rules">
-          <li>同步会将 <code>web</code> 的模型/Provider/通用 patch 条目（<code>cordis.patch.yml</code>）、扩展插件（<code>package.json</code>）与额外配置文件同步到 <code>acp</code>、<code>desktop</code>、<code>dsh-tui</code> 等。</li>
+          <li>可在顶部切换任意 Profile（<code>web</code>、<code>acp</code>、<code>desktop</code>、<code>dsh-tui</code> 等）作为模板，将它的模型/Provider/通用 patch 条目（<code>cordis.patch.yml</code>）、扩展插件（<code>package.json</code>）与额外配置文件传播到其他 Profile。</li>
           <li>各端特有的宿主入口（如 <code>dsh-acp-app</code>、<code>dsh-tui</code>）及桌面端 UI 偏好会被保留，不会被覆盖破坏。</li>
           <li>被关闭的模型定义会安全保存在插件存储中，重新开启即可无损恢复。</li>
         </ul>
@@ -1619,10 +1621,25 @@
     if (!s) return;
     const blocked = Boolean(s.busy) || !host;
 
+    const src = s.sourceProfile || 'web';
     $('dsh-refresh').disabled = blocked;
     $('dsh-sync-all').disabled = blocked || !s.targets?.length;
     $('dsh-auto-sync').disabled = blocked;
     $('dsh-auto-sync').checked = Boolean(s.autoSync);
+
+    const srcSelect = $('dsh-source-select');
+    const profiles = Array.isArray(s.profiles) && s.profiles.length ? s.profiles : [src];
+    srcSelect.replaceChildren(...profiles.map((p) => {
+      const opt = document.createElement('option');
+      opt.value = p;
+      opt.textContent = `模板：${p}`;
+      return opt;
+    }));
+    srcSelect.value = src;
+    srcSelect.disabled = blocked || profiles.length <= 1;
+
+    $('dsh-source-badge').textContent = `模板：${src}`;
+    $('dsh-models-title').textContent = `模型开关（${src}）`;
 
     if (s.notice) showDshNotice(s.notice);
     $('dsh-error').textContent = s.error || '';
@@ -1735,6 +1752,10 @@
   $('tab-btn-deepseek').addEventListener('click', () => setActiveTab('deepseek'));
 
   $('dsh-refresh').addEventListener('click', () => dshAction('deepseek.refresh'));
+  $('dsh-source-select').addEventListener('change', (ev) => {
+    const val = ev.target.value;
+    if (val) void dshAction('deepseek.preferencesSet', { sourceProfile: val });
+  });
   $('dsh-auto-sync').addEventListener('change', (ev) => {
     void dshAction('deepseek.preferencesSet', { autoSync: ev.target.checked });
   });
@@ -1747,6 +1768,7 @@
     if (!host) return;
     const preview = await dshAction('deepseek.previewSync');
     if (!preview?.targets) return;
+    $('dsh-sync-title').textContent = `确认将 ${preview.sourceProfile || dshState?.sourceProfile || 'web'} 配置同步到全部 Profile？`;
     const list = $('dsh-sync-preview-list');
     list.replaceChildren(...preview.targets.map((t) => {
       const row = node('div', null, 'modal-row');

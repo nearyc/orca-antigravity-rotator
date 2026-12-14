@@ -6,7 +6,8 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-export const SOURCE_PROFILE = 'web';
+export const DEFAULT_SOURCE_PROFILE = 'web';
+export const SOURCE_PROFILE = DEFAULT_SOURCE_PROFILE;
 export const HOST_BUNDLES = new Set([
   '@deepseek-ai/dsh-base',
   '@deepseek-ai/dsh-web-app',
@@ -349,13 +350,14 @@ export async function listDshProfiles(profilesDir) {
     const hasPkg = await fs.access(path.join(dir, 'package.json')).then(() => true, () => false);
     if (hasPatch || hasPkg) names.push(entry.name);
   }
-  names.sort((a, b) => (a === SOURCE_PROFILE ? -1 : b === SOURCE_PROFILE ? 1 : a.localeCompare(b)));
+  names.sort((a, b) => (a === DEFAULT_SOURCE_PROFILE ? -1 : b === DEFAULT_SOURCE_PROFILE ? 1 : a.localeCompare(b)));
   return names;
 }
 
-// --- Sync planning (web -> acp, desktop, dsh-tui, etc.) ---
+// --- Sync planning (sourceProfile -> other profiles) ---
 
 export function mergeCordisPatchEntries(sourceEntries, targetEntries) {
+  const targetIds = new Set(targetEntries.map((e) => e?.id).filter(Boolean));
   const sourceById = new Map();
   for (const entry of sourceEntries) {
     if (entry && typeof entry === 'object' && entry.id) {
@@ -388,6 +390,8 @@ export function mergeCordisPatchEntries(sourceEntries, targetEntries) {
 
   for (const entry of sourceEntries) {
     if (entry && typeof entry === 'object' && entry.id && !seenIds.has(entry.id)) {
+      // Do not propagate acp-only entry to non-acp profiles that didn't have it.
+      if (entry.id === 'acp' && !targetIds.has('acp')) continue;
       result.push(cloneJson(entry));
       seenIds.add(entry.id);
     }
@@ -401,6 +405,7 @@ export function mergeProfilePackageJson(sourcePkg, targetPkg) {
   const srcDeps = sourcePkg?.dependencies ?? {};
   const dstDeps = { ...(next.dependencies ?? {}) };
   for (const [pkg, ver] of Object.entries(srcDeps)) {
+    if (HOST_BUNDLES.has(pkg) && !(pkg in dstDeps)) continue;
     dstDeps[pkg] = ver;
   }
   next.dependencies = dstDeps;
@@ -437,13 +442,21 @@ async function listExtraFiles(dir, prefix = '') {
   return files;
 }
 
-export async function planDshSync({ profilesDir = defaultDshProfilesDir() } = {}) {
+export async function planDshSync({
+  profilesDir = defaultDshProfilesDir(),
+  sourceProfile = DEFAULT_SOURCE_PROFILE,
+} = {}) {
   const allProfiles = await listDshProfiles(profilesDir);
-  if (!allProfiles.includes(SOURCE_PROFILE)) {
-    throw new Error(`未找到源配置目录：${path.join(profilesDir, SOURCE_PROFILE)}`);
+  const activeSource = allProfiles.includes(sourceProfile)
+    ? sourceProfile
+    : allProfiles.includes(DEFAULT_SOURCE_PROFILE)
+      ? DEFAULT_SOURCE_PROFILE
+      : allProfiles[0];
+  if (!activeSource) {
+    throw new Error(`未找到任何可用配置目录：${profilesDir}`);
   }
 
-  const sourceDir = path.join(profilesDir, SOURCE_PROFILE);
+  const sourceDir = path.join(profilesDir, activeSource);
   const sourcePatchRaw = await readTextSafe(path.join(sourceDir, 'cordis.patch.yml'));
   const sourceParsed = parseCordisPatchYaml(sourcePatchRaw ?? '[]');
   const sourcePkg = await readJsonSafe(path.join(sourceDir, 'package.json'));
@@ -451,7 +464,7 @@ export async function planDshSync({ profilesDir = defaultDshProfilesDir() } = {}
 
   const targets = [];
   for (const name of allProfiles) {
-    if (name === SOURCE_PROFILE) continue;
+    if (name === activeSource) continue;
     const dir = path.join(profilesDir, name);
     const targetPatchRaw = await readTextSafe(path.join(dir, 'cordis.patch.yml'));
     const targetParsed = parseCordisPatchYaml(targetPatchRaw ?? '[]');
@@ -485,17 +498,19 @@ export async function planDshSync({ profilesDir = defaultDshProfilesDir() } = {}
 
   return {
     profilesDir,
-    sourceProfile: SOURCE_PROFILE,
+    profiles: allProfiles,
+    sourceProfile: activeSource,
     targets,
   };
 }
 
 export async function executeDshSync({
   profilesDir = defaultDshProfilesDir(),
+  sourceProfile = DEFAULT_SOURCE_PROFILE,
   installDeps = true,
   runCmd = execFileAsync,
 } = {}) {
-  const plan = await planDshSync({ profilesDir });
+  const plan = await planDshSync({ profilesDir, sourceProfile });
   const results = [];
 
   for (const target of plan.targets) {
@@ -517,7 +532,7 @@ export async function executeDshSync({
     for (const rel of target.changedExtraFiles) {
       const dstPath = path.join(target.dir, rel);
       await fs.mkdir(path.dirname(dstPath), { recursive: true });
-      await fs.copyFile(path.join(profilesDir, SOURCE_PROFILE, rel), dstPath);
+      await fs.copyFile(path.join(profilesDir, plan.sourceProfile, rel), dstPath);
     }
 
     let installStatus = 'skipped';
@@ -553,9 +568,12 @@ export async function executeDshSync({
 
 export async function readDshProfileSnapshot({
   profilesDir = defaultDshProfilesDir(),
+  sourceProfile = DEFAULT_SOURCE_PROFILE,
   disabledModels = {},
 } = {}) {
-  const sourceDir = path.join(profilesDir, SOURCE_PROFILE);
+  const syncPlan = await planDshSync({ profilesDir, sourceProfile });
+  const activeSource = syncPlan.sourceProfile;
+  const sourceDir = path.join(profilesDir, activeSource);
   const patchPath = path.join(sourceDir, 'cordis.patch.yml');
   const patchRaw = await readTextSafe(patchPath);
   if (patchRaw === null) {
@@ -613,11 +631,11 @@ export async function readDshProfileSnapshot({
   const pkg = await readJsonSafe(path.join(sourceDir, 'package.json'));
   const bundles = Array.isArray(pkg?.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles : [];
   const extensions = bundles.filter((b) => !HOST_BUNDLES.has(b));
-  const syncPlan = await planDshSync({ profilesDir });
 
   return {
     profilesDir,
-    sourceProfile: SOURCE_PROFILE,
+    profiles: syncPlan.profiles,
+    sourceProfile: activeSource,
     defaultModel: defaultProvider && defaultModel
       ? { provider: defaultProvider, model: defaultModel, reasoningEffort: defaultEffort }
       : null,
@@ -638,12 +656,13 @@ export async function readDshProfileSnapshot({
 
 export async function toggleDshModel({
   profilesDir = defaultDshProfilesDir(),
+  sourceProfile = DEFAULT_SOURCE_PROFILE,
   disabledModels = {},
   providerId,
   modelId,
   enabled,
 } = {}) {
-  const sourceDir = path.join(profilesDir, SOURCE_PROFILE);
+  const sourceDir = path.join(profilesDir, sourceProfile);
   const patchPath = path.join(sourceDir, 'cordis.patch.yml');
   const patchRaw = await readTextSafe(patchPath);
   if (patchRaw === null) throw new Error(`未找到 ${patchPath}`);
@@ -689,11 +708,12 @@ export async function toggleDshModel({
 
 export async function setDshDefaultModel({
   profilesDir = defaultDshProfilesDir(),
+  sourceProfile = DEFAULT_SOURCE_PROFILE,
   providerId,
   modelId,
   reasoningEffort = undefined,
 } = {}) {
-  const sourceDir = path.join(profilesDir, SOURCE_PROFILE);
+  const sourceDir = path.join(profilesDir, sourceProfile);
   const patchPath = path.join(sourceDir, 'cordis.patch.yml');
   const patchRaw = await readTextSafe(patchPath);
   if (patchRaw === null) throw new Error(`未找到 ${patchPath}`);
