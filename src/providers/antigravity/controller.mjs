@@ -423,7 +423,7 @@ export function createAntigravityController(orca, {
         const chatOk = recovering
           ? (checked.chatHostUsesAgy || checked.chatUsesAgy || checked.routeStatus === 'probing')
           : checked.chatUsesAgy;
-        if (checked.activeAccountId !== raw.activeAccountId || checked.identityUnavailable ||
+        if ((!recovering && checked.activeAccountId !== raw.activeAccountId) || checked.identityUnavailable ||
           checked.accounts.find(({ id }) => id === targetId)?.orcaId !== orcaId ||
           (automatically && !chatOk)) {
           observe(checked, now());

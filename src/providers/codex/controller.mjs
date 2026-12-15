@@ -786,16 +786,25 @@ export function createCodexController(orca, {
         const orcaFresh = await readOrcaFull();
         if (disposed) return refusal('插件已停止。');
         const checked = withCodexOrcaIdentity(raw, orcaFresh);
-        if (checked.activeAccountId !== raw.activeAccountId ||
-          checked.accounts.find(({ id }) => id === targetId)?.orcaAccountArg !== targetArg) {
+        const freshTargetArg = checked.accounts.find(({ id }) => id === targetId)?.orcaAccountArg;
+        // During API-fallback recovery we just restored ~/.codex/auth.json from API key back to OAuth,
+        // so checked.activeAccountId legitimately changes from API/null to the restored OAuth account.
+        if ((!recovering && checked.activeAccountId !== raw.activeAccountId) || freshTargetArg !== targetArg) {
           observe(checked, now());
           return refusal('Codex 本机选中账号已变化，请刷新后重试。');
         }
         const at = now();
         const rankedChecked = rankAccounts(checked, at, rankingOptions());
-        const expectedId = recovering ? rankedChecked.best?.id : chooseAutomaticTarget(rankedChecked, activeSince, at, UPGRADE_MINUTES)?.id;
-        if (expectedId !== targetId) {
-          return refusal('Codex 额度状态已变化，已取消自动切换。');
+        if (recovering) {
+          const targetStillHealthy = rankedChecked.accounts.some((acc) => acc.id === targetId && acc.switchable && acc.valid && !acc.low);
+          if (!targetStillHealthy) {
+            return refusal('Codex 目标恢复账号额度已变化，已取消自动切回。');
+          }
+        } else {
+          const expectedId = chooseAutomaticTarget(rankedChecked, activeSince, at, UPGRADE_MINUTES)?.id;
+          if (expectedId !== targetId) {
+            return refusal('Codex 额度状态已变化，已取消自动切换。');
+          }
         }
       }
       const selection = await run(['account', 'select', '--agent', 'codex', '--account', targetArg, '--json']);
@@ -1139,6 +1148,7 @@ export function createCodexController(orca, {
     if (recoveryTarget) {
       const switched = await select(recoveryTarget.id, automatically, { skipNotify: true, recovering: true });
       if (!switched?.success) {
+        if (switched?.reason) orca.log(`Codex 自动恢复切回账号失败：${switched.reason}`);
         // Problem 5 fix: ONLY roll back config/auth if Orca did NOT commit the account switch!
         if (!switched?.committed && originBefore) {
           try {

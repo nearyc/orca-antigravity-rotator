@@ -1520,3 +1520,129 @@ test('Features #5-#7: manual resume records history, Codex prefers reset credit 
   const afterReset = await ctrl.read();
   assert.equal(afterReset.apiFallbackStats.totalMs, 0);
 });
+
+test('Codex Cockpit + openai-relay auto-recovers when restoring auth.json changes System Default identity', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-codex-recover-loop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const codexConfigPath = join(dir, 'config.toml');
+  const authPath = join(dir, 'auth.json');
+  writeFileSync(codexConfigPath, 'model_provider = "openai"\n', 'utf8');
+  writeFileSync(authPath, JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: 'oauth-a' } }), 'utf8');
+  writeFileSync(join(dir, 'auth.api-fallback.json'), JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: 'sk-relay-test' }), 'utf8');
+
+  const applied = applyOpenAiRelayFallback(codexConfigPath, {
+    fallbackBaseUrl: 'http://127.0.0.1:18471/v1',
+    targetBaseUrl: 'https://chat-test.q1.com/v1',
+    localProxyPort: 18471,
+    apiKey: 'sk-relay-test',
+    previousAccountId: 'a',
+    now: () => NOW - HOUR,
+  });
+
+  let activeHost = null; // On System Default while in API relay mode
+  const store = new Map([
+    ['codex-panel-preferences', {
+      auto: true,
+      automationMode: 'plugin',
+      source: 'cockpit',
+      apiFallback: true,
+      autoFallbackActive: true,
+      fallbackMode: 'openai-relay',
+      fallbackBaseUrl: 'https://chat-test.q1.com/v1',
+      fallbackOrigin: applied.origin,
+    }],
+    ['codex-switch-history', []],
+  ]);
+  const orca = {
+    storage: {
+      async get(k) { return store.get(k); },
+      async set(k, v) { store.set(k, v); },
+    },
+    panels: { post() {}, handle() { return { dispose() {} }; } },
+    host: { async call() { return {}; } },
+    log() {},
+  };
+
+  const ctrl = createCodexController(orca, {
+    now: () => NOW,
+    codexConfigPath,
+    env: {},
+    sseRelay: {
+      async ensureStarted() { return { localBaseUrl: 'http://127.0.0.1:18471/v1', port: 18471 }; },
+      async stop() {},
+      status() { return { running: true, port: 18471 }; },
+    },
+    readCockpit: async () => ({
+      source: 'cockpit',
+      latestQuotaUpdatedAt: NOW,
+      accounts: [
+        {
+          id: 'cpt-a',
+          email: 'a@example.test',
+          workspaceLabel: 'Personal',
+          providerAccountId: 'pid-a',
+          workspaceAccountId: 'wid-a',
+          usage: {
+            status: 'ok',
+            updatedAt: NOW,
+            session: { usedPercent: 0, resetsAt: NOW + 4 * HOUR },
+            weekly: { usedPercent: 40, resetsAt: NOW + 96 * HOUR },
+          },
+        },
+        {
+          id: 'cpt-b',
+          email: 'b@example.test',
+          workspaceLabel: 'Personal',
+          providerAccountId: 'pid-b',
+          workspaceAccountId: 'wid-b',
+          usage: {
+            status: 'ok',
+            updatedAt: NOW,
+            session: { usedPercent: 0, resetsAt: NOW + 4 * HOUR },
+            weekly: { usedPercent: 15, resetsAt: NOW + 96 * HOUR },
+          },
+        },
+      ],
+    }),
+    run: async (args) => {
+      if (args[1] === 'select') {
+        activeHost = args[5] === 'system' ? null : args[5];
+        return {
+          codex: {
+            activeAccountId: activeHost,
+            activeAccountIdsByRuntime: { host: activeHost, wsl: {} },
+            accounts: [
+              codexAccountRow('a', 'a@example.test'),
+              codexAccountRow('b', 'b@example.test'),
+            ],
+            systemDefault: null,
+          },
+        };
+      }
+      // Reflect real auth.json state: apikey during API mode, chatgpt OAuth right after restoreOpenAiRelayFallback!
+      const auth = JSON.parse(readFileSync(authPath, 'utf8'));
+      const isApiKey = auth.auth_mode === 'apikey' || Boolean(auth.OPENAI_API_KEY);
+      return {
+        codex: {
+          activeAccountId: activeHost,
+          activeAccountIdsByRuntime: { host: activeHost, wsl: {} },
+          accounts: [
+            codexAccountRow('a', 'a@example.test'),
+            codexAccountRow('b', 'b@example.test'),
+          ],
+          systemDefault: isApiKey
+            ? { hasAuth: true, authKind: 'apikey', email: null }
+            : { hasAuth: true, authKind: 'chatgpt', email: 'a@example.test', providerAccountId: 'pid-a', workspaceAccountId: 'wid-a' },
+        },
+        rateLimits: { codex: null, inactiveCodexAccounts: [] },
+      };
+    },
+  });
+  t.after(() => ctrl.dispose());
+
+  const res = await ctrl.refresh(true, false);
+  assert.equal(res.providerMode, 'account');
+  assert.equal(res.autoFallbackActive, false);
+  assert.equal(activeHost, 'b');
+  assert.ok(res.switchHistory.some((h) => h.kind === 'api_recover'));
+});
