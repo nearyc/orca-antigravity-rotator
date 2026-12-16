@@ -1646,3 +1646,15 @@ test('Codex Cockpit + openai-relay auto-recovers when restoring auth.json change
   assert.equal(activeHost, 'b');
   assert.ok(res.switchHistory.some((h) => h.kind === 'api_recover'));
 });
+
+test('withCodexOrcaIdentity classifies Cockpit API_KEY providers as api_key_account instead of not_in_orca', () => {
+  const mapped = withCodexOrcaIdentity({
+    source: 'cockpit',
+    latestQuotaUpdatedAt: NOW,
+    accounts: [
+      { id: 'api-key-3fda9e11', email: '', workspaceLabel: 'q1', planType: 'API_KEY', usage: null },
+    ],
+  }, { accounts: [], activeAccountId: null });
+  assert.equal(mapped.accounts[0].unswitchableReason, 'api_key_account');
+  assert.equal(mapped.accounts[0].switchable, false);
+});

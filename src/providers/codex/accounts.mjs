@@ -278,7 +278,13 @@ export function withCodexOrcaIdentity(cockpit, orca) {
     let matchedOrca = null;
     let unswitchableReason = null;
 
-    if (account.usage?.isApiKeyAccount) {
+    const isApiKeyAccount = Boolean(
+      account.usage?.isApiKeyAccount ||
+      String(account.planType || '').toUpperCase() === 'API_KEY' ||
+      String(account.id || '').startsWith('api-key-'),
+    );
+
+    if (isApiKeyAccount) {
       unswitchableReason = 'api_key_account';
     } else if (!orca) {
       unswitchableReason = 'orca_unavailable';
