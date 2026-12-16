@@ -1460,19 +1460,23 @@ export function createCodexController(orca, {
   }
 
   function manualSetProvider(targetMode) {
-    if (operation || saving || switching || disposed) return refusal('正在读取或切换，请稍后再试。');
+    if (saving || switching || disposed) return refusal('正在读取或切换，请稍后再试。');
     if (targetMode !== 'api' && targetMode !== 'account') return refusal('不支持的计费模式。');
-    return exclusive(async () => {
-      await ready;
-      syncConfigState();
-      if (configState.error) return refusal(configState.error);
-      if (!raw) await readAccounts(false, false);
-      if (targetMode === 'account') {
-        const ranked = raw ? rankAccounts(raw, now(), rankingOptions()) : null;
-        const best = ranked?.best ?? null;
-        return recoverToAccountMode(best, false);
-      }
-      return switchToApiMode(false);
+    const waitOp = operation ? operation.catch(() => {}) : Promise.resolve();
+    return waitOp.then(() => {
+      if (saving || switching || disposed) return refusal('正在读取或切换，请稍后再试。');
+      return exclusive(async () => {
+        await ready;
+        syncConfigState();
+        if (configState.error) return refusal(configState.error);
+        if (!raw) await readAccounts(false, false);
+        if (targetMode === 'account') {
+          const ranked = raw ? rankAccounts(raw, now(), rankingOptions()) : null;
+          const best = ranked?.best ?? null;
+          return recoverToAccountMode(best, false);
+        }
+        return switchToApiMode(false);
+      });
     });
   }
 

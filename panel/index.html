@@ -2440,6 +2440,17 @@
         $('dsh-empty').textContent = '请点击刷新重试。';
       }),
     ]);
+
+    setInterval(() => {
+      if (!host || document.hidden) return;
+      const now = Date.now();
+      if (agyState?.syncedAt && now - agyState.syncedAt > 90_000) {
+        void host.request('accounts.read').then(receiveAgy).catch(() => {});
+      }
+      if (codexState?.checkedAt && now - codexState.checkedAt > 90_000) {
+        void host.request('codex.read').then(receiveCodex).catch(() => {});
+      }
+    }, 30_000);
   }
   void connect();
 </script>
