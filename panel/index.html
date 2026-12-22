@@ -743,9 +743,10 @@
       <span id="pm-checked" class="quiet number">—</span>
     </div>
     <p id="pm-url-display" class="account-name" style="font-size:13px; margin:4px 0 8px;">http://127.0.0.1:19099/</p>
-    <div class="action-bar" style="grid-template-columns: 1fr 1fr 1fr;">
+    <div class="action-bar" style="grid-template-columns: 1fr 1fr;">
       <button id="pm-start-open" class="primary" type="button">启动并打开</button>
       <button id="pm-open-only" type="button">仅打开</button>
+      <button id="pm-stop" type="button">停止面板</button>
       <button id="pm-refresh" type="button">检测状态</button>
     </div>
     <div class="stat-grid" style="margin-top:8px;">
@@ -2279,6 +2280,7 @@
   $('pm-refresh').addEventListener('click', () => { void pmRefresh(); });
   $('pm-start-open').addEventListener('click', () => { void pmCall('proxyMonitor.startAndOpen'); });
   $('pm-open-only').addEventListener('click', () => { void pmCall('proxyMonitor.openOnly'); });
+  $('pm-stop').addEventListener('click', () => { void pmCall('proxyMonitor.stopDashboard'); });
   $('pm-start-mihomo').addEventListener('click', () => { void pmCall('proxyMonitor.startMihomo'); });
   $('pm-update-mihomo').addEventListener('click', () => { void pmCall('proxyMonitor.updateMihomo'); });
   $('pm-save').addEventListener('click', async () => {

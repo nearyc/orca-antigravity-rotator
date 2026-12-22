@@ -191,11 +191,31 @@ export function createProxyMonitorController(orca, {
     }
   }
 
+  async function stopDashboard() {
+    await ready;
+    if (disposed) return { success: false, reason: '插件已停止。' };
+    try {
+      if (process.platform === 'win32') {
+        const ps = `Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -like '*dashboard.mjs*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`;
+        await execProc('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps], { timeout: 10_000, windowsHide: true });
+      } else {
+        await execProc('pkill', ['-f', 'dashboard.mjs'], { timeout: 5_000 });
+      }
+      await new Promise((r) => setTimeout(r, 300));
+      lastMessage = { tone: 'good', text: '已停止 19099 监控面板进程。' };
+      return { success: true, state: await buildSnapshot() };
+    } catch (err) {
+      lastMessage = { tone: 'warn', text: `停止失败：${err?.message || err}` };
+      return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
+    }
+  }
+
   return {
     read,
     saveSettings,
     startAndOpen,
     openOnly,
+    stopDashboard,
     startMihomo: async () => { await ready; return runPsScript(settings.mihomoStartScript, '已执行 Mihomo 启动脚本。'); },
     updateMihomo: async () => { await ready; return runPsScript(settings.mihomoUpdateScript, '已执行订阅更新与热重载脚本。'); },
     dispose() { disposed = true; },

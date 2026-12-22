@@ -226,6 +226,7 @@ export function createWorker(orca, {
     orca.panels.handle('proxyMonitor.saveSettings', (input) => proxyMonitor.saveSettings(input)),
     orca.panels.handle('proxyMonitor.startAndOpen', () => proxyMonitor.startAndOpen()),
     orca.panels.handle('proxyMonitor.openOnly', () => proxyMonitor.openOnly()),
+    orca.panels.handle('proxyMonitor.stopDashboard', () => proxyMonitor.stopDashboard()),
     orca.panels.handle('proxyMonitor.startMihomo', () => proxyMonitor.startMihomo()),
     orca.panels.handle('proxyMonitor.updateMihomo', () => proxyMonitor.updateMihomo()),
   ];
