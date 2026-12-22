@@ -44,5 +44,16 @@
     "Five\\s+Hour\\s+Limit\\s+Remaining.*(?:exhausted|exceeded|0%)",
     "Weekly\\s+Limit\\s+Remaining.*(?:exhausted|exceeded|0%)"
   ],
-  "lock_file": "/tmp/orca-agy-rotator.lock"
+  "lock_file": "/tmp/orca-agy-rotator.lock",
+  "agy_proxy_pool": [
+    { "url": "http://127.0.0.1:7892", "weight": 2, "label": "TNTCloud-JP-08" },
+    { "url": "http://127.0.0.1:17891", "weight": 1, "label": "Mihomo-JP-1x-1" },
+    { "url": "http://127.0.0.1:17892", "weight": 1, "label": "Mihomo-JP-1x-2" },
+    { "url": "http://127.0.0.1:17893", "weight": 1, "label": "Mihomo-JP-1x-3" },
+    { "url": "http://127.0.0.1:17894", "weight": 1, "label": "Mihomo-JP-1x-4" }
+  ],
+  "agy_proxy_overrides": {
+    "charmispiegleapek@gmail.com": "http://127.0.0.1:7892",
+    "wflhuivxgaje@gmail.com": "http://127.0.0.1:17893"
+  }
 }

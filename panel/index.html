@@ -206,6 +206,14 @@
   .fill.old { background: var(--quiet); opacity: .55; }
   .account-foot { margin-top: auto; display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-top: 4px; border-top: 1px dashed color-mix(in srgb, var(--border) 75%, transparent); font-size: 10.5px; color: var(--quiet); }
   .account-meta { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
+  .account-proxy { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--quiet); padding-top: 2px; }
+  .account-proxy-label { flex-shrink: 0; }
+  .proxy-select {
+    flex: 1; min-width: 0; max-width: 100%; height: 22px; padding: 0 5px;
+    font-size: 11px; color: var(--ink, inherit); background: var(--bg);
+    border: 1px solid var(--border); border-radius: 6px; outline: none; cursor: pointer;
+  }
+  .proxy-select:disabled { opacity: 0.6; cursor: default; }
 
   /* History & rules */
   .history-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 5px; }
@@ -1309,7 +1317,36 @@
 
       row.append(top);
       if (badges.childElementCount > 0) row.append(badges);
-      row.append(meters, foot);
+      row.append(meters);
+      if (Array.isArray(state.proxyPool) && state.proxyPool.length > 0) {
+        const proxyRow = node('div', null, 'account-proxy');
+        proxyRow.append(node('span', '出口', 'account-proxy-label'));
+        const select = node('select', null, 'proxy-select');
+        select.disabled = blocked || !hasData;
+        const currentUrl = item.proxy?.url || '';
+        const currentPort = (String(currentUrl).match(/:(\d+)/) || [])[1];
+        const autoLabel = currentUrl && !item.proxy?.isOverride
+          ? `自动 · ${item.proxy.label || currentUrl}${currentPort ? ` (:${currentPort})` : ''}`
+          : '自动分摊';
+        const autoOpt = node('option', autoLabel);
+        autoOpt.value = '';
+        select.append(autoOpt);
+        for (const p of state.proxyPool) {
+          const portMatch = String(p.url || '').match(/:(\d+)/);
+          const optText = portMatch ? `${p.label} (:${portMatch[1]})` : (p.label || p.url);
+          const opt = node('option', optText);
+          opt.value = p.url;
+          select.append(opt);
+        }
+        select.value = item.proxy?.isOverride ? currentUrl : '';
+        select.title = currentUrl
+          ? (item.proxy?.isOverride ? `手动绑定: ${currentUrl}` : `自动分配: ${currentUrl}`)
+          : '自动分摊';
+        select.addEventListener('change', () => agyAction('accounts.setProxy', { id: item.id, url: select.value }));
+        proxyRow.append(select);
+        row.append(proxyRow);
+      }
+      row.append(foot);
       fragment.append(row);
     }
     list.replaceChildren(fragment);

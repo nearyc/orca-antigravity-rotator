@@ -26,6 +26,13 @@ import {
   withOrcaIdentity,
 } from './accounts.mjs';
 import { defaultAgySettingsPath, readProviderState, writeProviderMode } from './fallback.mjs';
+import {
+  getProxyPoolOptions,
+  mergeProxyOverrides,
+  pickProxyForAccount,
+  sanitizeProxyOverrides,
+  syncActiveAgyProxy,
+} from './proxy-pool.mjs';
 
 const LIST = ['account', 'list', '--agent', 'antigravity', '--json'];
 const PREF_KEY = 'account-panel-preferences';
@@ -53,6 +60,7 @@ export function createAntigravityController(orca, {
     weeklyLow: WEEKLY_THRESHOLD,
     autoContinue: false,
     excludedKeys: [],
+    proxyOverrides: sanitizeProxyOverrides(config.agy_proxy_overrides),
   };
   let raw = null;
   let providerState = readProviderState(settingsPath);
@@ -154,9 +162,14 @@ export function createAntigravityController(orca, {
       autoContinue: saved?.autoContinue === true,
       apiFallbackStats: normalizeApiStats(saved?.apiFallbackStats, providerState.mode === 'api', now()),
       excludedKeys: sanitizeExcluded(saved?.excludedKeys),
+      proxyOverrides: sanitizeProxyOverrides(saved?.proxyOverrides),
     };
     historyStore.load(savedHistory);
   });
+
+  function effectiveProxyOverrides() {
+    return mergeProxyOverrides(config.agy_proxy_overrides, prefs.proxyOverrides);
+  }
 
   function rankingOptions() {
     return {
@@ -304,13 +317,16 @@ export function createAntigravityController(orca, {
       nextId: !error && !raw?.identityUnavailable && current ? alternative?.id ?? null : null,
       accounts: accounts.map(({ id, email, index, active, updatedAt, fiveHour, weekly, valid, low, score, switchable, excluded }) => {
         const rawEntry = raw?.accounts.find((item) => item.id === id);
+        const proxy = pickProxyForAccount({ id, email }, config.agy_proxy_pool, effectiveProxyOverrides());
         return {
           id, label: prefs.masked ? `账号 ${index + 1}` : email || `账号 ${index + 1}（邮箱未提供）`,
           active, selected: rawEntry?.selected ?? active, excluded,
           updatedAt, fiveHour, weekly, valid, low, score, switchable,
           unswitchableReason: rawEntry?.unswitchableReason ?? null,
+          proxy,
         };
       }),
+      proxyPool: getProxyPoolOptions(config.agy_proxy_pool),
     };
   }
 
@@ -351,6 +367,10 @@ export function createAntigravityController(orca, {
   function accept(result) {
     const at = now();
     observe(result, at);
+    const active = result?.accounts?.find((item) => item.id === result.activeAccountId) ?? null;
+    if (active) {
+      syncActiveAgyProxy(active, result?.accounts ?? [], { pool: config.agy_proxy_pool, overrides: effectiveProxyOverrides() });
+    }
     syncedAt = at;
     error = null;
   }
@@ -777,6 +797,38 @@ export function createAntigravityController(orca, {
     }
   }
 
+  async function setAccountProxy(targetId, proxyUrl) {
+    await ready;
+    if (saving || switching || disposed) return refusal('当前无法更新代理绑定。');
+    const account = raw?.accounts?.find((item) => item.id === targetId);
+    const key = String(account?.email || account?.id || '').trim().toLowerCase();
+    if (!key) return refusal('找不到目标账号。');
+    const rawUrl = typeof proxyUrl === 'string' ? proxyUrl.trim() : '';
+    if (rawUrl && !/^https?:\/\/|^socks5h?:\/\//i.test(rawUrl)) {
+      return refusal('代理地址格式不正确。');
+    }
+    const nextOverrides = { ...(prefs.proxyOverrides || {}) };
+    if (rawUrl) nextOverrides[key] = rawUrl;
+    else nextOverrides[key] = '';
+    const next = { ...prefs, proxyOverrides: nextOverrides };
+    saving = true;
+    try {
+      await orca.storage.set(PREF_KEY, next);
+      prefs = next;
+      const active = raw?.accounts?.find((item) => item.id === raw.activeAccountId) ?? null;
+      const chosen = syncActiveAgyProxy(active, raw?.accounts ?? [], {
+        pool: config.agy_proxy_pool,
+        overrides: effectiveProxyOverrides(),
+      });
+      publish();
+      return { success: true, proxy: pickProxyForAccount(account, config.agy_proxy_pool, effectiveProxyOverrides()), activeProxy: chosen };
+    } catch {
+      return refusal('无法保存代理绑定。');
+    } finally {
+      saving = false;
+    }
+  }
+
   async function clearSwitchHistory() {
     await ready;
     if (disposed) return refusal('插件已停止。');
@@ -926,6 +978,7 @@ export function createAntigravityController(orca, {
     previewCockpitSync,
     syncFromCockpit,
     toggleSkip,
+    setAccountProxy,
     syncOrca,
     setPreferences,
     clearSwitchHistory,

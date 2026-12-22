@@ -187,6 +187,7 @@ export function createWorker(orca, {
     orca.panels.handle('accounts.switchNext', () => antigravity.manualSelect('next')),
     orca.panels.handle('accounts.selectTarget', (input) => antigravity.manualSelect('explicit', input?.id)),
     orca.panels.handle('accounts.toggleSkip', (input) => antigravity.toggleSkip(input?.id)),
+    orca.panels.handle('accounts.setProxy', (input) => antigravity.setAccountProxy(input?.id, input?.url)),
     orca.panels.handle('accounts.syncOrca', () => antigravity.syncOrca()),
     orca.panels.handle('accounts.previewCockpitSync', () => antigravity.previewCockpitSync()),
     orca.panels.handle('accounts.syncFromCockpit', () => antigravity.syncFromCockpit()),
