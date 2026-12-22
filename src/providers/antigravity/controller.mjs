@@ -228,10 +228,14 @@ export function createAntigravityController(orca, {
     return `用满 ${UPGRADE_MINUTES} 分钟均衡轮换`;
   }
 
+  function toStorablePrefs(value) {
+    return JSON.parse(JSON.stringify(value));
+  }
+
   async function savePrefs(next) {
     prefs = next;
     try {
-      await orca.storage.set(PREF_KEY, next);
+      await orca.storage.set(PREF_KEY, toStorablePrefs(next));
       return true;
     } catch {
       return false;
@@ -852,23 +856,33 @@ export function createAntigravityController(orca, {
     const next = { ...prefs, proxyOverrides: nextOverrides };
     saving = true;
     try {
-      await orca.storage.set(PREF_KEY, next);
+      await orca.storage.set(PREF_KEY, toStorablePrefs(next));
       prefs = next;
+    } catch (err) {
+      saving = false;
+      return refusal(`无法保存代理绑定：${err?.message || err}`);
+    }
+    try {
       const active = raw?.accounts?.find((item) => item.id === raw.activeAccountId) ?? null;
       const chosen = syncActiveAgyProxy(active, raw?.accounts ?? [], {
         pool: effectiveProxyPool(),
         overrides: effectiveProxyOverrides(),
         defaultUrl: effectiveDefaultProxyUrl(),
       });
-      await refreshProxyHealth(true);
+      await refreshProxyHealth(true).catch(() => {});
       publish();
       return {
         success: true,
         proxy: pickProxyForAccount(account, effectiveProxyPool(), effectiveProxyOverrides(), effectiveDefaultProxyUrl()),
         activeProxy: chosen,
       };
-    } catch {
-      return refusal('无法保存代理绑定。');
+    } catch (err) {
+      publish();
+      return {
+        success: true,
+        proxy: pickProxyForAccount(account, effectiveProxyPool(), effectiveProxyOverrides(), effectiveDefaultProxyUrl()),
+        warning: String(err?.message || err),
+      };
     } finally {
       saving = false;
     }
@@ -886,22 +900,25 @@ export function createAntigravityController(orca, {
     const next = { ...prefs, proxyPool: nextPool, defaultProxyUrl: nextDefault };
     saving = true;
     try {
-      await orca.storage.set(PREF_KEY, next);
+      await orca.storage.set(PREF_KEY, toStorablePrefs(next));
       prefs = next;
+    } catch (err) {
+      saving = false;
+      return refusal(`无法保存出口池配置：${err?.message || err}`);
+    }
+    try {
       const active = raw?.accounts?.find((item) => item.id === raw.activeAccountId) ?? null;
       syncActiveAgyProxy(active, raw?.accounts ?? [], {
         pool: nextPool,
         overrides: effectiveProxyOverrides(),
         defaultUrl: nextDefault,
       });
-      await refreshProxyHealth(true);
-      publish();
-      return { success: true, proxyPool: nextPool, defaultProxyUrl: nextDefault, proxyHealth };
-    } catch {
-      return refusal('无法保存出口池配置。');
-    } finally {
+      await refreshProxyHealth(true).catch(() => {});
+    } catch { /* ignore health errors */ } finally {
       saving = false;
     }
+    publish();
+    return { success: true, proxyPool: nextPool, defaultProxyUrl: nextDefault, proxyHealth };
   }
 
   function getProxyConfig() {
