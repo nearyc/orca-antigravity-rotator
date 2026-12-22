@@ -162,7 +162,7 @@ export function createWorker(orca, {
     now,
     ...(dshFetch ? { fetchFn: dshFetch } : {}),
   });
-  const proxyMonitor = createProxyMonitorController(orca);
+  const proxyMonitor = createProxyMonitorController(orca, { antigravity });
 
   // In production (`run === runOrca`) both platforms run concurrently on the shared timer.
   // Legacy Antigravity-only unit test harnesses pass a mock `run` without Codex options.
@@ -227,6 +227,8 @@ export function createWorker(orca, {
     orca.panels.handle('proxyMonitor.startAndOpen', () => proxyMonitor.startAndOpen()),
     orca.panels.handle('proxyMonitor.openOnly', () => proxyMonitor.openOnly()),
     orca.panels.handle('proxyMonitor.stopDashboard', () => proxyMonitor.stopDashboard()),
+    orca.panels.handle('proxyMonitor.saveProxyPool', (input) => proxyMonitor.saveProxyPool(input)),
+    orca.panels.handle('proxyMonitor.probeProxy', (input) => proxyMonitor.probePoolProxy(input?.url)),
     orca.panels.handle('proxyMonitor.startMihomo', () => proxyMonitor.startMihomo()),
     orca.panels.handle('proxyMonitor.updateMihomo', () => proxyMonitor.updateMihomo()),
   ];

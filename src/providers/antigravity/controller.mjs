@@ -27,9 +27,13 @@ import {
 } from './accounts.mjs';
 import { defaultAgySettingsPath, readProviderState, writeProviderMode } from './fallback.mjs';
 import {
+  checkTcpPort,
+  DEFAULT_AGY_PROXY_POOL,
   getProxyPoolOptions,
   mergeProxyOverrides,
+  normalizeProxyPool,
   pickProxyForAccount,
+  resolveDefaultProxyUrl,
   sanitizeProxyOverrides,
   syncActiveAgyProxy,
 } from './proxy-pool.mjs';
@@ -61,7 +65,11 @@ export function createAntigravityController(orca, {
     autoContinue: false,
     excludedKeys: [],
     proxyOverrides: sanitizeProxyOverrides(config.agy_proxy_overrides),
+    proxyPool: null,
+    defaultProxyUrl: undefined,
   };
+  let proxyHealth = {};
+  let proxyHealthAt = 0;
   let raw = null;
   let providerState = readProviderState(settingsPath);
   let activeSince = null;
@@ -163,12 +171,36 @@ export function createAntigravityController(orca, {
       apiFallbackStats: normalizeApiStats(saved?.apiFallbackStats, providerState.mode === 'api', now()),
       excludedKeys: sanitizeExcluded(saved?.excludedKeys),
       proxyOverrides: sanitizeProxyOverrides(saved?.proxyOverrides),
+      proxyPool: Array.isArray(saved?.proxyPool) ? normalizeProxyPool(saved.proxyPool, { allowEmpty: true }) : null,
+      defaultProxyUrl: saved?.defaultProxyUrl === '' ? '' : (typeof saved?.defaultProxyUrl === 'string' ? saved.defaultProxyUrl : undefined),
     };
     historyStore.load(savedHistory);
   });
 
+  function effectiveProxyPool() {
+    return Array.isArray(prefs.proxyPool)
+      ? prefs.proxyPool
+      : getProxyPoolOptions(config.agy_proxy_pool?.length ? config.agy_proxy_pool : DEFAULT_AGY_PROXY_POOL);
+  }
+
+  function effectiveDefaultProxyUrl() {
+    return resolveDefaultProxyUrl(effectiveProxyPool(), prefs.defaultProxyUrl);
+  }
+
   function effectiveProxyOverrides() {
     return mergeProxyOverrides(config.agy_proxy_overrides, prefs.proxyOverrides);
+  }
+
+  async function refreshProxyHealth(force = false) {
+    const at = now();
+    if (!force && at - proxyHealthAt < 10_000) return proxyHealth;
+    const pool = effectiveProxyPool();
+    const urls = Array.from(new Set(pool.map((p) => p.url).filter(Boolean)));
+    const next = {};
+    await Promise.all(urls.map(async (url) => { next[url] = await checkTcpPort(url); }));
+    proxyHealth = next;
+    proxyHealthAt = at;
+    return proxyHealth;
   }
 
   function rankingOptions() {
@@ -317,16 +349,19 @@ export function createAntigravityController(orca, {
       nextId: !error && !raw?.identityUnavailable && current ? alternative?.id ?? null : null,
       accounts: accounts.map(({ id, email, index, active, updatedAt, fiveHour, weekly, valid, low, score, switchable, excluded }) => {
         const rawEntry = raw?.accounts.find((item) => item.id === id);
-        const proxy = pickProxyForAccount({ id, email }, config.agy_proxy_pool, effectiveProxyOverrides());
+        const proxy = pickProxyForAccount({ id, email }, effectiveProxyPool(), effectiveProxyOverrides(), effectiveDefaultProxyUrl());
+        const online = proxy.url ? (proxyHealth[proxy.url] ?? true) : true;
         return {
           id, label: prefs.masked ? `账号 ${index + 1}` : email || `账号 ${index + 1}（邮箱未提供）`,
           active, selected: rawEntry?.selected ?? active, excluded,
           updatedAt, fiveHour, weekly, valid, low, score, switchable,
           unswitchableReason: rawEntry?.unswitchableReason ?? null,
-          proxy,
+          proxy: { ...proxy, online },
         };
       }),
-      proxyPool: getProxyPoolOptions(config.agy_proxy_pool),
+      proxyPool: effectiveProxyPool(),
+      defaultProxyUrl: effectiveDefaultProxyUrl(),
+      proxyHealth,
     };
   }
 
@@ -369,7 +404,11 @@ export function createAntigravityController(orca, {
     observe(result, at);
     const active = result?.accounts?.find((item) => item.id === result.activeAccountId) ?? null;
     if (active) {
-      syncActiveAgyProxy(active, result?.accounts ?? [], { pool: config.agy_proxy_pool, overrides: effectiveProxyOverrides() });
+      syncActiveAgyProxy(active, result?.accounts ?? [], {
+        pool: effectiveProxyPool(),
+        overrides: effectiveProxyOverrides(),
+        defaultUrl: effectiveDefaultProxyUrl(),
+      });
     }
     syncedAt = at;
     error = null;
@@ -817,16 +856,60 @@ export function createAntigravityController(orca, {
       prefs = next;
       const active = raw?.accounts?.find((item) => item.id === raw.activeAccountId) ?? null;
       const chosen = syncActiveAgyProxy(active, raw?.accounts ?? [], {
-        pool: config.agy_proxy_pool,
+        pool: effectiveProxyPool(),
         overrides: effectiveProxyOverrides(),
+        defaultUrl: effectiveDefaultProxyUrl(),
       });
+      await refreshProxyHealth(true);
       publish();
-      return { success: true, proxy: pickProxyForAccount(account, config.agy_proxy_pool, effectiveProxyOverrides()), activeProxy: chosen };
+      return {
+        success: true,
+        proxy: pickProxyForAccount(account, effectiveProxyPool(), effectiveProxyOverrides(), effectiveDefaultProxyUrl()),
+        activeProxy: chosen,
+      };
     } catch {
       return refusal('无法保存代理绑定。');
     } finally {
       saving = false;
     }
+  }
+
+  async function setProxyPoolConfig({ pool, defaultUrl, reset = false } = {}) {
+    await ready;
+    if (saving || switching || disposed) return refusal('当前无法更新出口池配置。');
+    const nextPool = reset
+      ? DEFAULT_AGY_PROXY_POOL.map(({ url, label }) => ({ url, label }))
+      : normalizeProxyPool(pool, { allowEmpty: true });
+    const nextDefault = reset
+      ? resolveDefaultProxyUrl(nextPool, undefined)
+      : (defaultUrl === '' ? '' : resolveDefaultProxyUrl(nextPool, defaultUrl));
+    const next = { ...prefs, proxyPool: nextPool, defaultProxyUrl: nextDefault };
+    saving = true;
+    try {
+      await orca.storage.set(PREF_KEY, next);
+      prefs = next;
+      const active = raw?.accounts?.find((item) => item.id === raw.activeAccountId) ?? null;
+      syncActiveAgyProxy(active, raw?.accounts ?? [], {
+        pool: nextPool,
+        overrides: effectiveProxyOverrides(),
+        defaultUrl: nextDefault,
+      });
+      await refreshProxyHealth(true);
+      publish();
+      return { success: true, proxyPool: nextPool, defaultProxyUrl: nextDefault, proxyHealth };
+    } catch {
+      return refusal('无法保存出口池配置。');
+    } finally {
+      saving = false;
+    }
+  }
+
+  function getProxyConfig() {
+    return {
+      proxyPool: effectiveProxyPool(),
+      defaultProxyUrl: effectiveDefaultProxyUrl(),
+      proxyHealth,
+    };
   }
 
   async function clearSwitchHistory() {
@@ -979,6 +1062,9 @@ export function createAntigravityController(orca, {
     syncFromCockpit,
     toggleSkip,
     setAccountProxy,
+    setProxyPoolConfig,
+    getProxyConfig,
+    refreshProxyHealth,
     syncOrca,
     setPreferences,
     clearSwitchHistory,

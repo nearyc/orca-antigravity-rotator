@@ -1,6 +1,13 @@
-import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+export const DEFAULT_AGY_PROXY_URL = 'http://127.0.0.1:7892';
 
 export const DEFAULT_AGY_PROXY_POOL = [
   { url: 'http://127.0.0.1:7892', weight: 2, label: 'TNTCloud-JP-08' },
@@ -10,19 +17,33 @@ export const DEFAULT_AGY_PROXY_POOL = [
   { url: 'http://127.0.0.1:17894', weight: 1, label: 'Mihomo-JP-1x-4' },
 ];
 
-export function getProxyPoolOptions(pool) {
-  const src = Array.isArray(pool) && pool.length > 0 ? pool : DEFAULT_AGY_PROXY_POOL;
+export const PROXY_URL_RE = /^(https?|socks5h?):\/\/[^\s/]+(:\d+)?/i;
+
+export function isValidProxyUrl(value) {
+  return typeof value === 'string' && PROXY_URL_RE.test(value.trim());
+}
+
+export function normalizeProxyPool(pool, { allowEmpty = false } = {}) {
+  if (!Array.isArray(pool)) return allowEmpty ? [] : DEFAULT_AGY_PROXY_POOL.map((item) => ({ ...item }));
   const out = [];
   const seen = new Set();
-  for (const item of src) {
-    const url = typeof item === 'string' ? item.trim() : (typeof item?.url === 'string' ? item.url.trim() : '');
-    if (!url || seen.has(url)) continue;
-    seen.add(url);
-    const weight = typeof item === 'string' ? 1 : Math.max(1, Math.min(20, Math.round(Number(item?.weight) || 1)));
-    const label = typeof item === 'object' && typeof item?.label === 'string' && item.label.trim() ? item.label.trim() : url;
-    out.push({ url, weight, label });
+  for (const item of pool) {
+    const rawUrl = typeof item === 'string' ? item.trim() : (typeof item?.url === 'string' ? item.url.trim() : '');
+    if (!rawUrl || !isValidProxyUrl(rawUrl) || seen.has(rawUrl)) continue;
+    seen.add(rawUrl);
+    const label = typeof item === 'object' && typeof item?.label === 'string' && item.label.trim()
+      ? item.label.trim()
+      : rawUrl;
+    out.push({ url: rawUrl, label });
   }
-  return out.length > 0 ? out : DEFAULT_AGY_PROXY_POOL.map((item) => ({ ...item }));
+  if (out.length === 0 && !allowEmpty) {
+    return DEFAULT_AGY_PROXY_POOL.map((item) => ({ url: item.url, label: item.label }));
+  }
+  return out;
+}
+
+export function getProxyPoolOptions(pool) {
+  return normalizeProxyPool(pool, { allowEmpty: true });
 }
 
 export function sanitizeProxyOverrides(value) {
@@ -51,56 +72,43 @@ export function defaultProxyStateDir(home = homedir()) {
   return join(home, '.config', 'orca-agy-rotator');
 }
 
-function expandPool(pool) {
-  const src = Array.isArray(pool) && pool.length > 0 ? pool : DEFAULT_AGY_PROXY_POOL;
-  const slots = [];
-  for (const item of src) {
-    if (typeof item === 'string' && item.trim()) {
-      slots.push({ url: item.trim(), label: item.trim() });
-      continue;
-    }
-    const url = typeof item?.url === 'string' ? item.url.trim() : '';
-    if (!url) continue;
-    const weight = Math.max(1, Math.min(20, Math.round(Number(item?.weight) || 1)));
-    const label = typeof item?.label === 'string' && item.label.trim() ? item.label.trim() : url;
-    for (let i = 0; i < weight; i++) slots.push({ url, label });
+export function resolveDefaultProxyUrl(pool, defaultUrl) {
+  const options = normalizeProxyPool(pool, { allowEmpty: true });
+  if (defaultUrl === '') return '';
+  if (typeof defaultUrl === 'string' && defaultUrl.trim()) {
+    const trimmed = defaultUrl.trim();
+    if (isValidProxyUrl(trimmed)) return trimmed;
   }
-  return slots.length > 0 ? slots : expandPool(DEFAULT_AGY_PROXY_POOL);
+  const preferred = options.find((s) => s.url === DEFAULT_AGY_PROXY_URL);
+  return preferred ? preferred.url : (options[0]?.url || '');
 }
 
-function fnv1a(text) {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 0x01000193) >>> 0;
-  }
-  return h >>> 0;
-}
+export function pickProxyForAccount(account, pool, overrides = null, defaultUrl = undefined) {
+  const options = normalizeProxyPool(pool, { allowEmpty: true });
+  const fallbackUrl = resolveDefaultProxyUrl(options, defaultUrl);
+  const fallbackOpt = fallbackUrl ? options.find((s) => s.url === fallbackUrl) : null;
+  const fallback = fallbackUrl
+    ? { url: fallbackUrl, label: fallbackOpt?.label || fallbackUrl, isOverride: false }
+    : { url: '', label: '跟随系统', isOverride: false };
 
-export const DEFAULT_AGY_PROXY_URL = 'http://127.0.0.1:7892';
-
-export function pickProxyForAccount(account, pool, overrides = null) {
-  const options = getProxyPoolOptions(pool);
-  const fallback = options.find((s) => s.url === DEFAULT_AGY_PROXY_URL) || options[0];
   const key = String(account?.email || account?.id || '').trim().toLowerCase();
-  if (!key) return { url: fallback.url, label: fallback.label, isOverride: false };
-  if (overrides && typeof overrides === 'object') {
-    const raw = overrides[key];
-    if (typeof raw === 'string' && raw.trim()) {
-      const url = raw.trim();
-      const matched = options.find((s) => s.url === url);
-      return matched
-        ? { url: matched.url, label: matched.label, isOverride: true }
-        : { url, label: url, isOverride: true };
-    }
-    if (raw && typeof raw === 'object' && typeof raw.url === 'string' && raw.url.trim()) {
-      const url = raw.url.trim();
-      const matched = options.find((s) => s.url === url);
-      const label = typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : (matched?.label || url);
-      return { url, label, isOverride: true };
-    }
-  }
-  return { url: fallback.url, label: fallback.label, isOverride: false };
+  if (!key || !overrides || typeof overrides !== 'object') return fallback;
+
+  const raw = overrides[key];
+  if (raw === '') return fallback;
+  const url = typeof raw === 'string'
+    ? raw.trim()
+    : (raw && typeof raw === 'object' && typeof raw.url === 'string' ? raw.url.trim() : '');
+  if (!url) return fallback;
+  if (!isValidProxyUrl(url)) return fallback;
+
+  const matched = options.find((s) => s.url === url);
+  // If user deleted a proxy from a non-empty pool, fall back smoothly to defaultUrl.
+  if (options.length > 0 && !matched) return fallback;
+  const label = typeof raw === 'object' && typeof raw?.label === 'string' && raw.label.trim()
+    ? raw.label.trim()
+    : (matched?.label || url);
+  return { url, label, isOverride: true };
 }
 
 function writeFileAtomic(filePath, content) {
@@ -109,24 +117,31 @@ function writeFileAtomic(filePath, content) {
   renameSync(tmp, filePath);
 }
 
-export function syncActiveAgyProxy(activeAccount, allAccounts = [], { stateDir = defaultProxyStateDir(), pool, overrides } = {}) {
+export function syncActiveAgyProxy(
+  activeAccount,
+  allAccounts = [],
+  { stateDir = defaultProxyStateDir(), pool, overrides, defaultUrl = undefined } = {},
+) {
   try {
     mkdirSync(stateDir, { recursive: true });
-    const chosen = activeAccount ? pickProxyForAccount(activeAccount, pool, overrides) : null;
+    const options = normalizeProxyPool(pool, { allowEmpty: true });
+    const resolvedDefault = resolveDefaultProxyUrl(options, defaultUrl);
+    const chosen = activeAccount ? pickProxyForAccount(activeAccount, options, overrides, resolvedDefault) : null;
     if (chosen) {
-      writeFileAtomic(join(stateDir, 'active-proxy.txt'), `${chosen.url}\n`);
+      writeFileAtomic(join(stateDir, 'active-proxy.txt'), chosen.url ? `${chosen.url}\n` : '');
     }
     const mapping = {};
     for (const acc of Array.isArray(allAccounts) ? allAccounts : []) {
       const k = String(acc?.email || acc?.id || '').trim().toLowerCase();
       if (!k) continue;
-      mapping[k] = pickProxyForAccount(acc, pool, overrides);
+      mapping[k] = pickProxyForAccount(acc, options, overrides, resolvedDefault);
     }
     const payload = {
       activeEmail: activeAccount?.email ?? null,
       activeId: activeAccount?.id ?? null,
       activeProxy: chosen,
-      pool: Array.isArray(pool) && pool.length > 0 ? pool : DEFAULT_AGY_PROXY_POOL,
+      defaultUrl: resolvedDefault,
+      pool: options,
       overrides: overrides && typeof overrides === 'object' ? overrides : {},
       accounts: mapping,
       updatedAt: new Date().toISOString(),
@@ -136,4 +151,78 @@ export function syncActiveAgyProxy(activeAccount, allAccounts = [], { stateDir =
   } catch {
     return null;
   }
+}
+
+export function checkTcpPort(proxyUrl, timeoutMs = 250) {
+  return new Promise((resolve) => {
+    if (!proxyUrl) { resolve(true); return; }
+    let parsed;
+    try { parsed = new URL(proxyUrl); } catch { resolve(false); return; }
+    const host = parsed.hostname;
+    const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    if (!isLoopback) { resolve(true); return; }
+    const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+    if (!Number.isFinite(port) || port <= 0) { resolve(false); return; }
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try { socket.destroy(); } catch { /* ignore */ }
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
+}
+
+export async function probeProxyExit(proxyUrl, { timeoutSec = 6, execProc = execFileAsync } = {}) {
+  const url = String(proxyUrl || '').trim();
+  if (!isValidProxyUrl(url)) return { ok: false, url, error: '代理地址格式无效' };
+  const started = Date.now();
+  const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
+  try {
+    const { stdout } = await execProc(
+      curlBin,
+      ['-s', '-f', '-m', String(timeoutSec), '-x', url, 'https://ipinfo.io/json'],
+      { timeout: (timeoutSec + 2) * 1000, windowsHide: true },
+    );
+    const latencyMs = Date.now() - started;
+    let info = null;
+    try { info = JSON.parse(String(stdout || '').trim()); } catch { /* ignore */ }
+    return {
+      ok: true,
+      url,
+      latencyMs,
+      ip: info?.ip || null,
+      country: info?.country || null,
+      city: info?.city || null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      url,
+      latencyMs: Date.now() - started,
+      error: err?.killed ? '超时' : '无法连接或请求失败',
+    };
+  }
+}
+
+export function getAgyShimStatus({ stateDir = defaultProxyStateDir(), env = process.env } = {}) {
+  const binDir = join(stateDir, 'bin');
+  const shimName = process.platform === 'win32' ? 'agy.exe' : 'agy';
+  const shimPath = join(binDir, shimName);
+  const installed = existsSync(shimPath);
+  const pathRaw = String(env.Path || env.PATH || '');
+  const sep = process.platform === 'win32' ? ';' : ':';
+  const norm = (s) => (process.platform === 'win32' ? s.toLowerCase() : s).replace(/[\\/]+$/, '');
+  const target = norm(binDir);
+  const inPath = pathRaw.split(sep).some((part) => norm(part.trim().replace(/^"|"$/g, '')) === target);
+  let activeProxy = '';
+  try {
+    activeProxy = readFileSync(join(stateDir, 'active-proxy.txt'), 'utf8').trim();
+  } catch { /* ignore */ }
+  return { installed, inPath, shimPath, binDir, activeProxy };
 }

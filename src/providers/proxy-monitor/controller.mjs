@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { promisify } from 'node:util';
+import { getAgyShimStatus, probeProxyExit } from '../antigravity/proxy-pool.mjs';
 
 const execFileAsync = promisify(execFile);
 const SETTINGS_KEY = 'proxy-monitor-settings';
@@ -79,6 +80,9 @@ export function createProxyMonitorController(orca, {
   openUrl = openExternalUrl,
   spawnProc = spawn,
   execProc = execFileAsync,
+  antigravity = null,
+  probeExit = probeProxyExit,
+  readShim = getAgyShimStatus,
 } = {}) {
   let settings = { ...DEFAULT_PROXY_MONITOR_SETTINGS };
   let lastMessage = null;
@@ -94,7 +98,11 @@ export function createProxyMonitorController(orca, {
     .catch(() => {});
 
   async function buildSnapshot() {
-    const status = await probe(settings.dashboardUrl);
+    const [status, health] = await Promise.all([
+      probe(settings.dashboardUrl),
+      antigravity?.refreshProxyHealth ? antigravity.refreshProxyHealth(false).catch(() => ({})) : Promise.resolve({}),
+    ]);
+    const poolCfg = antigravity?.getProxyConfig ? antigravity.getProxyConfig() : { proxyPool: [], defaultProxyUrl: '' };
     return {
       settings: { ...settings },
       files: {
@@ -104,9 +112,38 @@ export function createProxyMonitorController(orca, {
       },
       online: status.online,
       summary: status.summary,
+      proxyPool: poolCfg.proxyPool || [],
+      defaultProxyUrl: poolCfg.defaultProxyUrl ?? '',
+      proxyHealth: health || {},
+      shim: readShim(),
       lastMessage,
       checkedAt: Date.now(),
     };
+  }
+
+  async function saveProxyPool(input) {
+    await ready;
+    if (disposed) return { success: false, reason: '插件已停止。' };
+    if (!antigravity?.setProxyPoolConfig) return { success: false, reason: '未连接账号控制器。' };
+    const res = await antigravity.setProxyPoolConfig(input || {});
+    if (!res?.success) {
+      lastMessage = { tone: 'warn', text: res?.reason || '保存出口池失败。' };
+      return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
+    }
+    lastMessage = {
+      tone: 'good',
+      text: input?.reset ? '已恢复默认 5 个出口并同步到 Antigravity 卡片。' : '已保存出口池并实时同步到 Antigravity 卡片。',
+    };
+    return { success: true, state: await buildSnapshot() };
+  }
+
+  async function probePoolProxy(url) {
+    await ready;
+    const result = await probeExit(url);
+    if (antigravity?.refreshProxyHealth) {
+      await antigravity.refreshProxyHealth(true).catch(() => {});
+    }
+    return { success: result.ok, result, state: await buildSnapshot() };
   }
 
   async function read() {
@@ -213,6 +250,8 @@ export function createProxyMonitorController(orca, {
   return {
     read,
     saveSettings,
+    saveProxyPool,
+    probePoolProxy,
     startAndOpen,
     openOnly,
     stopDashboard,

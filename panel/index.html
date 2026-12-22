@@ -214,6 +214,10 @@
     border: 1px solid var(--border); border-radius: 6px; outline: none; cursor: pointer;
   }
   .proxy-select:disabled { opacity: 0.6; cursor: default; }
+  .pool-editor { display: grid; gap: 6px; margin-top: 6px; }
+  .pool-row { display: grid; grid-template-columns: minmax(80px, 1fr) minmax(130px, 1.5fr) auto auto; gap: 4px; align-items: center; }
+  .pool-row input { width: 100%; min-width: 0; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--ink, inherit); font-size: 11.5px; }
+  .pool-row-status { grid-column: 1 / -1; font-size: 10.5px; color: var(--quiet); padding-left: 2px; }
 
   /* History & rules */
   .history-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 5px; }
@@ -756,6 +760,27 @@
       <div class="stat"><span class="quiet">独立端口</span><strong id="pm-jp-count" class="number">—</strong></div>
     </div>
     <p id="pm-message" class="message" hidden></p>
+  </section>
+  <section class="card" style="margin-top:8px;">
+    <div class="field-head"><strong>自定义出口池 &amp; 默认出口</strong><span class="quiet">保存后实时同步到 Antigravity 卡片</span></div>
+    <div class="field">
+      <div class="field-head"><span>默认出口（未手动配置的账号）</span></div>
+      <select id="pm-default-proxy" class="proxy-select" style="width:100%; height:28px;"></select>
+    </div>
+    <div id="pm-pool-list" class="pool-editor"></div>
+    <div class="action-bar" style="grid-template-columns: 1fr 1fr 1fr; margin-top:8px;">
+      <button id="pm-pool-add" type="button">+ 添加出口</button>
+      <button id="pm-pool-save" class="primary" type="button">保存出口池</button>
+      <button id="pm-pool-reset" type="button">恢复默认</button>
+    </div>
+  </section>
+  <section class="card" style="margin-top:8px;">
+    <div class="field-head"><strong>agy 透明代理包装器状态</strong><span id="pm-shim-badge" class="badge">—</span></div>
+    <div class="modal-grid" style="margin-top:4px;">
+      <div class="modal-row"><span class="quiet">包装器文件</span><span id="pm-shim-installed" class="number">—</span></div>
+      <div class="modal-row"><span class="quiet">用户 PATH</span><span id="pm-shim-path" class="number">—</span></div>
+      <div class="modal-row"><span class="quiet">当前生效出口</span><span id="pm-shim-active" class="number">—</span></div>
+    </div>
   </section>
   <section class="card" style="margin-top:8px;">
     <div class="field-head"><strong>本地脚本与地址配置</strong><span class="quiet">均可选，缺失不影响插件运行</span></div>
@@ -1359,6 +1384,11 @@
         b.title = tip;
         badges.append(b);
       }
+      if (item.proxy?.url && item.proxy.online === false) {
+        const ob = node('span', '出口离线', 'badge warn');
+        ob.title = `当前绑定端口未响应: ${item.proxy.url}`;
+        badges.append(ob);
+      }
 
       const meters = node('div', null, 'meters');
       meters.append(
@@ -1374,11 +1404,15 @@
       row.append(top);
       if (badges.childElementCount > 0) row.append(badges);
       row.append(meters);
-      if (Array.isArray(state.proxyPool) && state.proxyPool.length > 0) {
+      if (Array.isArray(state.proxyPool)) {
         const proxyRow = node('div', null, 'account-proxy');
         proxyRow.append(node('span', '出口', 'account-proxy-label'));
         const select = node('select', null, 'proxy-select');
         select.disabled = blocked || !hasData;
+        const sysOpt = node('option', '不代理 / 跟随系统');
+        sysOpt.value = '';
+        const showSysOpt = state.defaultProxyUrl === '' || state.proxyPool.length === 0 || !item.proxy?.url;
+        if (showSysOpt) select.append(sysOpt);
         for (const p of state.proxyPool) {
           const portMatch = String(p.url || '').match(/:(\d+)/);
           const optText = portMatch ? `${p.label} (:${portMatch[1]})` : (p.label || p.url);
@@ -1386,15 +1420,16 @@
           opt.value = p.url;
           select.append(opt);
         }
-        const defaultUrl = state.proxyPool[0].url;
-        const currentUrl = item.proxy?.url || defaultUrl;
-        if (!state.proxyPool.some((p) => p.url === currentUrl)) {
+        const currentUrl = item.proxy?.url || '';
+        if (currentUrl && !state.proxyPool.some((p) => p.url === currentUrl)) {
           const customOpt = node('option', item.proxy?.label || currentUrl);
           customOpt.value = currentUrl;
           select.append(customOpt);
         }
         select.value = currentUrl;
-        select.title = `当前出口: ${currentUrl}（切换即自动保存）`;
+        select.title = currentUrl
+          ? `当前出口: ${currentUrl}（切换即自动保存）`
+          : '不代理 / 跟随系统';
         select.addEventListener('change', () => agyAction('accounts.setProxy', { id: item.id, url: select.value }));
         proxyRow.append(select);
         row.append(proxyRow);
@@ -2215,6 +2250,96 @@
 
   let pmBusy = false;
   let pmFormDirty = false;
+  let pmPoolDirty = false;
+  let pmPoolDraft = [];
+  let pmDefaultDraft = '';
+  const pmProbeResults = new Map();
+
+  function pmRenderPoolEditor(health = {}) {
+    const defSel = $('pm-default-proxy');
+    defSel.replaceChildren();
+    const sysOpt = node('option', '不代理 / 跟随系统');
+    sysOpt.value = '';
+    defSel.append(sysOpt);
+    for (const p of pmPoolDraft) {
+      if (!p.url) continue;
+      const opt = node('option', `${p.label || p.url} (${p.url})`);
+      opt.value = p.url;
+      defSel.append(opt);
+    }
+    defSel.value = pmPoolDraft.some((p) => p.url === pmDefaultDraft) ? pmDefaultDraft : '';
+
+    const listEl = $('pm-pool-list');
+    const frag = document.createDocumentFragment();
+    pmPoolDraft.forEach((entry, idx) => {
+      const row = node('div', null, 'pool-row');
+      const labelInput = node('input');
+      labelInput.type = 'text';
+      labelInput.placeholder = '名称';
+      labelInput.value = entry.label || '';
+      labelInput.addEventListener('input', () => {
+        pmPoolDraft[idx].label = labelInput.value;
+        pmPoolDirty = true;
+      });
+      const urlInput = node('input');
+      urlInput.type = 'text';
+      urlInput.placeholder = 'http://127.0.0.1:7892';
+      urlInput.value = entry.url || '';
+      urlInput.addEventListener('input', () => {
+        pmPoolDraft[idx].url = urlInput.value.trim();
+        pmPoolDirty = true;
+      });
+      const probeBtn = node('button', '测活', 'compact');
+      probeBtn.type = 'button';
+      probeBtn.addEventListener('click', async () => {
+        const targetUrl = urlInput.value.trim();
+        if (!targetUrl) return;
+        probeBtn.disabled = true;
+        probeBtn.textContent = '…';
+        try {
+          const res = await host.request('proxyMonitor.probeProxy', { url: targetUrl });
+          if (res?.result) pmProbeResults.set(targetUrl, res.result);
+          if (res?.state) renderProxyMonitor(res.state);
+          else pmRenderPoolEditor(health);
+        } finally {
+          probeBtn.disabled = false;
+          probeBtn.textContent = '测活';
+        }
+      });
+      const delBtn = node('button', '删', 'ghost');
+      delBtn.type = 'button';
+      delBtn.addEventListener('click', () => {
+        pmPoolDraft.splice(idx, 1);
+        pmPoolDirty = true;
+        pmRenderPoolEditor(health);
+      });
+      row.append(labelInput, urlInput, probeBtn, delBtn);
+
+      const probe = pmProbeResults.get(entry.url);
+      const isOnline = entry.url && (entry.url in health ? health[entry.url] : null);
+      let statusText = '';
+      if (probe) {
+        statusText = probe.ok
+          ? `● 在线 · ${probe.latencyMs}ms${probe.country ? ` · ${probe.country}` : ''}${probe.ip ? ` · ${probe.ip}` : ''}`
+          : `● 失败 · ${probe.error || '不可达'}`;
+      } else if (isOnline === true) {
+        statusText = '● 端口监听中';
+      } else if (isOnline === false) {
+        statusText = '● 端口离线（未监听）';
+      }
+      if (statusText) {
+        const st = node('span', statusText, 'pool-row-status');
+        if (probe && !probe.ok) st.style.color = 'var(--warning)';
+        if (!probe && isOnline === false) st.style.color = 'var(--warning)';
+        row.append(st);
+      }
+      frag.append(row);
+    });
+    if (pmPoolDraft.length === 0) {
+      frag.append(node('span', '出口池为空：所有账号将默认跟随系统代理。', 'quiet'));
+    }
+    listEl.replaceChildren(frag);
+  }
   function pmFmtB(b) {
     if (!Number.isFinite(b) || b <= 0) return '—';
     if (b >= 1073741824) return `${(b / 1073741824).toFixed(2)} GB`;
@@ -2243,6 +2368,19 @@
     pmSetFileBadge('pm-file-dash', Boolean(state.files?.dashboardScript));
     pmSetFileBadge('pm-file-start', Boolean(state.files?.mihomoStartScript));
     pmSetFileBadge('pm-file-update', Boolean(state.files?.mihomoUpdateScript));
+    if (!pmPoolDirty) {
+      pmPoolDraft = Array.isArray(state.proxyPool) ? state.proxyPool.map((p) => ({ url: p.url, label: p.label })) : [];
+      pmDefaultDraft = state.defaultProxyUrl ?? '';
+    }
+    pmRenderPoolEditor(state.proxyHealth || {});
+    const shim = state.shim;
+    const shimOk = Boolean(shim?.installed && shim?.inPath);
+    const sb = $('pm-shim-badge');
+    sb.textContent = shimOk ? '已启用' : (shim?.installed ? '未入 PATH' : '未安装');
+    sb.className = `badge ${shimOk ? 'good' : 'warn'}`;
+    $('pm-shim-installed').textContent = shim?.installed ? '已安装' : '未安装';
+    $('pm-shim-path').textContent = shim?.inPath ? '已加入' : '未加入';
+    $('pm-shim-active').textContent = shim?.activeProxy || '跟随系统';
     const sum = state.summary;
     $('pm-sub-used').textContent = sum?.subUsed != null ? pmFmtB(sum.subUsed) : '—';
     $('pm-tnt-count').textContent = sum ? `${sum.tntTotal} 条` : '—';
@@ -2291,6 +2429,26 @@
       mihomoStartScript: $('pm-start-script').value,
       mihomoUpdateScript: $('pm-update-script').value,
     });
+  });
+  $('pm-default-proxy').addEventListener('change', () => {
+    pmDefaultDraft = $('pm-default-proxy').value;
+    pmPoolDirty = true;
+  });
+  $('pm-pool-add').addEventListener('click', () => {
+    pmPoolDraft.push({ label: '', url: 'http://127.0.0.1:' });
+    pmPoolDirty = true;
+    pmRenderPoolEditor({});
+  });
+  $('pm-pool-save').addEventListener('click', async () => {
+    pmPoolDirty = false;
+    await pmCall('proxyMonitor.saveProxyPool', {
+      pool: pmPoolDraft,
+      defaultUrl: pmDefaultDraft,
+    });
+  });
+  $('pm-pool-reset').addEventListener('click', async () => {
+    pmPoolDirty = false;
+    await pmCall('proxyMonitor.saveProxyPool', { reset: true });
   });
 
   $('dsh-refresh').addEventListener('click', () => dshAction('deepseek.refresh'));
