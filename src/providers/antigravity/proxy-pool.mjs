@@ -77,25 +77,30 @@ function fnv1a(text) {
   return h >>> 0;
 }
 
+export const DEFAULT_AGY_PROXY_URL = 'http://127.0.0.1:7892';
+
 export function pickProxyForAccount(account, pool, overrides = null) {
-  const slots = expandPool(pool);
+  const options = getProxyPoolOptions(pool);
+  const fallback = options.find((s) => s.url === DEFAULT_AGY_PROXY_URL) || options[0];
   const key = String(account?.email || account?.id || '').trim().toLowerCase();
-  if (!key) return { ...slots[0], isOverride: false };
+  if (!key) return { url: fallback.url, label: fallback.label, isOverride: false };
   if (overrides && typeof overrides === 'object') {
     const raw = overrides[key];
     if (typeof raw === 'string' && raw.trim()) {
       const url = raw.trim();
-      const matched = slots.find((s) => s.url === url);
-      return matched ? { url: matched.url, label: matched.label, isOverride: true } : { url, label: url, isOverride: true };
+      const matched = options.find((s) => s.url === url);
+      return matched
+        ? { url: matched.url, label: matched.label, isOverride: true }
+        : { url, label: url, isOverride: true };
     }
     if (raw && typeof raw === 'object' && typeof raw.url === 'string' && raw.url.trim()) {
       const url = raw.url.trim();
-      const matched = slots.find((s) => s.url === url);
+      const matched = options.find((s) => s.url === url);
       const label = typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : (matched?.label || url);
       return { url, label, isOverride: true };
     }
   }
-  return { ...slots[fnv1a(key) % slots.length], isOverride: false };
+  return { url: fallback.url, label: fallback.label, isOverride: false };
 }
 
 function writeFileAtomic(filePath, content) {

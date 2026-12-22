@@ -1323,14 +1323,6 @@
         proxyRow.append(node('span', '出口', 'account-proxy-label'));
         const select = node('select', null, 'proxy-select');
         select.disabled = blocked || !hasData;
-        const currentUrl = item.proxy?.url || '';
-        const currentPort = (String(currentUrl).match(/:(\d+)/) || [])[1];
-        const autoLabel = currentUrl && !item.proxy?.isOverride
-          ? `自动 · ${item.proxy.label || currentUrl}${currentPort ? ` (:${currentPort})` : ''}`
-          : '自动分摊';
-        const autoOpt = node('option', autoLabel);
-        autoOpt.value = '';
-        select.append(autoOpt);
         for (const p of state.proxyPool) {
           const portMatch = String(p.url || '').match(/:(\d+)/);
           const optText = portMatch ? `${p.label} (:${portMatch[1]})` : (p.label || p.url);
@@ -1338,10 +1330,15 @@
           opt.value = p.url;
           select.append(opt);
         }
-        select.value = item.proxy?.isOverride ? currentUrl : '';
-        select.title = currentUrl
-          ? (item.proxy?.isOverride ? `手动绑定: ${currentUrl}` : `自动分配: ${currentUrl}`)
-          : '自动分摊';
+        const defaultUrl = state.proxyPool[0].url;
+        const currentUrl = item.proxy?.url || defaultUrl;
+        if (!state.proxyPool.some((p) => p.url === currentUrl)) {
+          const customOpt = node('option', item.proxy?.label || currentUrl);
+          customOpt.value = currentUrl;
+          select.append(customOpt);
+        }
+        select.value = currentUrl;
+        select.title = `当前出口: ${currentUrl}（切换即自动保存）`;
         select.addEventListener('change', () => agyAction('accounts.setProxy', { id: item.id, url: select.value }));
         proxyRow.append(select);
         row.append(proxyRow);
