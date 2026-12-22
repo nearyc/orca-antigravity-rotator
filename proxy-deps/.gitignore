@@ -1,0 +1,11 @@
+sub-url.txt
+sub.yaml
+sub.tmp.yaml
+config.yaml
+config.tmp.yaml
+*.log
+*.exe
+*.pbprofile
+cache.db
+*.mmdb
+*.dat

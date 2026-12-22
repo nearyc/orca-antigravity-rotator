@@ -1,0 +1,60 @@
+{
+  "Version": "1.0",
+  "IsTrafficLoggingEnabled": true,
+  "ProxyConfigs": [
+    {
+      "Id": 1,
+      "Name": "Mihomo-JP-1 (17891)",
+      "Type": "SOCKS5",
+      "Host": "127.0.0.1",
+      "Port": "17891",
+      "Username": "",
+      "Password": "",
+      "SendDomainToProxy": true
+    },
+    {
+      "Id": 2,
+      "Name": "Mihomo-JP-2 (17892)",
+      "Type": "SOCKS5",
+      "Host": "127.0.0.1",
+      "Port": "17892",
+      "Username": "",
+      "Password": "",
+      "SendDomainToProxy": true
+    },
+    {
+      "Id": 3,
+      "Name": "Mihomo-JP-3 (17893)",
+      "Type": "SOCKS5",
+      "Host": "127.0.0.1",
+      "Port": "17893",
+      "Username": "",
+      "Password": "",
+      "SendDomainToProxy": true
+    },
+    {
+      "Id": 4,
+      "Name": "Local-Mixed (7892)",
+      "Type": "SOCKS5",
+      "Host": "127.0.0.1",
+      "Port": "7892",
+      "Username": "",
+      "Password": "",
+      "SendDomainToProxy": true
+    }
+  ],
+  "ProxyRules": [
+    {
+      "Name": "Skydive & ChatGPT/Codex -> JP",
+      "ProcessName": "Skydive.exe; ChatGPT.exe; Codex.exe; codex-computer-use.exe; codex-computer-use-swift.exe",
+      "TargetHosts": "*",
+      "TargetPorts": "*",
+      "TargetDomains": "*",
+      "Protocol": "BOTH",
+      "Action": "PROXY",
+      "IsEnabled": true,
+      "LocalhostViaProxy": false,
+      "ProxyConfigId": 4
+    }
+  ]
+}
