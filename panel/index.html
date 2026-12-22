@@ -218,6 +218,11 @@
   .pool-row { display: grid; grid-template-columns: minmax(80px, 1fr) minmax(130px, 1.5fr) auto auto; gap: 4px; align-items: center; }
   .pool-row input { width: 100%; min-width: 0; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--ink, inherit); font-size: 11.5px; }
   .pool-row-status { grid-column: 1 / -1; font-size: 10.5px; color: var(--quiet); padding-left: 2px; }
+  details.card.collapsible { padding: 0; overflow: hidden; }
+  details.card.collapsible > summary { list-style: none; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; user-select: none; }
+  details.card.collapsible > summary::-webkit-details-marker { display: none; }
+  details.card.collapsible > .collapse-body { padding: 0 12px 12px; display: grid; gap: 6px; }
+  .pb-log { margin: 4px 0 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); font: 10.5px/1.4 ui-monospace, Consolas, monospace; max-height: 150px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
 
   /* History & rules */
   .history-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 5px; }
@@ -761,51 +766,91 @@
     </div>
     <p id="pm-message" class="message" hidden></p>
   </section>
-  <section class="card" style="margin-top:8px;">
-    <div class="field-head"><strong>自定义出口池 &amp; 默认出口</strong><span class="quiet">保存后实时同步到 Antigravity 卡片</span></div>
-    <div class="field">
-      <div class="field-head"><span>默认出口（未手动配置的账号）</span></div>
-      <select id="pm-default-proxy" class="proxy-select" style="width:100%; height:28px;"></select>
+  <details class="card collapsible" style="margin-top:8px;" open>
+    <summary><span class="summary-left"><span class="chev">▸</span><strong>自定义出口池 &amp; 默认出口</strong></span><span id="pm-pool-summary" class="quiet">—</span></summary>
+    <div class="collapse-body">
+      <div class="field">
+        <div class="field-head"><span>默认出口（未手动配置的账号）</span></div>
+        <select id="pm-default-proxy" class="proxy-select" style="width:100%; height:28px;"></select>
+      </div>
+      <div id="pm-pool-list" class="pool-editor"></div>
+      <div class="action-bar" style="grid-template-columns: 1fr 1fr 1fr; margin-top:4px;">
+        <button id="pm-pool-add" type="button">+ 添加出口</button>
+        <button id="pm-pool-save" class="primary" type="button">保存出口池</button>
+        <button id="pm-pool-reset" type="button">恢复默认</button>
+      </div>
     </div>
-    <div id="pm-pool-list" class="pool-editor"></div>
-    <div class="action-bar" style="grid-template-columns: 1fr 1fr 1fr; margin-top:8px;">
-      <button id="pm-pool-add" type="button">+ 添加出口</button>
-      <button id="pm-pool-save" class="primary" type="button">保存出口池</button>
-      <button id="pm-pool-reset" type="button">恢复默认</button>
+  </details>
+  <details class="card collapsible" style="margin-top:8px;">
+    <summary><span class="summary-left"><span class="chev">▸</span><strong>进程级代理 (ProxyBridge / Skydive)</strong></span><span id="pm-pb-badge" class="badge">未配置</span></summary>
+    <div class="collapse-body">
+      <div class="modal-grid">
+        <div class="modal-row"><span class="quiet">运行状态</span><span id="pm-pb-running" class="number">—</span></div>
+        <div class="modal-row"><span class="quiet">计划任务</span><span id="pm-pb-task-display" class="number">—</span></div>
+      </div>
+      <div class="field">
+        <div class="field-head"><span>目标上游节点（SOCKS5 TCP+UDP）</span></div>
+        <select id="pm-pb-select" class="proxy-select" style="width:100%; height:28px;"></select>
+      </div>
+      <div id="pm-pb-procs" class="quiet" style="font-size:10.5px; word-break:break-all;">—</div>
+      <div class="action-bar" style="grid-template-columns: 1fr 1fr; margin-top:4px;">
+        <button id="pm-pb-apply" class="primary" type="button">切换并重载</button>
+        <button id="pm-pb-log-btn" type="button">查看日志</button>
+        <button id="pm-pb-start" type="button">启动</button>
+        <button id="pm-pb-stop" type="button">停止</button>
+      </div>
+      <pre id="pm-pb-log" class="pb-log" hidden></pre>
+      <div class="quiet" style="font-size:10.5px;">提示：切回代理软件 TUN 模式前请先点「停止」，避免双重转发。</div>
     </div>
-  </section>
-  <section class="card" style="margin-top:8px;">
-    <div class="field-head"><strong>agy 透明代理包装器状态</strong><span id="pm-shim-badge" class="badge">—</span></div>
-    <div class="modal-grid" style="margin-top:4px;">
-      <div class="modal-row"><span class="quiet">包装器文件</span><span id="pm-shim-installed" class="number">—</span></div>
-      <div class="modal-row"><span class="quiet">用户 PATH</span><span id="pm-shim-path" class="number">—</span></div>
-      <div class="modal-row"><span class="quiet">当前生效出口</span><span id="pm-shim-active" class="number">—</span></div>
+  </details>
+  <details class="card collapsible" style="margin-top:8px;">
+    <summary><span class="summary-left"><span class="chev">▸</span><strong>agy 透明代理包装器状态</strong></span><span id="pm-shim-badge" class="badge">—</span></summary>
+    <div class="collapse-body">
+      <div class="modal-grid">
+        <div class="modal-row"><span class="quiet">包装器文件</span><span id="pm-shim-installed" class="number">—</span></div>
+        <div class="modal-row"><span class="quiet">用户 PATH</span><span id="pm-shim-path" class="number">—</span></div>
+        <div class="modal-row"><span class="quiet">当前生效出口</span><span id="pm-shim-active" class="number">—</span></div>
+      </div>
     </div>
-  </section>
-  <section class="card" style="margin-top:8px;">
-    <div class="field-head"><strong>本地脚本与地址配置</strong><span class="quiet">均可选，缺失不影响插件运行</span></div>
-    <div class="field">
-      <div class="field-head"><span>面板地址</span></div>
-      <input id="pm-url" type="text" placeholder="http://127.0.0.1:19099/" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
+  </details>
+  <details class="card collapsible" style="margin-top:8px;">
+    <summary><span class="summary-left"><span class="chev">▸</span><strong>本地脚本与地址配置</strong></span><span class="quiet">均可选</span></summary>
+    <div class="collapse-body">
+      <div class="field">
+        <div class="field-head"><span>面板地址</span></div>
+        <input id="pm-url" type="text" placeholder="http://127.0.0.1:19099/" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
+      </div>
+      <div class="field">
+        <div class="field-head"><span>dashboard.mjs 路径</span><span id="pm-file-dash" class="badge">—</span></div>
+        <input id="pm-dash-script" type="text" placeholder="C:\NeeProject\magpieSource\mihomo\dashboard.mjs" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
+      </div>
+      <div class="field">
+        <div class="field-head"><span>Mihomo 启动脚本 (start.ps1)</span><span id="pm-file-start" class="badge">—</span></div>
+        <input id="pm-start-script" type="text" placeholder="C:\NeeProject\magpieSource\mihomo\start.ps1" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
+      </div>
+      <div class="field">
+        <div class="field-head"><span>订阅更新脚本 (update-sub.ps1)</span><span id="pm-file-update" class="badge">—</span></div>
+        <input id="pm-update-script" type="text" placeholder="C:\NeeProject\magpieSource\mihomo\update-sub.ps1" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
+      </div>
+      <div class="field">
+        <div class="field-head"><span>ProxyBridge Profile (.pbprofile)</span><span id="pm-file-pb" class="badge">—</span></div>
+        <input id="pm-pb-profile" type="text" placeholder="C:\NeeProject\magpieSource\mihomo\proxybridge\skydive-jp.pbprofile" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
+      </div>
+      <div class="field">
+        <div class="field-head"><span>ProxyBridge 计划任务名</span></div>
+        <input id="pm-pb-task" type="text" placeholder="ProxyBridge-Skydive-JP" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
+      </div>
+      <div class="field">
+        <div class="field-head"><span>ProxyBridge 日志路径</span><span id="pm-file-pblog" class="badge">—</span></div>
+        <input id="pm-pb-log-path" type="text" placeholder="C:\NeeProject\magpieSource\mihomo\proxybridge\proxybridge.log" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
+      </div>
+      <div class="action-bar" style="grid-template-columns: 1fr 1fr 1fr; margin-top:4px;">
+        <button id="pm-save" class="primary" type="button">保存配置</button>
+        <button id="pm-start-mihomo" type="button">启动 Mihomo</button>
+        <button id="pm-update-mihomo" type="button">刷新订阅</button>
+      </div>
     </div>
-    <div class="field">
-      <div class="field-head"><span>dashboard.mjs 路径</span><span id="pm-file-dash" class="badge">—</span></div>
-      <input id="pm-dash-script" type="text" placeholder="C:\NeeProject\magpieSource\mihomo\dashboard.mjs" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
-    </div>
-    <div class="field">
-      <div class="field-head"><span>Mihomo 启动脚本 (start.ps1)</span><span id="pm-file-start" class="badge">—</span></div>
-      <input id="pm-start-script" type="text" placeholder="C:\NeeProject\magpieSource\mihomo\start.ps1" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
-    </div>
-    <div class="field">
-      <div class="field-head"><span>订阅更新脚本 (update-sub.ps1)</span><span id="pm-file-update" class="badge">—</span></div>
-      <input id="pm-update-script" type="text" placeholder="C:\NeeProject\magpieSource\mihomo\update-sub.ps1" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
-    </div>
-    <div class="action-bar" style="grid-template-columns: 1fr 1fr 1fr; margin-top:8px;">
-      <button id="pm-save" class="primary" type="button">保存配置</button>
-      <button id="pm-start-mihomo" type="button">启动 Mihomo</button>
-      <button id="pm-update-mihomo" type="button">刷新订阅</button>
-    </div>
-  </section>
+  </details>
 </div>
 <div id="codex-redeem-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="codex-redeem-title" hidden>
   <div class="modal-card">
@@ -2364,15 +2409,50 @@
       $('pm-dash-script').value = state.settings.dashboardScript || '';
       $('pm-start-script').value = state.settings.mihomoStartScript || '';
       $('pm-update-script').value = state.settings.mihomoUpdateScript || '';
+      $('pm-pb-profile').value = state.settings.proxyBridgeProfile || '';
+      $('pm-pb-task').value = state.settings.proxyBridgeTask || '';
+      $('pm-pb-log-path').value = state.settings.proxyBridgeLog || '';
     }
     pmSetFileBadge('pm-file-dash', Boolean(state.files?.dashboardScript));
     pmSetFileBadge('pm-file-start', Boolean(state.files?.mihomoStartScript));
     pmSetFileBadge('pm-file-update', Boolean(state.files?.mihomoUpdateScript));
+    pmSetFileBadge('pm-file-pb', Boolean(state.files?.proxyBridgeProfile));
+    pmSetFileBadge('pm-file-pblog', Boolean(state.files?.proxyBridgeLog));
     if (!pmPoolDirty) {
       pmPoolDraft = Array.isArray(state.proxyPool) ? state.proxyPool.map((p) => ({ url: p.url, label: p.label })) : [];
       pmDefaultDraft = state.defaultProxyUrl ?? '';
     }
+    $('pm-pool-summary').textContent = `${pmPoolDraft.length} 个出口`;
     pmRenderPoolEditor(state.proxyHealth || {});
+    const pb = state.proxyBridge;
+    const pbBadge = $('pm-pb-badge');
+    if (pb?.exists) {
+      const curCfg = (pb.configs || []).find((c) => c.id === pb.activeConfigId);
+      pbBadge.textContent = pb.running ? (curCfg ? `运行中 · ${curCfg.port}` : '运行中') : '未运行';
+      pbBadge.className = `badge ${pb.running ? 'good' : 'warn'}`;
+      $('pm-pb-running').textContent = pb.running ? '运行中' : '已停止';
+      $('pm-pb-task-display').textContent = pb.taskName || '—';
+      $('pm-pb-procs').textContent = pb.processName ? `劫持进程: ${pb.processName}` : '—';
+      const pbSel = $('pm-pb-select');
+      pbSel.replaceChildren();
+      for (const c of pb.configs || []) {
+        const opt = node('option', `${c.name} (${c.type}://${c.host}:${c.port})`);
+        opt.value = String(c.id);
+        pbSel.append(opt);
+      }
+      if (pb.activeConfigId != null) pbSel.value = String(pb.activeConfigId);
+      pbSel.disabled = false;
+      $('pm-pb-apply').disabled = false;
+    } else {
+      pbBadge.textContent = '未配置';
+      pbBadge.className = 'badge';
+      $('pm-pb-running').textContent = '—';
+      $('pm-pb-task-display').textContent = pb?.taskName || '—';
+      $('pm-pb-procs').textContent = '未找到 .pbprofile（在下方「本地脚本与地址配置」中设置，缺失不影响插件运行）';
+      $('pm-pb-select').replaceChildren();
+      $('pm-pb-select').disabled = true;
+      $('pm-pb-apply').disabled = true;
+    }
     const shim = state.shim;
     const shimOk = Boolean(shim?.installed && shim?.inPath);
     const sb = $('pm-shim-badge');
@@ -2412,7 +2492,7 @@
     }
   }
   const pmRefresh = () => pmCall('proxyMonitor.read');
-  for (const id of ['pm-url', 'pm-dash-script', 'pm-start-script', 'pm-update-script']) {
+  for (const id of ['pm-url', 'pm-dash-script', 'pm-start-script', 'pm-update-script', 'pm-pb-profile', 'pm-pb-task', 'pm-pb-log-path']) {
     $(id).addEventListener('input', () => { pmFormDirty = true; });
   }
   $('pm-refresh').addEventListener('click', () => { void pmRefresh(); });
@@ -2421,6 +2501,24 @@
   $('pm-stop').addEventListener('click', () => { void pmCall('proxyMonitor.stopDashboard'); });
   $('pm-start-mihomo').addEventListener('click', () => { void pmCall('proxyMonitor.startMihomo'); });
   $('pm-update-mihomo').addEventListener('click', () => { void pmCall('proxyMonitor.updateMihomo'); });
+  $('pm-pb-apply').addEventListener('click', () => {
+    const val = Number($('pm-pb-select').value);
+    if (Number.isFinite(val)) void pmCall('proxyMonitor.setProxyBridgeTarget', { configId: val });
+  });
+  $('pm-pb-start').addEventListener('click', () => { void pmCall('proxyMonitor.controlProxyBridge', { action: 'start' }); });
+  $('pm-pb-stop').addEventListener('click', () => { void pmCall('proxyMonitor.controlProxyBridge', { action: 'stop' }); });
+  $('pm-pb-log-btn').addEventListener('click', async () => {
+    if (!host) return;
+    const pre = $('pm-pb-log');
+    pre.hidden = false;
+    pre.textContent = '读取中…';
+    try {
+      const res = await host.request('proxyMonitor.readProxyBridgeLog');
+      pre.textContent = res?.log || '（暂无日志）';
+    } catch {
+      pre.textContent = '读取日志失败。';
+    }
+  });
   $('pm-save').addEventListener('click', async () => {
     pmFormDirty = false;
     await pmCall('proxyMonitor.saveSettings', {
@@ -2428,6 +2526,9 @@
       dashboardScript: $('pm-dash-script').value,
       mihomoStartScript: $('pm-start-script').value,
       mihomoUpdateScript: $('pm-update-script').value,
+      proxyBridgeProfile: $('pm-pb-profile').value,
+      proxyBridgeTask: $('pm-pb-task').value,
+      proxyBridgeLog: $('pm-pb-log-path').value,
     });
   });
   $('pm-default-proxy').addEventListener('change', () => {

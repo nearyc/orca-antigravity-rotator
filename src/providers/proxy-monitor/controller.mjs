@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, openSync, readFileSync, readSync, closeSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { getAgyShimStatus, probeProxyExit } from '../antigravity/proxy-pool.mjs';
 
@@ -11,6 +11,9 @@ export const DEFAULT_PROXY_MONITOR_SETTINGS = {
   dashboardScript: 'C:\\NeeProject\\magpieSource\\mihomo\\dashboard.mjs',
   mihomoStartScript: 'C:\\NeeProject\\magpieSource\\mihomo\\start.ps1',
   mihomoUpdateScript: 'C:\\NeeProject\\magpieSource\\mihomo\\update-sub.ps1',
+  proxyBridgeProfile: 'C:\\NeeProject\\magpieSource\\mihomo\\proxybridge\\skydive-jp.pbprofile',
+  proxyBridgeTask: 'ProxyBridge-Skydive-JP',
+  proxyBridgeLog: 'C:\\NeeProject\\magpieSource\\mihomo\\proxybridge\\proxybridge.log',
 };
 
 function sanitizeSettings(input, fallback = DEFAULT_PROXY_MONITOR_SETTINGS) {
@@ -21,7 +24,59 @@ function sanitizeSettings(input, fallback = DEFAULT_PROXY_MONITOR_SETTINGS) {
     dashboardScript: s(input?.dashboardScript, fallback.dashboardScript),
     mihomoStartScript: s(input?.mihomoStartScript, fallback.mihomoStartScript),
     mihomoUpdateScript: s(input?.mihomoUpdateScript, fallback.mihomoUpdateScript),
+    proxyBridgeProfile: s(input?.proxyBridgeProfile, fallback.proxyBridgeProfile),
+    proxyBridgeTask: s(input?.proxyBridgeTask, fallback.proxyBridgeTask),
+    proxyBridgeLog: s(input?.proxyBridgeLog, fallback.proxyBridgeLog),
   };
+}
+
+function readPbProfile(profilePath) {
+  if (!profilePath || !fileExists(profilePath)) return null;
+  try {
+    const raw = readFileSync(profilePath, 'utf8').replace(/^\uFEFF/, '');
+    const data = JSON.parse(raw);
+    const configs = Array.isArray(data?.ProxyConfigs)
+      ? data.ProxyConfigs.map((c) => ({
+          id: Number(c?.Id),
+          name: String(c?.Name || `${c?.Host}:${c?.Port}`),
+          type: String(c?.Type || 'SOCKS5'),
+          host: String(c?.Host || ''),
+          port: String(c?.Port || ''),
+        }))
+      : [];
+    const rule = Array.isArray(data?.ProxyRules) && data.ProxyRules.length > 0 ? data.ProxyRules[0] : null;
+    return {
+      configs,
+      activeConfigId: rule ? Number(rule.ProxyConfigId) : null,
+      processName: rule ? String(rule.ProcessName || '') : '',
+      enabled: rule ? rule.IsEnabled !== false : false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readMixedLogTail(logPath, maxBytes = 16384, maxLines = 12) {
+  if (!logPath || !fileExists(logPath)) return '';
+  let fd = null;
+  try {
+    const st = statSync(logPath);
+    const size = st.size;
+    if (size <= 0) return '';
+    const start = Math.max(0, size - maxBytes);
+    const len = size - start;
+    const buf = Buffer.alloc(len);
+    fd = openSync(logPath, 'r');
+    readSync(fd, buf, 0, len, start);
+    // Strip NUL bytes from UTF-16LE segments so mixed UTF-8 + UTF-16LE logs render cleanly.
+    const text = buf.toString('utf8').replace(/\u0000/g, '').replace(/\r/g, '');
+    const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+    return lines.slice(-maxLines).join('\n');
+  } catch {
+    return '';
+  } finally {
+    if (fd !== null) { try { closeSync(fd); } catch { /* ignore */ } }
+  }
 }
 
 function fileExists(filePath) {
@@ -97,18 +152,36 @@ export function createProxyMonitorController(orca, {
     })
     .catch(() => {});
 
+  async function checkProxyBridgeRunning() {
+    if (process.platform !== 'win32') return false;
+    try {
+      const { stdout } = await execProc(
+        'powershell.exe',
+        ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', "if (Get-Process -Name 'ProxyBridge_CLI' -ErrorAction SilentlyContinue) { '1' } else { '0' }"],
+        { timeout: 5_000, windowsHide: true },
+      );
+      return String(stdout || '').trim() === '1';
+    } catch {
+      return false;
+    }
+  }
+
   async function buildSnapshot() {
-    const [status, health] = await Promise.all([
+    const [status, health, pbRunning] = await Promise.all([
       probe(settings.dashboardUrl),
       antigravity?.refreshProxyHealth ? antigravity.refreshProxyHealth(false).catch(() => ({})) : Promise.resolve({}),
+      settings.proxyBridgeProfile ? checkProxyBridgeRunning() : Promise.resolve(false),
     ]);
     const poolCfg = antigravity?.getProxyConfig ? antigravity.getProxyConfig() : { proxyPool: [], defaultProxyUrl: '' };
+    const pb = readPbProfile(settings.proxyBridgeProfile);
     return {
       settings: { ...settings },
       files: {
         dashboardScript: exists(settings.dashboardScript),
         mihomoStartScript: exists(settings.mihomoStartScript),
         mihomoUpdateScript: exists(settings.mihomoUpdateScript),
+        proxyBridgeProfile: exists(settings.proxyBridgeProfile),
+        proxyBridgeLog: exists(settings.proxyBridgeLog),
       },
       online: status.online,
       summary: status.summary,
@@ -116,9 +189,89 @@ export function createProxyMonitorController(orca, {
       defaultProxyUrl: poolCfg.defaultProxyUrl ?? '',
       proxyHealth: health || {},
       shim: readShim(),
+      proxyBridge: {
+        configured: Boolean(settings.proxyBridgeProfile),
+        exists: Boolean(pb),
+        running: pbRunning,
+        taskName: settings.proxyBridgeTask || '',
+        configs: pb?.configs || [],
+        activeConfigId: pb?.activeConfigId ?? null,
+        processName: pb?.processName || '',
+        enabled: pb?.enabled ?? false,
+      },
       lastMessage,
       checkedAt: Date.now(),
     };
+  }
+
+  async function controlProxyBridge(action = 'restart') {
+    await ready;
+    if (disposed) return { success: false, reason: '插件已停止。' };
+    if (process.platform !== 'win32') {
+      lastMessage = { tone: 'warn', text: 'ProxyBridge 计划任务仅支持 Windows。' };
+      return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
+    }
+    const task = String(settings.proxyBridgeTask || '').trim();
+    if (!task) {
+      lastMessage = { tone: 'warn', text: '未配置 ProxyBridge 计划任务名。' };
+      return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
+    }
+    const safeTask = task.replace(/'/g, "''");
+    let cmd = '';
+    if (action === 'start') cmd = `Start-ScheduledTask -TaskName '${safeTask}'`;
+    else if (action === 'stop') cmd = `Stop-ScheduledTask -TaskName '${safeTask}' -ErrorAction SilentlyContinue; Stop-Process -Name 'ProxyBridge_CLI' -Force -ErrorAction SilentlyContinue`;
+    else cmd = `Stop-ScheduledTask -TaskName '${safeTask}' -ErrorAction SilentlyContinue; Stop-Process -Name 'ProxyBridge_CLI' -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 600; Start-ScheduledTask -TaskName '${safeTask}'`;
+    try {
+      await execProc('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', cmd], { timeout: 15_000, windowsHide: true });
+      await new Promise((r) => setTimeout(r, 800));
+      const label = action === 'start' ? '已启动 ProxyBridge 计划任务。' : action === 'stop' ? '已停止 ProxyBridge。' : '已重载 ProxyBridge 计划任务。';
+      lastMessage = { tone: 'good', text: label };
+      return { success: true, state: await buildSnapshot() };
+    } catch (err) {
+      lastMessage = { tone: 'warn', text: `ProxyBridge 操作失败：${err?.message || err}` };
+      return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
+    }
+  }
+
+  async function setProxyBridgeTarget(configId) {
+    await ready;
+    if (disposed) return { success: false, reason: '插件已停止。' };
+    const profilePath = settings.proxyBridgeProfile;
+    if (!profilePath || !exists(profilePath)) {
+      lastMessage = { tone: 'warn', text: '未找到 ProxyBridge profile 文件。' };
+      return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
+    }
+    const targetId = Number(configId);
+    if (!Number.isFinite(targetId)) {
+      lastMessage = { tone: 'warn', text: '无效的代理配置 ID。' };
+      return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
+    }
+    try {
+      const raw = readFileSync(profilePath, 'utf8').replace(/^\uFEFF/, '');
+      const data = JSON.parse(raw);
+      if (!Array.isArray(data.ProxyConfigs) || !data.ProxyConfigs.some((c) => Number(c.Id) === targetId)) {
+        lastMessage = { tone: 'warn', text: `profile 中不存在 id=${targetId} 的节点。` };
+        return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
+      }
+      if (!Array.isArray(data.ProxyRules) || data.ProxyRules.length === 0) {
+        lastMessage = { tone: 'warn', text: 'profile 中没有 ProxyRules。' };
+        return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
+      }
+      data.ProxyRules[0].ProxyConfigId = targetId;
+      const tmp = `${profilePath}.${process.pid}.tmp`;
+      writeFileSync(tmp, `${JSON.stringify(data, null, 4)}\n`, 'utf8');
+      renameSync(tmp, profilePath);
+    } catch (err) {
+      lastMessage = { tone: 'warn', text: `更新 profile 失败：${err?.message || err}` };
+      return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
+    }
+    return controlProxyBridge('restart');
+  }
+
+  async function readProxyBridgeLog() {
+    await ready;
+    const text = readMixedLogTail(settings.proxyBridgeLog);
+    return { success: true, log: text || '（暂无日志或未找到日志文件）' };
   }
 
   async function saveProxyPool(input) {
@@ -255,6 +408,9 @@ export function createProxyMonitorController(orca, {
     startAndOpen,
     openOnly,
     stopDashboard,
+    setProxyBridgeTarget,
+    controlProxyBridge,
+    readProxyBridgeLog,
     startMihomo: async () => { await ready; return runPsScript(settings.mihomoStartScript, '已执行 Mihomo 启动脚本。'); },
     updateMihomo: async () => { await ready; return runPsScript(settings.mihomoUpdateScript, '已执行订阅更新与热重载脚本。'); },
     dispose() { disposed = true; },

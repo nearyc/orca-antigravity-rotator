@@ -229,6 +229,9 @@ export function createWorker(orca, {
     orca.panels.handle('proxyMonitor.stopDashboard', () => proxyMonitor.stopDashboard()),
     orca.panels.handle('proxyMonitor.saveProxyPool', (input) => proxyMonitor.saveProxyPool(input)),
     orca.panels.handle('proxyMonitor.probeProxy', (input) => proxyMonitor.probePoolProxy(input?.url)),
+    orca.panels.handle('proxyMonitor.setProxyBridgeTarget', (input) => proxyMonitor.setProxyBridgeTarget(input?.configId)),
+    orca.panels.handle('proxyMonitor.controlProxyBridge', (input) => proxyMonitor.controlProxyBridge(input?.action)),
+    orca.panels.handle('proxyMonitor.readProxyBridgeLog', () => proxyMonitor.readProxyBridgeLog()),
     orca.panels.handle('proxyMonitor.startMihomo', () => proxyMonitor.startMihomo()),
     orca.panels.handle('proxyMonitor.updateMihomo', () => proxyMonitor.updateMihomo()),
   ];
