@@ -18,6 +18,7 @@ import { defaultAgySettingsPath, readProviderState, writeProviderMode } from './
 import { parseCodexOrcaSnapshot, parseCodexSelectResult, withCodexOrcaIdentity } from './providers/codex/accounts.mjs';
 import { createCodexController } from './providers/codex/controller.mjs';
 import { createDeepSeekController } from './providers/deepseek/controller.mjs';
+import { createProxyMonitorController } from './providers/proxy-monitor/controller.mjs';
 import {
   captureDshSnapshot,
   defaultDshProfilesDir,
@@ -161,6 +162,7 @@ export function createWorker(orca, {
     now,
     ...(dshFetch ? { fetchFn: dshFetch } : {}),
   });
+  const proxyMonitor = createProxyMonitorController(orca);
 
   // In production (`run === runOrca`) both platforms run concurrently on the shared timer.
   // Legacy Antigravity-only unit test harnesses pass a mock `run` without Codex options.
@@ -220,6 +222,12 @@ export function createWorker(orca, {
     orca.panels.handle('deepseek.syncAll', (input) => deepseek.syncAll(input)),
     orca.panels.handle('deepseek.restoreSnapshot', (input) => deepseek.restoreSnapshot(input?.snapshotId)),
     orca.panels.handle('deepseek.preferencesSet', (input) => deepseek.setPreferences(input)),
+    orca.panels.handle('proxyMonitor.read', () => proxyMonitor.read()),
+    orca.panels.handle('proxyMonitor.saveSettings', (input) => proxyMonitor.saveSettings(input)),
+    orca.panels.handle('proxyMonitor.startAndOpen', () => proxyMonitor.startAndOpen()),
+    orca.panels.handle('proxyMonitor.openOnly', () => proxyMonitor.openOnly()),
+    orca.panels.handle('proxyMonitor.startMihomo', () => proxyMonitor.startMihomo()),
+    orca.panels.handle('proxyMonitor.updateMihomo', () => proxyMonitor.updateMihomo()),
   ];
 
   void antigravity.refresh(false, false);
@@ -237,6 +245,7 @@ export function createWorker(orca, {
       antigravity.dispose();
       codex.dispose();
       deepseek.dispose();
+      proxyMonitor.dispose();
       void controlServer?.stop();
       cancel(timer);
       for (const subscription of subscriptions) subscription?.dispose();

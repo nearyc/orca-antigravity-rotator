@@ -56,7 +56,7 @@
   .number { font-variant-numeric: tabular-nums; }
 
   /* Platform tabs */
-  .tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--muted); }
+  .tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--muted); }
   .tab { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px; min-width: 0; border: 1px solid transparent; border-radius: calc(var(--radius) - 3px); background: transparent; color: var(--quiet); font-size: 12.5px; font-weight: 600; padding: 3px 8px; transition: background .12s ease, color .12s ease, border-color .12s ease; }
   .tab[aria-selected="true"] { background: var(--card); color: var(--card-fg); border-color: var(--border); box-shadow: var(--shadow-xs); }
   .tab:not([aria-selected="true"]):hover { color: var(--fg); background: color-mix(in srgb, var(--card) 45%, transparent); }
@@ -271,6 +271,10 @@
     <button id="tab-btn-deepseek" class="tab" type="button" role="tab" aria-selected="false" aria-controls="tab-deepseek">
       <span>DeepSeek</span>
       <span id="tab-pill-deepseek" class="tab-pill">—</span>
+    </button>
+    <button id="tab-btn-proxy" class="tab" type="button" role="tab" aria-selected="false" aria-controls="tab-proxy">
+      <span>代理监控</span>
+      <span id="tab-pill-proxy" class="tab-pill">—</span>
     </button>
   </nav>
 
@@ -729,6 +733,54 @@
   </div>
 </main>
 
+<div id="tab-proxy" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-proxy" hidden>
+  <section class="card">
+    <div class="hero-top">
+      <div class="badges">
+        <span id="pm-status-badge" class="badge">未检测</span>
+        <span class="badge">Mihomo &amp; TNTCloud</span>
+      </div>
+      <span id="pm-checked" class="quiet number">—</span>
+    </div>
+    <p id="pm-url-display" class="account-name" style="font-size:13px; margin:4px 0 8px;">http://127.0.0.1:19099/</p>
+    <div class="action-bar" style="grid-template-columns: 1fr 1fr 1fr;">
+      <button id="pm-start-open" class="primary" type="button">启动并打开</button>
+      <button id="pm-open-only" type="button">仅打开</button>
+      <button id="pm-refresh" type="button">检测状态</button>
+    </div>
+    <div class="stat-grid" style="margin-top:8px;">
+      <div class="stat"><span class="quiet">悠兔已用</span><strong id="pm-sub-used" class="number">—</strong></div>
+      <div class="stat"><span class="quiet">TNT 连接</span><strong id="pm-tnt-count" class="number">—</strong></div>
+      <div class="stat"><span class="quiet">Cockpit 隧道</span><strong id="pm-ck-count" class="number">—</strong></div>
+      <div class="stat"><span class="quiet">独立端口</span><strong id="pm-jp-count" class="number">—</strong></div>
+    </div>
+    <p id="pm-message" class="message" hidden></p>
+  </section>
+  <section class="card" style="margin-top:8px;">
+    <div class="field-head"><strong>本地脚本与地址配置</strong><span class="quiet">均可选，缺失不影响插件运行</span></div>
+    <div class="field">
+      <div class="field-head"><span>面板地址</span></div>
+      <input id="pm-url" type="text" placeholder="http://127.0.0.1:19099/" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
+    </div>
+    <div class="field">
+      <div class="field-head"><span>dashboard.mjs 路径</span><span id="pm-file-dash" class="badge">—</span></div>
+      <input id="pm-dash-script" type="text" placeholder="C:\NeeProject\magpieSource\mihomo\dashboard.mjs" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
+    </div>
+    <div class="field">
+      <div class="field-head"><span>Mihomo 启动脚本 (start.ps1)</span><span id="pm-file-start" class="badge">—</span></div>
+      <input id="pm-start-script" type="text" placeholder="C:\NeeProject\magpieSource\mihomo\start.ps1" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
+    </div>
+    <div class="field">
+      <div class="field-head"><span>订阅更新脚本 (update-sub.ps1)</span><span id="pm-file-update" class="badge">—</span></div>
+      <input id="pm-update-script" type="text" placeholder="C:\NeeProject\magpieSource\mihomo\update-sub.ps1" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
+    </div>
+    <div class="action-bar" style="grid-template-columns: 1fr 1fr 1fr; margin-top:8px;">
+      <button id="pm-save" class="primary" type="button">保存配置</button>
+      <button id="pm-start-mihomo" type="button">启动 Mihomo</button>
+      <button id="pm-update-mihomo" type="button">刷新订阅</button>
+    </div>
+  </section>
+</div>
 <div id="codex-redeem-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="codex-redeem-title" hidden>
   <div class="modal-card">
     <h2 id="codex-redeem-title" class="modal-title">确认消耗 1 张 Codex 重置券？</h2>
@@ -832,7 +884,7 @@
   let activeTab = 'antigravity';
   try {
     const savedTab = globalThis.localStorage?.getItem('orca-rotator-active-tab');
-    if (savedTab === 'codex' || savedTab === 'antigravity' || savedTab === 'deepseek') activeTab = savedTab;
+    if (savedTab === 'codex' || savedTab === 'antigravity' || savedTab === 'deepseek' || savedTab === 'proxy') activeTab = savedTab;
   } catch { /* ignore */ }
 
   let agyState = null;
@@ -852,14 +904,17 @@
   let pendingSyncPlatform = null;
 
   function setActiveTab(tab) {
-    activeTab = tab === 'codex' ? 'codex' : tab === 'deepseek' ? 'deepseek' : 'antigravity';
+    activeTab = tab === 'codex' ? 'codex' : tab === 'deepseek' ? 'deepseek' : tab === 'proxy' ? 'proxy' : 'antigravity';
     try { globalThis.localStorage?.setItem('orca-rotator-active-tab', activeTab); } catch { /* ignore */ }
     $('tab-btn-antigravity').setAttribute('aria-selected', String(activeTab === 'antigravity'));
     $('tab-btn-codex').setAttribute('aria-selected', String(activeTab === 'codex'));
     $('tab-btn-deepseek').setAttribute('aria-selected', String(activeTab === 'deepseek'));
+    $('tab-btn-proxy').setAttribute('aria-selected', String(activeTab === 'proxy'));
     $('tab-antigravity').hidden = activeTab !== 'antigravity';
     $('tab-codex').hidden = activeTab !== 'codex';
     $('tab-deepseek').hidden = activeTab !== 'deepseek';
+    $('tab-proxy').hidden = activeTab !== 'proxy';
+    if (activeTab === 'proxy' && host) void pmRefresh();
   }
 
   function resetCountdown(resetsAt, now) {
@@ -2155,6 +2210,86 @@
   $('tab-btn-antigravity').addEventListener('click', () => setActiveTab('antigravity'));
   $('tab-btn-codex').addEventListener('click', () => setActiveTab('codex'));
   $('tab-btn-deepseek').addEventListener('click', () => setActiveTab('deepseek'));
+  $('tab-btn-proxy').addEventListener('click', () => setActiveTab('proxy'));
+
+  let pmBusy = false;
+  let pmFormDirty = false;
+  function pmFmtB(b) {
+    if (!Number.isFinite(b) || b <= 0) return '—';
+    if (b >= 1073741824) return `${(b / 1073741824).toFixed(2)} GB`;
+    if (b >= 1048576) return `${(b / 1048576).toFixed(1)} MB`;
+    return `${Math.round(b / 1024)} KB`;
+  }
+  function pmSetFileBadge(id, ok) {
+    const el = $(id);
+    el.textContent = ok ? '已找到' : '未找到';
+    el.className = `badge ${ok ? 'good' : 'warn'}`;
+  }
+  function renderProxyMonitor(state) {
+    if (!state) return;
+    const badge = $('pm-status-badge');
+    badge.textContent = state.online ? '在线' : '离线';
+    badge.className = `badge ${state.online ? 'good' : 'warn'}`;
+    $('tab-pill-proxy').textContent = state.online ? '在线' : '离线';
+    $('pm-checked').textContent = state.checkedAt ? ageText(state.checkedAt, Date.now()) : '—';
+    $('pm-url-display').textContent = state.settings?.dashboardUrl || 'http://127.0.0.1:19099/';
+    if (!pmFormDirty && state.settings) {
+      $('pm-url').value = state.settings.dashboardUrl || '';
+      $('pm-dash-script').value = state.settings.dashboardScript || '';
+      $('pm-start-script').value = state.settings.mihomoStartScript || '';
+      $('pm-update-script').value = state.settings.mihomoUpdateScript || '';
+    }
+    pmSetFileBadge('pm-file-dash', Boolean(state.files?.dashboardScript));
+    pmSetFileBadge('pm-file-start', Boolean(state.files?.mihomoStartScript));
+    pmSetFileBadge('pm-file-update', Boolean(state.files?.mihomoUpdateScript));
+    const sum = state.summary;
+    $('pm-sub-used').textContent = sum?.subUsed != null ? pmFmtB(sum.subUsed) : '—';
+    $('pm-tnt-count').textContent = sum ? `${sum.tntTotal} 条` : '—';
+    $('pm-ck-count').textContent = sum ? `${sum.cockpitOutTotal} 条` : '—';
+    $('pm-jp-count').textContent = sum ? `${sum.jpTotal} 条` : '—';
+    const msg = $('pm-message');
+    if (state.lastMessage?.text) {
+      msg.hidden = false;
+      msg.textContent = state.lastMessage.text;
+      msg.className = `message${state.lastMessage.tone === 'warn' ? ' warn' : ''}`;
+    } else {
+      msg.hidden = true;
+    }
+  }
+  async function pmCall(method, payload) {
+    if (!host || pmBusy) return;
+    pmBusy = true;
+    try {
+      const res = await host.request(method, payload);
+      if (res?.state) renderProxyMonitor(res.state);
+      else if (res && 'online' in res) renderProxyMonitor(res);
+    } catch {
+      const msg = $('pm-message');
+      msg.hidden = false;
+      msg.textContent = '请求失败，请重试。';
+      msg.className = 'message warn';
+    } finally {
+      pmBusy = false;
+    }
+  }
+  const pmRefresh = () => pmCall('proxyMonitor.read');
+  for (const id of ['pm-url', 'pm-dash-script', 'pm-start-script', 'pm-update-script']) {
+    $(id).addEventListener('input', () => { pmFormDirty = true; });
+  }
+  $('pm-refresh').addEventListener('click', () => { void pmRefresh(); });
+  $('pm-start-open').addEventListener('click', () => { void pmCall('proxyMonitor.startAndOpen'); });
+  $('pm-open-only').addEventListener('click', () => { void pmCall('proxyMonitor.openOnly'); });
+  $('pm-start-mihomo').addEventListener('click', () => { void pmCall('proxyMonitor.startMihomo'); });
+  $('pm-update-mihomo').addEventListener('click', () => { void pmCall('proxyMonitor.updateMihomo'); });
+  $('pm-save').addEventListener('click', async () => {
+    pmFormDirty = false;
+    await pmCall('proxyMonitor.saveSettings', {
+      dashboardUrl: $('pm-url').value,
+      dashboardScript: $('pm-dash-script').value,
+      mihomoStartScript: $('pm-start-script').value,
+      mihomoUpdateScript: $('pm-update-script').value,
+    });
+  });
 
   $('dsh-refresh').addEventListener('click', () => dshAction('deepseek.refresh'));
   $('dsh-source-select').addEventListener('change', (ev) => {
@@ -2457,6 +2592,7 @@
     host.on('accounts.changed', receiveAgy);
     host.on('codex.changed', receiveCodex);
     host.on('deepseek.changed', receiveDsh);
+    if (activeTab === 'proxy') void pmRefresh();
     await Promise.all([
       host.request('accounts.read').then(receiveAgy).catch(() => {
         if (agyState) return;
