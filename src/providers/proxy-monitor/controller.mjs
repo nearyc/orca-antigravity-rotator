@@ -108,7 +108,7 @@ async function probeDashboard(dashboardUrl) {
   const base = String(dashboardUrl || '').replace(/\/+$/, '');
   if (!base) return { online: false, summary: null };
   try {
-    const res = await fetch(`${base}/api/status`, { signal: AbortSignal.timeout(2500) });
+    const res = await fetch(`${base}/api/status`, { signal: AbortSignal.timeout(8000) });
     if (!res.ok) return { online: false, summary: null };
     const data = await res.json();
     return {
