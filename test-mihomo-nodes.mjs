@@ -13,6 +13,8 @@ import { createProxyMonitorController } from './src/providers/proxy-monitor/cont
 import {
   classifyScanResult,
   formatShortNodeLabel,
+  inferRegionFromName,
+  nodeMatchesRegion,
   parseMihomoConfig,
   pickRecommendedAssignments,
   updateMihomoListenersYaml,
@@ -171,13 +173,46 @@ test('pickRecommendedAssignments prefers unique exit IPs and skips blocked/dead 
     { port: 17893, proxy: '高速隧道1x-日本-3' },
     { port: 17894, proxy: '高速隧道1x-日本-4' },
   ];
-  const picked = pickRecommendedAssignments(scanResults, listeners, { preferUniqueIp: true });
+  const picked = pickRecommendedAssignments(scanResults, listeners, { preferUniqueIp: true, regionLock: 'any' });
   assert.deepEqual(picked.map((p) => p.proxy), [
     '高速隧道1x-日本-1',
     '高速隧道1x-台湾-1',
     '高速隧道1x-美国-3',
     '高速隧道1x-台湾-2',
   ]);
+
+  // Default regionLock='JP' must NOT jump to Taiwan/US even when fewer JP nodes exist.
+  const jpOnly = pickRecommendedAssignments(scanResults, listeners, { preferUniqueIp: true, regionLock: 'JP' });
+  assert.equal(jpOnly.every((p) => p.proxy.includes('日本')), true);
+  assert.equal(jpOnly.length, 4);
+
+  // If zero clean JP nodes exist, strictly return [] rather than crossing borders.
+  const noJp = pickRecommendedAssignments(
+    scanResults.filter((r) => !r.name.includes('日本')),
+    listeners,
+    { preferUniqueIp: true, regionLock: 'JP' },
+  );
+  assert.deepEqual(noJp, []);
+
+  // regionLock='same' keeps each port within its own inferred country.
+  assert.equal(inferRegionFromName('高速隧道1x-日本-1'), 'JP');
+  assert.equal(inferRegionFromName('高速隧道1x-台湾-1'), 'TW');
+  assert.equal(nodeMatchesRegion({ name: '高速隧道1x-日本-1', country: 'JP', googleCountry: 'Japan' }, 'JP'), true);
+  assert.equal(nodeMatchesRegion({ name: '高速隧道1x-台湾-1', country: 'TW', googleCountry: 'Taiwan' }, 'JP'), false);
+  const sameRes = pickRecommendedAssignments(
+    scanResults,
+    [
+      { port: 17891, proxy: '高速隧道1x-日本-2' },
+      { port: 17892, proxy: '高速隧道1x-台湾-1' },
+      { port: 17893, proxy: '高速隧道1x-新加坡-1' }, // no clean SG node -> skipped
+    ],
+    { preferUniqueIp: true, regionLock: 'same' },
+  );
+  assert.deepEqual(sameRes.map((p) => ({ port: p.port, proxy: p.proxy })), [
+    { port: 17891, proxy: '高速隧道1x-日本-1' },
+    { port: 17892, proxy: '高速隧道1x-台湾-1' },
+  ]);
+
   assert.equal(formatShortNodeLabel('高速隧道1x-台湾-1'), 'Mihomo-台湾-1');
   assert.equal(formatShortNodeLabel('专线2.5x-台湾-2'), 'Mihomo-专线-台湾-2');
 });
@@ -236,7 +271,7 @@ test('proxyMonitor autoAssignMihomoNodes keeps TNTCloud 7892 default and updates
     },
   });
 
-  const res = await ctrl.autoAssignMihomoNodes({ rescan: true, syncPoolLabels: true });
+  const res = await ctrl.autoAssignMihomoNodes({ rescan: true, syncPoolLabels: true, regionLock: 'any' });
   assert.equal(res.success, true);
   assert.deepEqual(appliedAssignments.map((a) => ({ port: a.port, proxy: a.proxy })), [
     { port: 17891, proxy: '高速隧道1x-日本-1' },
@@ -343,8 +378,9 @@ test('proxyMonitor persists cache, runs quick listener probe, and auto-heals onl
       summary: { total: 2, ok: 2, blocked: 0, unknown: 0, dead: 0, uniqueCleanIps: 2 },
       listeners: [],
       results: [
-        { name: '高速隧道1x-日本-1', status: 'ok', ip: '38.207.136.180', googleCountry: 'Japan', latencyMs: 2500 },
-        { name: '高速隧道1x-台湾-1', status: 'ok', ip: '154.40.60.163', googleCountry: 'Taiwan', latencyMs: 2600 },
+        { name: '高速隧道1x-日本-1', status: 'ok', ip: '38.207.136.180', country: 'JP', googleCountry: 'Japan', latencyMs: 2500 },
+        { name: '高速隧道1x-日本-4', status: 'ok', ip: '64.118.148.227', country: 'JP', googleCountry: 'Japan', latencyMs: 2600 },
+        { name: '高速隧道1x-台湾-1', status: 'ok', ip: '154.40.60.163', country: 'TW', googleCountry: 'Taiwan', latencyMs: 1900 },
       ],
     }),
     applyMihomo: async ({ assignments }) => {
@@ -359,12 +395,13 @@ test('proxyMonitor persists cache, runs quick listener probe, and auto-heals onl
     },
   });
 
+  // Under default regionLock='JP', auto-heal picks clean JP node (日本-4) instead of faster Taiwan node (台湾-1).
   const heal = await ctrl.runAutoHealCheck();
   assert.equal(heal.success, true);
   assert.deepEqual(healedAssignments.map((a) => ({ port: a.port, proxy: a.proxy })), [
-    { port: 17892, proxy: '高速隧道1x-台湾-1' },
+    { port: 17892, proxy: '高速隧道1x-日本-4' },
   ]);
   assert.equal(notified?.title, 'Mihomo 已自动换节点');
-  assert.equal(pushedProbes['http://127.0.0.1:17892'].googleCountry, 'Taiwan');
+  assert.equal(pushedProbes['http://127.0.0.1:17892'].googleCountry, 'Japan');
   assert.ok(storage.get('proxy-monitor-cache-v1')?.lastMihomoScan);
 });

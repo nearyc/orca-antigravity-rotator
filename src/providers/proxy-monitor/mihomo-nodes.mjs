@@ -214,49 +214,98 @@ export function formatShortNodeLabel(proxyName) {
   return `Mihomo-${cleaned || name}`;
 }
 
-export function pickRecommendedAssignments(scanResults, currentListeners, { preferUniqueIp = true } = {}) {
+export const REGION_GOOGLE_NAMES = {
+  JP: 'japan',
+  TW: 'taiwan',
+  US: 'united states',
+  SG: 'singapore',
+  MY: 'malaysia',
+  HK: 'hong kong',
+};
+
+export function inferRegionFromName(name) {
+  const s = String(name || '');
+  if (/日本|\bJP\b|tokyo|osaka/i.test(s)) return 'JP';
+  if (/台湾|台灣|\bTW\b|taipei/i.test(s)) return 'TW';
+  if (/美国|美國|\bUS\b|los angeles|san jose|seattle|new york/i.test(s)) return 'US';
+  if (/新加坡|\bSG\b|singapore/i.test(s)) return 'SG';
+  if (/马来|馬來|\bMY\b|malaysia/i.test(s)) return 'MY';
+  if (/香港|\bHK\b|hong kong/i.test(s)) return 'HK';
+  return null;
+}
+
+export function nodeMatchesRegion(node, targetRegion) {
+  const code = String(targetRegion || '').trim().toUpperCase();
+  if (!code || code === 'ANY') return true;
+  const expectedGoogle = REGION_GOOGLE_NAMES[code];
+  const nodeCountry = node?.country ? String(node.country).trim().toUpperCase() : '';
+  const nodeGoogle = node?.googleCountry ? String(node.googleCountry).trim().toLowerCase() : '';
+  if (nodeGoogle && expectedGoogle && !nodeGoogle.includes(expectedGoogle)) return false;
+  if (nodeCountry && nodeCountry !== code) return false;
+  if (nodeGoogle && expectedGoogle && nodeGoogle.includes(expectedGoogle)) return true;
+  if (nodeCountry === code) return true;
+  return inferRegionFromName(node?.name) === code;
+}
+
+export function regionLockLabel(regionLock) {
+  const mode = String(regionLock || 'JP').trim();
+  if (mode === 'any') return '不限地区';
+  if (mode === 'same') return '同原端口地区';
+  return `仅 ${mode.toUpperCase()}`;
+}
+
+export function pickRecommendedAssignments(
+  scanResults,
+  currentListeners,
+  { preferUniqueIp = true, regionLock = 'JP' } = {},
+) {
   const listeners = Array.isArray(currentListeners)
     ? [...currentListeners].filter((l) => Number.isFinite(Number(l?.port)) && Number(l.port) > 0)
     : [];
   if (listeners.length === 0) return [];
 
+  const lock = String(regionLock || 'JP').trim();
   const okNodes = (Array.isArray(scanResults) ? scanResults : [])
     .filter((r) => r?.status === 'ok' && r?.name)
     .sort((a, b) => (a.latencyMs ?? Number.MAX_SAFE_INTEGER) - (b.latencyMs ?? Number.MAX_SAFE_INTEGER));
 
   if (okNodes.length === 0) return [];
 
-  const chosen = [];
+  const pickFromPool = (pool, usedNames, usedIps) => {
+    if (pool.length === 0) return null;
+    if (preferUniqueIp) {
+      const unique = pool.find((n) => {
+        if (usedNames.has(n.name)) return false;
+        const ip = n.ip ? String(n.ip).trim() : '';
+        return !(ip && usedIps.has(ip));
+      });
+      if (unique) return unique;
+    }
+    return pool.find((n) => !usedNames.has(n.name)) || pool[0];
+  };
+
+  const assignments = [];
   const usedNames = new Set();
   const usedIps = new Set();
 
-  if (preferUniqueIp) {
-    for (const node of okNodes) {
-      if (chosen.length >= listeners.length) break;
-      const ip = node.ip ? String(node.ip).trim() : '';
-      if (ip && usedIps.has(ip)) continue;
-      chosen.push(node);
-      usedNames.add(node.name);
-      if (ip) usedIps.add(ip);
-    }
-  }
+  for (const listener of listeners) {
+    let targetRegion = 'ANY';
+    if (lock.toLowerCase() === 'any') targetRegion = 'ANY';
+    else if (lock.toLowerCase() === 'same') targetRegion = inferRegionFromName(listener.proxy) || 'JP';
+    else targetRegion = lock.toUpperCase();
 
-  for (const node of okNodes) {
-    if (chosen.length >= listeners.length) break;
-    if (usedNames.has(node.name)) continue;
-    chosen.push(node);
-    usedNames.add(node.name);
-  }
-
-  // If fewer clean nodes than listeners, cycle from the clean nodes so no listener stays on a blocked/dead node.
-  const assignments = [];
-  for (let i = 0; i < listeners.length; i++) {
-    const picked = chosen[i] || chosen[i % chosen.length];
+    const pool = targetRegion === 'ANY' ? okNodes : okNodes.filter((n) => nodeMatchesRegion(n, targetRegion));
+    const picked = pickFromPool(pool, usedNames, usedIps);
+    // Strict lock: if no clean node matches this port's locked region, skip instead of crossing borders.
     if (!picked) continue;
+
+    usedNames.add(picked.name);
+    if (picked.ip) usedIps.add(String(picked.ip).trim());
     assignments.push({
-      port: Number(listeners[i].port),
+      port: Number(listener.port),
       proxy: picked.name,
       ip: picked.ip || null,
+      country: picked.country || null,
       googleCountry: picked.googleCountry || null,
       latencyMs: picked.latencyMs ?? null,
     });

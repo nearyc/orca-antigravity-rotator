@@ -805,6 +805,14 @@
         <button id="pm-mihomo-scan" class="primary" type="button" title="用隔离临时 Mihomo 检测全部非港节点并自动复测超时项">扫描全部</button>
         <button id="pm-mihomo-auto" type="button" title="优先挑选延迟最低且独立出口 IP 的干净节点绑定到 Mihomo 端口">一键换节点</button>
       </div>
+      <div class="inline-check" style="padding-top:2px;">
+        <span class="quiet" style="display:inline-flex; align-items:center; gap:4px;">换节点锁区<span class="info-dot" title="默认仅限日本 (JP)，宁可告警也不自动跨国跳到台湾或美国，降低账号异地风控。">?</span></span>
+        <select id="pm-mihomo-region-lock" class="proxy-select" style="width:128px; height:24px;">
+          <option value="JP">仅日本 (JP)</option>
+          <option value="same">同原端口地区</option>
+          <option value="any">不限地区</option>
+        </select>
+      </div>
       <div id="pm-mihomo-listeners" class="pool-editor" style="margin-top:4px;"></div>
       <div class="action-bar" style="grid-template-columns: 1fr auto; margin-top:2px;">
         <button id="pm-mihomo-apply" type="button" disabled>应用端口绑定</button>
@@ -2675,6 +2683,7 @@
       $('pm-pb-log-path').value = state.settings.proxyBridgeLog || '';
       $('pm-auto-heal').checked = Boolean(state.settings.autoHealEnabled);
       $('pm-auto-heal-hours').value = String(state.settings.autoHealIntervalHours ?? 6);
+      $('pm-mihomo-region-lock').value = state.settings.mihomoRegionLock || 'JP';
     }
     if (state.proxyProbes && typeof state.proxyProbes === 'object') {
       for (const [k, v] of Object.entries(state.proxyProbes)) {
@@ -2803,7 +2812,11 @@
       proxyBridgeLog: $('pm-pb-log-path').value,
       autoHealEnabled: $('pm-auto-heal').checked,
       autoHealIntervalHours: Number($('pm-auto-heal-hours').value) || 6,
+      mihomoRegionLock: $('pm-mihomo-region-lock').value || 'JP',
     }, e.currentTarget);
+  });
+  $('pm-mihomo-region-lock').addEventListener('change', (e) => {
+    void pmCall('proxyMonitor.saveSettings', { mihomoRegionLock: e.currentTarget.value || 'JP' }, e.currentTarget);
   });
   $('pm-default-proxy').addEventListener('change', () => {
     pmDefaultDraft = $('pm-default-proxy').value;
@@ -2854,7 +2867,10 @@
     pmMihomoDirty = false;
     pmPoolDirty = false;
     try {
-      await pmCall('proxyMonitor.autoAssignMihomoNodes', { syncPoolLabels: true }, btn, { isScan: true });
+      await pmCall('proxyMonitor.autoAssignMihomoNodes', {
+        syncPoolLabels: true,
+        regionLock: $('pm-mihomo-region-lock').value || 'JP',
+      }, btn, { isScan: true });
     } finally {
       btn.disabled = false;
       btn.textContent = '一键换节点';

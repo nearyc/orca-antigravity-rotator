@@ -9,6 +9,7 @@ import {
   pickRecommendedAssignments,
   probeCurrentMihomoListeners as defaultProbeCurrentListeners,
   readMihomoState,
+  regionLockLabel,
   scanMihomoNodes as defaultScanMihomoNodes,
 } from './mihomo-nodes.mjs';
 
@@ -27,7 +28,18 @@ export const DEFAULT_PROXY_MONITOR_SETTINGS = {
   proxyBridgeLog: 'C:\\NeeProject\\magpieSource\\mihomo\\proxybridge\\proxybridge.log',
   autoHealEnabled: false,
   autoHealIntervalHours: 6,
+  mihomoRegionLock: 'JP',
 };
+
+function normalizeRegionLock(value, fallback = 'JP') {
+  const s = String(value ?? '').trim();
+  if (!s) return fallback;
+  const lower = s.toLowerCase();
+  if (lower === 'any') return 'any';
+  if (lower === 'same') return 'same';
+  if (/^[a-z]{2}$/i.test(s)) return s.toUpperCase();
+  return fallback;
+}
 
 function sanitizeSettings(input, fallback = DEFAULT_PROXY_MONITOR_SETTINGS) {
   const s = (v, fb) => (typeof v === 'string' ? v.trim() : fb);
@@ -47,6 +59,7 @@ function sanitizeSettings(input, fallback = DEFAULT_PROXY_MONITOR_SETTINGS) {
     proxyBridgeLog: derive(s(input?.proxyBridgeLog, fallback.proxyBridgeLog), ['proxybridge', 'proxybridge.log']),
     autoHealEnabled: Boolean(input?.autoHealEnabled ?? fallback.autoHealEnabled ?? false),
     autoHealIntervalHours,
+    mihomoRegionLock: normalizeRegionLock(input?.mihomoRegionLock, fallback.mihomoRegionLock || 'JP'),
   };
 }
 
@@ -475,16 +488,20 @@ export function createProxyMonitorController(orca, {
       return scanRes;
     }
     const current = readMihomo(settings);
-    const recommended = pickRecommendedAssignments(scanRes.scan.results, current?.listeners || [], { preferUniqueIp: true });
+    const lock = settings.mihomoRegionLock || 'JP';
+    const recommended = pickRecommendedAssignments(scanRes.scan.results, current?.listeners || [], {
+      preferUniqueIp: true,
+      regionLock: lock,
+    });
     const badPorts = new Set(badListeners.map((b) => Number(b.port)));
     const targetAssignments = recommended.filter((a) => badPorts.has(Number(a.port)));
     if (targetAssignments.length === 0) {
-      notify('Mihomo 巡检告警', `端口 ${Array.from(badPorts).join(', ')} 异常，暂无干净替代节点。`);
+      notify('Mihomo 巡检告警', `端口 ${Array.from(badPorts).join(', ')} 异常，且无符合锁区（${regionLockLabel(lock)}）的干净节点，已保持原状未跨区切换。`);
       return { success: false, healed: false, badCount: badListeners.length };
     }
     const applied = await applyMihomoNodes({ assignments: targetAssignments, syncPoolLabels: true });
     if (applied?.success) {
-      notify('Mihomo 已自动换节点', `已将异常端口 ${targetAssignments.map((a) => a.port).join(', ')} 切换为干净节点（7892 未改动）。`);
+      notify('Mihomo 已自动换节点', `已按锁区（${regionLockLabel(lock)}）将端口 ${targetAssignments.map((a) => a.port).join(', ')} 切换为干净节点（7892 未改动）。`);
     }
     return applied;
   }
@@ -631,9 +648,13 @@ export function createProxyMonitorController(orca, {
       scan = scanRes.scan;
     }
     const current = readMihomo(settings);
-    const assignments = pickRecommendedAssignments(scan.results, current?.listeners || [], { preferUniqueIp: true });
+    const lock = normalizeRegionLock(input?.regionLock, settings.mihomoRegionLock || 'JP');
+    const assignments = pickRecommendedAssignments(scan.results, current?.listeners || [], {
+      preferUniqueIp: true,
+      regionLock: lock,
+    });
     if (assignments.length === 0) {
-      lastMessage = { tone: 'warn', text: '没有检测出 Google 支持的干净 Mihomo 节点，未做切换。' };
+      lastMessage = { tone: 'warn', text: `未找到符合锁区（${regionLockLabel(lock)}）的干净 Mihomo 节点，已保持原绑定，未跨区切换。` };
       return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
     }
     return applyMihomoNodes({ assignments, syncPoolLabels: input?.syncPoolLabels !== false });
