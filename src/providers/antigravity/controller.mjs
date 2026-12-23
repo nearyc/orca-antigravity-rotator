@@ -829,7 +829,7 @@ export function createAntigravityController(orca, {
     const next = { ...prefs, excludedKeys };
     saving = true;
     try {
-      await orca.storage.set(PREF_KEY, next);
+      await orca.storage.set(PREF_KEY, toStorablePrefs(next));
       prefs = next;
       publish();
       return { success: true, excluded: !wasExcluded };
@@ -968,7 +968,7 @@ export function createAntigravityController(orca, {
     const shouldResume = input?.resume === true;
     saving = true;
     try {
-      await orca.storage.set(PREF_KEY, next);
+      await orca.storage.set(PREF_KEY, toStorablePrefs(next));
       if (shouldResume || !next.auto || !prefs.auto) paused = false;
       if (next.auto && !prefs.auto) activeSince = raw?.activeAccountId ? now() : null;
       prefs = next;
