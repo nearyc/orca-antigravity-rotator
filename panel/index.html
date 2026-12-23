@@ -215,7 +215,7 @@
   }
   .proxy-select:disabled { opacity: 0.6; cursor: default; }
   .pool-editor { display: grid; gap: 6px; margin-top: 6px; }
-  .pool-row { display: grid; grid-template-columns: minmax(80px, 1fr) minmax(130px, 1.5fr) auto auto; gap: 4px; align-items: center; }
+  .pool-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) auto auto; gap: 4px; align-items: center; }
   .pool-row input { width: 100%; min-width: 0; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--ink, inherit); font-size: 11.5px; }
   .pool-row-status { grid-column: 1 / -1; font-size: 10.5px; color: var(--quiet); padding-left: 2px; }
   .mihomo-listener-row { display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: 6px; align-items: center; }
@@ -2547,10 +2547,10 @@
       const s = lastScan.summary;
       const age = lastScan.scannedAt ? ageText(lastScan.scannedAt, Date.now()) : '';
       const stale = lastScan.scannedAt && Date.now() - lastScan.scannedAt > 6 * 3600_000;
-      badge.textContent = `${s.ok} 可用 / ${s.blocked} 送中${age ? ` · ${age}` : ''}`;
+      badge.textContent = `${s.ok} 可用 · ${s.blocked} 送中`;
       badge.className = `badge ${s.ok > 0 ? 'good' : 'warn'}`;
       badge.style.opacity = stale ? '0.65' : '1';
-      badge.title = stale ? '检测结果已超过 6 小时，建议重新快测或扫描。' : '点击「明细」查看完整节点结果。';
+      badge.title = `${s.ok} 可用 / ${s.blocked} 送中 / ${s.dead || 0} 超时${age ? `（${age}）` : ''}${stale ? ' · 已超过 6 小时，建议重测。' : ''}`;
     } else {
       badge.textContent = `${(mihomo.listeners || []).length} 端口`;
       badge.className = 'badge';
@@ -2603,14 +2603,20 @@
       row.append(sel);
 
       const pr = l.probe;
-      const sc = l.scan || scanByName.get(l.proxy) || (pr ? {
+      const prRec = pr ? {
         status: pr.ok === false ? 'dead' : (pr.googleSupported === false ? 'blocked' : (pr.googleSupported === true ? 'ok' : 'unknown')),
         ip: pr.ip,
         country: pr.country,
         googleCountry: pr.googleCountry,
         latencyMs: pr.latencyMs,
         error: pr.error,
-      } : null);
+        checkedAt: pr.checkedAt || 0,
+      } : null;
+      const scanRec = l.scan || scanByName.get(l.proxy) || null;
+      // Always show whichever observation is newer between the manual port probe and the last full scan.
+      const sc = (prRec && scanRec)
+        ? ((prRec.checkedAt || 0) >= (scanRec.checkedAt || 0) ? prRec : scanRec)
+        : (prRec || scanRec);
       if (sc) {
         const cls = sc.status === 'ok' ? 'mihomo-status-ok' : (sc.status === 'blocked' ? 'mihomo-status-blocked' : 'mihomo-status-dead');
         const label = sc.status === 'ok'
@@ -3203,7 +3209,9 @@
       const badge = $('pm-mihomo-badge');
       const scanBtn = $('pm-mihomo-scan');
       if (p?.total) {
-        const prefix = p.phase === 'retry' ? '复测' : (p.phase === 'quick' ? '快测' : '扫描');
+        const prefix = p.phase === 'retry'
+          ? `复测${p.round ? p.round : ''}`
+          : (p.phase === 'quick' ? '快测' : '扫描');
         if (badge) badge.textContent = `${prefix} ${p.done}/${p.total}`;
         if (scanBtn && p.phase !== 'quick') scanBtn.textContent = `${prefix} ${p.done}/${p.total}`;
       }

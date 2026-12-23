@@ -393,10 +393,39 @@ export function readMihomoState(settings = {}, { includeHk = false } = {}) {
   }
 }
 
+export async function probeWithRetries(
+  url,
+  { probeExit = probeProxyExit, timeoutSec = 8, maxRetries = 2, checkTcp = true } = {},
+) {
+  if (checkTcp && !(await checkTcpPort(url, 300))) {
+    return {
+      ok: false,
+      url,
+      checkedAt: Date.now(),
+      latencyMs: 0,
+      error: '端口离线（未监听）',
+      attempts: 1,
+    };
+  }
+  let last = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const sec = attempt === 0 ? timeoutSec : Math.max(timeoutSec, 10 + attempt * 2);
+    last = await probeExit(url, { timeoutSec: sec, checkGoogle: true });
+    if (last?.ok) {
+      return { ...last, attempts: attempt + 1, retried: attempt > 0 };
+    }
+    if (attempt < maxRetries) {
+      await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+    }
+  }
+  return { ...(last || { ok: false, url, error: '超时或不可达' }), attempts: maxRetries + 1 };
+}
+
 export async function probeCurrentMihomoListeners({
   settings = {},
   probeExit = probeProxyExit,
   timeoutSec = 8,
+  maxRetries = 2,
   onProgress = null,
 } = {}) {
   const state = readMihomoState(settings, { includeHk: true });
@@ -408,7 +437,7 @@ export async function probeCurrentMihomoListeners({
     const l = listeners[i];
     const url = `http://127.0.0.1:${l.port}`;
     onProgress?.({ done: i, total: listeners.length, current: l.proxy || `:${l.port}` });
-    const res = await probeExit(url, { timeoutSec, checkGoogle: true });
+    const res = await probeWithRetries(url, { probeExit, timeoutSec, maxRetries, checkTcp: true });
     const status = classifyScanResult(res);
     results.push({
       port: l.port,
@@ -424,6 +453,8 @@ export async function probeCurrentMihomoListeners({
       googleFlaggedReason: res.googleFlaggedReason || null,
       latencyMs: res.ok ? (res.latencyMs ?? null) : null,
       error: res.ok ? null : (res.error || '超时或不可达'),
+      retried: Boolean(res.retried),
+      attempts: res.attempts ?? 1,
       checkedAt: res.checkedAt ?? Date.now(),
     });
   }
@@ -448,6 +479,7 @@ export async function scanMihomoNodes({
   timeoutSec = 8,
   concurrency = 5,
   retryDead = true,
+  maxRetries = 2,
   onProgress = null,
   probeExit = probeProxyExit,
   spawnProc = spawn,
@@ -542,18 +574,32 @@ export async function scanMihomoNodes({
       return r;
     });
 
-    // Retry dead nodes once sequentially with a slightly longer timeout to cut AnyTLS concurrency false negatives.
-    if (retryDead) {
-      const deadIndices = rawResults
-        .map((r, i) => (r.status === 'dead' ? i : -1))
-        .filter((i) => i >= 0);
-      for (let k = 0; k < deadIndices.length; k++) {
-        const idx = deadIndices[k];
-        onProgress?.({ done: k + 1, total: deadIndices.length, current: items[idx].name, phase: 'retry' });
-        const retried = await probeOne(items[idx], Math.max(timeoutSec, 12));
-        if (retried.status !== 'dead') {
-          retried.retried = true;
-          rawResults[idx] = retried;
+    // Retry dead nodes up to maxRetries rounds sequentially with longer timeouts to cut AnyTLS false negatives.
+    if (retryDead && maxRetries > 0) {
+      for (let round = 1; round <= maxRetries; round++) {
+        const deadIndices = rawResults
+          .map((r, i) => (r.status === 'dead' ? i : -1))
+          .filter((i) => i >= 0);
+        if (deadIndices.length === 0) break;
+        const retrySec = Math.max(timeoutSec, 10 + round * 2);
+        for (let k = 0; k < deadIndices.length; k++) {
+          const idx = deadIndices[k];
+          onProgress?.({
+            done: k + 1,
+            total: deadIndices.length,
+            current: items[idx].name,
+            phase: 'retry',
+            round,
+          });
+          await new Promise((r) => setTimeout(r, 400 * round));
+          const retried = await probeOne(items[idx], retrySec);
+          if (retried.status !== 'dead') {
+            retried.retried = true;
+            retried.attempts = round + 1;
+            rawResults[idx] = retried;
+          } else {
+            rawResults[idx].attempts = round + 1;
+          }
         }
       }
     }

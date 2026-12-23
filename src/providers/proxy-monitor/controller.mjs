@@ -5,9 +5,11 @@ import { promisify } from 'node:util';
 import { DEFAULT_AGY_PROXY_URL, getAgyShimStatus, probeProxyExit } from '../antigravity/proxy-pool.mjs';
 import {
   applyMihomoListeners,
+  classifyScanResult,
   formatShortNodeLabel,
   pickRecommendedAssignments,
   probeCurrentMihomoListeners as defaultProbeCurrentListeners,
+  probeWithRetries,
   readMihomoState,
   regionLockLabel,
   scanMihomoNodes as defaultScanMihomoNodes,
@@ -392,9 +394,52 @@ export function createProxyMonitorController(orca, {
 
   async function probePoolProxy(url) {
     await ready;
-    const result = await probeExit(url);
+    const cleanUrl = String(url || '').trim();
+    const result = await probeWithRetries(cleanUrl, {
+      probeExit,
+      timeoutSec: 8,
+      maxRetries: 2,
+      checkTcp: true,
+    });
     if (url && result) {
-      proxyProbes = { ...proxyProbes, [String(url).trim()]: { ...result, checkedAt: result.checkedAt ?? Date.now() } };
+      const checkedAt = result.checkedAt ?? Date.now();
+      proxyProbes = { ...proxyProbes, [cleanUrl]: { ...result, checkedAt } };
+      // Keep lastMihomoScan in sync when the user manually re-probes a listener port from the pool card.
+      const mihomoState = readMihomo(settings);
+      const matchedListener = (mihomoState?.listeners || []).find((l) => `http://127.0.0.1:${l.port}` === cleanUrl);
+      if (matchedListener && lastMihomoScan?.results?.length) {
+        const status = classifyScanResult(result);
+        const nextResults = lastMihomoScan.results.map((r) => (
+          r.name === matchedListener.proxy
+            ? {
+                ...r,
+                status,
+                ip: result.ip || null,
+                country: result.country || null,
+                googleCountry: result.googleCountry || null,
+                googleSearchStatus: result.googleSearchStatus || null,
+                googleSupported: result.googleSupported ?? null,
+                googleFlaggedReason: result.googleFlaggedReason || null,
+                latencyMs: result.ok ? (result.latencyMs ?? null) : null,
+                error: result.ok ? null : (result.error || '超时或不可达'),
+                retried: Boolean(result.retried),
+                checkedAt,
+              }
+            : r
+        ));
+        lastMihomoScan = {
+          ...lastMihomoScan,
+          results: nextResults,
+          summary: {
+            total: nextResults.length,
+            ok: nextResults.filter((r) => r.status === 'ok').length,
+            blocked: nextResults.filter((r) => r.status === 'blocked').length,
+            unknown: nextResults.filter((r) => r.status === 'unknown').length,
+            dead: nextResults.filter((r) => r.status === 'dead').length,
+            uniqueCleanIps: new Set(nextResults.filter((r) => r.status === 'ok' && r.ip).map((r) => r.ip)).size,
+          },
+        };
+      }
       pushProbesToAntigravity();
       void persistCache();
     }

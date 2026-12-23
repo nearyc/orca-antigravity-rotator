@@ -17,6 +17,7 @@ import {
   nodeMatchesRegion,
   parseMihomoConfig,
   pickRecommendedAssignments,
+  probeWithRetries,
   updateMihomoListenersYaml,
 } from './src/providers/proxy-monitor/mihomo-nodes.mjs';
 
@@ -404,4 +405,36 @@ test('proxyMonitor persists cache, runs quick listener probe, and auto-heals onl
   assert.equal(notified?.title, 'Mihomo 已自动换节点');
   assert.equal(pushedProbes['http://127.0.0.1:17892'].googleCountry, 'Japan');
   assert.ok(storage.get('proxy-monitor-cache-v1')?.lastMihomoScan);
+});
+
+test('probeWithRetries retries transient failures up to maxRetries and returns recovered result', async () => {
+  let calls = 0;
+  const recovered = await probeWithRetries('http://127.0.0.1:17892', {
+    checkTcp: false,
+    maxRetries: 2,
+    timeoutSec: 5,
+    probeExit: async (url) => {
+      calls += 1;
+      if (calls < 3) return { ok: false, url, error: '超时' };
+      return { ok: true, url, ip: '64.118.148.227', country: 'JP', googleCountry: 'Japan', googleSupported: true, latencyMs: 1200 };
+    },
+  });
+  assert.equal(calls, 3);
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.retried, true);
+  assert.equal(recovered.attempts, 3);
+
+  let deadCalls = 0;
+  const stillDead = await probeWithRetries('http://127.0.0.1:17892', {
+    checkTcp: false,
+    maxRetries: 2,
+    timeoutSec: 5,
+    probeExit: async (url) => {
+      deadCalls += 1;
+      return { ok: false, url, error: '超时' };
+    },
+  });
+  assert.equal(deadCalls, 3);
+  assert.equal(stillDead.ok, false);
+  assert.equal(stillDead.attempts, 3);
 });
