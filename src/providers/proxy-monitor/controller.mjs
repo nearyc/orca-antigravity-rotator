@@ -1,7 +1,14 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, openSync, readFileSync, readSync, closeSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { promisify } from 'node:util';
-import { getAgyShimStatus, probeProxyExit } from '../antigravity/proxy-pool.mjs';
+import { DEFAULT_AGY_PROXY_URL, getAgyShimStatus, probeProxyExit } from '../antigravity/proxy-pool.mjs';
+import {
+  applyMihomoListeners,
+  formatShortNodeLabel,
+  pickRecommendedAssignments,
+  readMihomoState,
+  scanMihomoNodes as defaultScanMihomoNodes,
+} from './mihomo-nodes.mjs';
 
 const execFileAsync = promisify(execFile);
 const SETTINGS_KEY = 'proxy-monitor-settings';
@@ -138,9 +145,14 @@ export function createProxyMonitorController(orca, {
   antigravity = null,
   probeExit = probeProxyExit,
   readShim = getAgyShimStatus,
+  readMihomo = readMihomoState,
+  scanMihomo = defaultScanMihomoNodes,
+  applyMihomo = applyMihomoListeners,
 } = {}) {
   let settings = { ...DEFAULT_PROXY_MONITOR_SETTINGS };
   let lastMessage = null;
+  let lastMihomoScan = null;
+  let mihomoScanning = false;
   let disposed = false;
 
   const ready = Promise.resolve()
@@ -174,6 +186,8 @@ export function createProxyMonitorController(orca, {
     ]);
     const poolCfg = antigravity?.getProxyConfig ? antigravity.getProxyConfig() : { proxyPool: [], defaultProxyUrl: '' };
     const pb = readPbProfile(settings.proxyBridgeProfile);
+    const mihomoState = readMihomo(settings);
+    const scanByName = new Map((lastMihomoScan?.results || []).map((r) => [r.name, r]));
     return {
       settings: { ...settings },
       files: {
@@ -189,6 +203,19 @@ export function createProxyMonitorController(orca, {
       defaultProxyUrl: poolCfg.defaultProxyUrl ?? '',
       proxyHealth: health || {},
       shim: readShim(),
+      mihomo: {
+        available: Boolean(mihomoState?.available),
+        reason: mihomoState?.reason || null,
+        configPath: mihomoState?.paths?.configPath || '',
+        controllerUrl: mihomoState?.controllerUrl || '',
+        scanning: mihomoScanning,
+        listeners: (mihomoState?.listeners || []).map((l) => ({
+          ...l,
+          scan: scanByName.get(l.proxy) || null,
+        })),
+        candidates: mihomoState?.candidates || [],
+        lastScan: lastMihomoScan,
+      },
       proxyBridge: {
         configured: Boolean(settings.proxyBridgeProfile),
         exists: Boolean(pb),
@@ -299,6 +326,105 @@ export function createProxyMonitorController(orca, {
     return { success: result.ok, result, state: await buildSnapshot() };
   }
 
+  async function syncPoolLabelsFromListeners(listeners) {
+    if (!antigravity?.getProxyConfig || !antigravity?.setProxyPoolConfig) return;
+    const cfg = antigravity.getProxyConfig();
+    const pool = Array.isArray(cfg?.proxyPool) ? cfg.proxyPool : [];
+    if (pool.length === 0) return;
+    const byPortUrl = new Map(
+      (Array.isArray(listeners) ? listeners : []).map((l) => [`http://127.0.0.1:${l.port}`, l.proxy]),
+    );
+    let changed = false;
+    const nextPool = pool.map((entry) => {
+      const url = String(entry?.url || '').trim();
+      // Always keep TNTCloud 7892 default label untouched; only update Mihomo listener labels.
+      if (url === DEFAULT_AGY_PROXY_URL || !byPortUrl.has(url)) return { ...entry };
+      const nextLabel = formatShortNodeLabel(byPortUrl.get(url));
+      if (entry.label !== nextLabel) changed = true;
+      return { ...entry, label: nextLabel };
+    });
+    if (changed) {
+      await antigravity.setProxyPoolConfig({
+        pool: nextPool,
+        defaultUrl: cfg.defaultProxyUrl ?? DEFAULT_AGY_PROXY_URL,
+      }).catch(() => {});
+    }
+  }
+
+  async function runMihomoScan(input = {}) {
+    await ready;
+    if (disposed) return { success: false, reason: '插件已停止。' };
+    if (mihomoScanning) {
+      lastMessage = { tone: 'warn', text: 'Mihomo 节点检测正在进行中，请稍候…' };
+      return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
+    }
+    mihomoScanning = true;
+    try {
+      const res = await scanMihomo({
+        settings,
+        includeHk: Boolean(input?.includeHk),
+        probeExit,
+      });
+      if (!res?.success) {
+        lastMessage = { tone: 'warn', text: res?.reason || 'Mihomo 节点检测失败。' };
+        return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
+      }
+      lastMihomoScan = res;
+      const s = res.summary || {};
+      lastMessage = {
+        tone: (s.ok || 0) > 0 ? 'good' : 'warn',
+        text: `节点检测完成：${s.ok || 0} 个正常（${s.uniqueCleanIps || 0} 个独立 IP）、${s.blocked || 0} 个送中/不支持、${s.dead || 0} 个超时。`,
+      };
+      return { success: true, scan: res, state: await buildSnapshot() };
+    } finally {
+      mihomoScanning = false;
+    }
+  }
+
+  async function applyMihomoNodes(input = {}) {
+    await ready;
+    if (disposed) return { success: false, reason: '插件已停止。' };
+    const assignments = Array.isArray(input?.assignments) ? input.assignments : [];
+    if (assignments.length === 0) {
+      lastMessage = { tone: 'warn', text: '没有需要切换的 Mihomo 端口。' };
+      return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
+    }
+    const res = await applyMihomo({ settings, assignments });
+    if (!res?.success) {
+      lastMessage = { tone: 'warn', text: res?.reason || '切换 Mihomo 节点失败。' };
+      return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
+    }
+    if (input?.syncPoolLabels !== false) {
+      await syncPoolLabelsFromListeners(res.listeners);
+    }
+    if (antigravity?.refreshProxyHealth) {
+      await antigravity.refreshProxyHealth(true).catch(() => {});
+    }
+    lastMessage = {
+      tone: 'good',
+      text: `已更新 Mihomo 端口 ${res.updatedPorts.join(', ')}${res.reloadNote || ''}，默认 TNTCloud 7892 未改动。`,
+    };
+    return { success: true, result: res, state: await buildSnapshot() };
+  }
+
+  async function autoAssignMihomoNodes(input = {}) {
+    await ready;
+    if (disposed) return { success: false, reason: '插件已停止。' };
+    let scan = lastMihomoScan;
+    if (!scan || input?.rescan) {
+      const scanRes = await runMihomoScan({ includeHk: false });
+      if (!scanRes?.success) return scanRes;
+      scan = scanRes.scan;
+    }
+    const current = readMihomo(settings);
+    const assignments = pickRecommendedAssignments(scan.results, current?.listeners || [], { preferUniqueIp: true });
+    if (assignments.length === 0) {
+      lastMessage = { tone: 'warn', text: '没有检测出 Google 支持的干净 Mihomo 节点，未做切换。' };
+      return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
+    }
+    return applyMihomoNodes({ assignments, syncPoolLabels: input?.syncPoolLabels !== false });
+  }
+
   async function read() {
     await ready;
     return buildSnapshot();
@@ -405,6 +531,9 @@ export function createProxyMonitorController(orca, {
     saveSettings,
     saveProxyPool,
     probePoolProxy,
+    scanMihomoNodes: runMihomoScan,
+    applyMihomoNodes,
+    autoAssignMihomoNodes,
     startAndOpen,
     openOnly,
     stopDashboard,

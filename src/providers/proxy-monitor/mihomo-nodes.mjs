@@ -1,0 +1,536 @@
+import { execFile, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
+import { checkTcpPort, probeProxyExit } from '../antigravity/proxy-pool.mjs';
+
+const execFileAsync = promisify(execFile);
+
+const INFO_NODE_RE = /剩余流量|距离下次重置|套餐到期|youtunice/i;
+const HK_NODE_RE = /香港|\bHK\b/i;
+
+export function resolveMihomoPaths(settings = {}) {
+  const startScript = typeof settings?.mihomoStartScript === 'string' ? settings.mihomoStartScript.trim() : '';
+  const updateScript = typeof settings?.mihomoUpdateScript === 'string' ? settings.mihomoUpdateScript.trim() : '';
+  const explicitCfg = typeof settings?.mihomoConfigPath === 'string' ? settings.mihomoConfigPath.trim() : '';
+  const baseDir = explicitCfg
+    ? dirname(explicitCfg)
+    : (startScript ? dirname(startScript) : (updateScript ? dirname(updateScript) : ''));
+  return {
+    baseDir,
+    configPath: explicitCfg || (baseDir ? join(baseDir, 'config.yaml') : ''),
+    mihomoExe: baseDir ? join(baseDir, process.platform === 'win32' ? 'mihomo.exe' : 'mihomo') : '',
+  };
+}
+
+function unquoteYaml(raw) {
+  const s = String(raw ?? '').trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return s.slice(1, -1).replace(/\\"/g, '"').replace(/''/g, "'");
+  }
+  return s;
+}
+
+function quoteYamlDouble(value) {
+  return `"${String(value ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+/**
+ * Parse only safe, non-secret metadata from a Mihomo config.yaml.
+ * Never returns server addresses, passwords, UUIDs, or tokens.
+ */
+export function parseMihomoConfig(yamlText, { includeHk = false } = {}) {
+  const lines = String(yamlText || '').replace(/\r\n/g, '\n').split('\n');
+  let externalController = '127.0.0.1:19090';
+  const allProxyNames = [];
+  const candidates = [];
+  const candidateLines = [];
+  const listeners = [];
+
+  let section = '';
+  let currentListener = null;
+
+  for (const line of lines) {
+    if (/^[a-zA-Z0-9_-]+:\s*/.test(line)) {
+      if (currentListener) {
+        listeners.push(currentListener);
+        currentListener = null;
+      }
+      const keyMatch = line.match(/^([a-zA-Z0-9_-]+):\s*(.*)$/);
+      section = keyMatch ? keyMatch[1] : '';
+      if (section === 'external-controller') {
+        const val = unquoteYaml(keyMatch[2]);
+        if (val) externalController = val;
+      }
+      continue;
+    }
+
+    if (section === 'proxies') {
+      const m = line.match(/^\s*-\s*\{[^}]*\bname:\s*('(?:[^']|'')*'|"(?:[^"\\]|\\.)*"|[^,}]+)/);
+      if (!m) continue;
+      const name = unquoteYaml(m[1]).trim();
+      if (!name) continue;
+      allProxyNames.push(name);
+      if (INFO_NODE_RE.test(name)) continue;
+      if (!includeHk && HK_NODE_RE.test(name)) continue;
+      candidates.push(name);
+      candidateLines.push(line);
+      continue;
+    }
+
+    if (section === 'listeners') {
+      const startMatch = line.match(/^\s*-\s*name:\s*(.+)$/);
+      if (startMatch) {
+        if (currentListener) listeners.push(currentListener);
+        currentListener = {
+          name: unquoteYaml(startMatch[1]).trim(),
+          type: 'mixed',
+          listen: '127.0.0.1',
+          port: null,
+          proxy: '',
+        };
+        continue;
+      }
+      if (!currentListener) continue;
+      const kv = line.match(/^\s+([a-zA-Z0-9_-]+):\s*(.+)$/);
+      if (!kv) continue;
+      const k = kv[1];
+      const v = unquoteYaml(kv[2]).trim();
+      if (k === 'type') currentListener.type = v;
+      else if (k === 'listen') currentListener.listen = v;
+      else if (k === 'port') currentListener.port = Number(v);
+      else if (k === 'proxy') currentListener.proxy = v;
+    }
+  }
+  if (currentListener) listeners.push(currentListener);
+
+  const controllerUrl = /^https?:\/\//i.test(externalController)
+    ? externalController.replace(/\/+$/, '')
+    : `http://${externalController.replace(/\/+$/, '')}`;
+
+  return {
+    controllerUrl,
+    allProxyNames,
+    candidates,
+    candidateLines,
+    listeners: listeners.filter((l) => Number.isFinite(l.port) && l.port > 0),
+  };
+}
+
+/**
+ * Update only the `proxy:` binding of matching listener ports in config.yaml.
+ * Preserves all other sections, indentation, and formatting.
+ */
+export function updateMihomoListenersYaml(yamlText, assignments, validProxyNames = null) {
+  const targetMap = new Map();
+  for (const item of Array.isArray(assignments) ? assignments : []) {
+    const port = Number(item?.port);
+    const proxy = typeof item?.proxy === 'string' ? item.proxy.trim() : '';
+    if (!Number.isFinite(port) || port <= 0 || !proxy) continue;
+    if (validProxyNames && !validProxyNames.has(proxy)) {
+      throw new Error(`节点不存在于当前订阅中：${proxy}`);
+    }
+    targetMap.set(port, proxy);
+  }
+  if (targetMap.size === 0) {
+    throw new Error('没有有效的端口绑定变更。');
+  }
+
+  const eol = String(yamlText || '').includes('\r\n') ? '\r\n' : '\n';
+  const lines = String(yamlText || '').replace(/\r\n/g, '\n').split('\n');
+  let inListeners = false;
+  let blockStart = -1;
+  const blocks = [];
+
+  const flushBlock = (endExclusive) => {
+    if (blockStart < 0) return;
+    let port = null;
+    let proxyIdx = -1;
+    let proxyIndent = '    ';
+    for (let i = blockStart; i < endExclusive; i++) {
+      const pm = lines[i].match(/^(\s+)port:\s*(\d+)\s*$/);
+      if (pm) port = Number(pm[2]);
+      const pxm = lines[i].match(/^(\s+)proxy:\s*.+$/);
+      if (pxm) {
+        proxyIdx = i;
+        proxyIndent = pxm[1];
+      }
+    }
+    blocks.push({ start: blockStart, end: endExclusive, port, proxyIdx, proxyIndent });
+    blockStart = -1;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^[a-zA-Z0-9_-]+:\s*/.test(line)) {
+      if (inListeners) flushBlock(i);
+      inListeners = /^listeners:\s*$/.test(line);
+      continue;
+    }
+    if (inListeners && /^\s*-\s*name:\s*/.test(line)) {
+      flushBlock(i);
+      blockStart = i;
+    }
+  }
+  if (inListeners) flushBlock(lines.length);
+
+  const updatedPorts = [];
+  for (const b of blocks) {
+    if (!targetMap.has(b.port)) continue;
+    const nextProxy = targetMap.get(b.port);
+    if (b.proxyIdx >= 0) {
+      lines[b.proxyIdx] = `${b.proxyIndent}proxy: ${quoteYamlDouble(nextProxy)}`;
+      updatedPorts.push(b.port);
+    }
+  }
+  if (updatedPorts.length === 0) {
+    throw new Error('config.yaml 中未找到匹配的 Mihomo listener 端口。');
+  }
+
+  return {
+    yaml: lines.join(eol),
+    updatedPorts,
+  };
+}
+
+export function classifyScanResult(probe) {
+  if (!probe || !probe.ok) return 'dead';
+  if (probe.googleSupported === false) return 'blocked';
+  if (probe.googleSupported === true) return 'ok';
+  return 'unknown';
+}
+
+export function formatShortNodeLabel(proxyName) {
+  const name = String(proxyName || '').trim();
+  if (!name) return 'Mihomo';
+  const cleaned = name
+    .replace(/^高速隧道\s*1x[-_]?/i, '')
+    .replace(/^专线\s*[\d.]+x[-_]?/i, '专线-')
+    .replace(/^高速隧道\s*[\d.]+x[-_]?/i, '')
+    .trim();
+  return `Mihomo-${cleaned || name}`;
+}
+
+export function pickRecommendedAssignments(scanResults, currentListeners, { preferUniqueIp = true } = {}) {
+  const listeners = Array.isArray(currentListeners)
+    ? [...currentListeners].filter((l) => Number.isFinite(Number(l?.port)) && Number(l.port) > 0)
+    : [];
+  if (listeners.length === 0) return [];
+
+  const okNodes = (Array.isArray(scanResults) ? scanResults : [])
+    .filter((r) => r?.status === 'ok' && r?.name)
+    .sort((a, b) => (a.latencyMs ?? Number.MAX_SAFE_INTEGER) - (b.latencyMs ?? Number.MAX_SAFE_INTEGER));
+
+  if (okNodes.length === 0) return [];
+
+  const chosen = [];
+  const usedNames = new Set();
+  const usedIps = new Set();
+
+  if (preferUniqueIp) {
+    for (const node of okNodes) {
+      if (chosen.length >= listeners.length) break;
+      const ip = node.ip ? String(node.ip).trim() : '';
+      if (ip && usedIps.has(ip)) continue;
+      chosen.push(node);
+      usedNames.add(node.name);
+      if (ip) usedIps.add(ip);
+    }
+  }
+
+  for (const node of okNodes) {
+    if (chosen.length >= listeners.length) break;
+    if (usedNames.has(node.name)) continue;
+    chosen.push(node);
+    usedNames.add(node.name);
+  }
+
+  // If fewer clean nodes than listeners, cycle from the clean nodes so no listener stays on a blocked/dead node.
+  const assignments = [];
+  for (let i = 0; i < listeners.length; i++) {
+    const picked = chosen[i] || chosen[i % chosen.length];
+    if (!picked) continue;
+    assignments.push({
+      port: Number(listeners[i].port),
+      proxy: picked.name,
+      ip: picked.ip || null,
+      googleCountry: picked.googleCountry || null,
+      latencyMs: picked.latencyMs ?? null,
+    });
+  }
+  return assignments;
+}
+
+function getFreePorts(count) {
+  return new Promise((resolve, reject) => {
+    const servers = [];
+    const ports = [];
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      for (const s of servers) {
+        try { s.close(); } catch { /* ignore */ }
+      }
+    };
+    const next = () => {
+      if (ports.length >= count) {
+        const result = [...ports];
+        cleanup();
+        resolve(result);
+        return;
+      }
+      const srv = net.createServer();
+      srv.once('error', (err) => { cleanup(); reject(err); });
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        ports.push(addr.port);
+        servers.push(srv);
+        next();
+      });
+    };
+    next();
+  });
+}
+
+async function runWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function waitForExit(child, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    child.once('exit', finish);
+    try { child.kill(); } catch { finish(); }
+    setTimeout(finish, timeoutMs).unref?.();
+  });
+}
+
+export function readMihomoState(settings = {}, { includeHk = false } = {}) {
+  const paths = resolveMihomoPaths(settings);
+  if (!paths.configPath || !existsSync(paths.configPath)) {
+    return { available: false, reason: '未找到 Mihomo config.yaml', paths, listeners: [], candidates: [], controllerUrl: '' };
+  }
+  try {
+    const raw = readFileSync(paths.configPath, 'utf8');
+    const parsed = parseMihomoConfig(raw, { includeHk });
+    return {
+      available: true,
+      paths,
+      controllerUrl: parsed.controllerUrl,
+      listeners: parsed.listeners,
+      candidates: parsed.candidates,
+    };
+  } catch (err) {
+    return { available: false, reason: `读取 config.yaml 失败：${err?.message || err}`, paths, listeners: [], candidates: [], controllerUrl: '' };
+  }
+}
+
+export async function scanMihomoNodes({
+  settings = {},
+  includeHk = false,
+  timeoutSec = 10,
+  concurrency = 4,
+  probeExit = probeProxyExit,
+  spawnProc = spawn,
+} = {}) {
+  const paths = resolveMihomoPaths(settings);
+  if (!paths.configPath || !existsSync(paths.configPath)) {
+    return { success: false, reason: `未找到 Mihomo 配置文件：${paths.configPath || '（未配置）'}` };
+  }
+  if (!paths.mihomoExe || !existsSync(paths.mihomoExe)) {
+    return { success: false, reason: `未找到 Mihomo 可执行文件：${paths.mihomoExe || '（未配置）'}` };
+  }
+
+  const raw = readFileSync(paths.configPath, 'utf8');
+  const parsed = parseMihomoConfig(raw, { includeHk });
+  if (parsed.candidates.length === 0) {
+    return { success: false, reason: 'config.yaml 中未找到可测试的节点。' };
+  }
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'orca-mihomo-probe-'));
+  let child = null;
+  try {
+    const ports = await getFreePorts(parsed.candidates.length);
+    const probeLines = [
+      'mixed-port: 0',
+      'allow-lan: false',
+      'bind-address: 127.0.0.1',
+      'mode: direct',
+      'log-level: silent',
+      'unified-delay: true',
+      'tcp-concurrent: true',
+      'proxies:',
+      ...parsed.candidateLines,
+      'listeners:',
+    ];
+    const items = parsed.candidates.map((name, i) => {
+      const port = ports[i];
+      probeLines.push(
+        `  - name: p${port}`,
+        '    type: mixed',
+        `    port: ${port}`,
+        '    listen: 127.0.0.1',
+        `    proxy: ${quoteYamlDouble(name)}`,
+      );
+      return { name, port };
+    });
+
+    mkdirSync(tmpDir, { recursive: true });
+    const probeYamlPath = join(tmpDir, 'probe.yaml');
+    writeFileSync(probeYamlPath, `${probeLines.join('\n')}\n`, 'utf8');
+
+    child = spawnProc(paths.mihomoExe, ['-d', tmpDir, '-f', probeYamlPath], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+
+    let exited = false;
+    child.once('exit', () => { exited = true; });
+    const firstUrl = `http://127.0.0.1:${items[0].port}`;
+    let ready = false;
+    for (let i = 0; i < 30; i++) {
+      if (exited) throw new Error('临时 Mihomo 测试进程提前退出。');
+      if (await checkTcpPort(firstUrl, 200)) { ready = true; break; }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    if (!ready) throw new Error('临时 Mihomo 测试端口未就绪。');
+
+    const rawResults = await runWithConcurrency(items, concurrency, async (item) => {
+      const url = `http://127.0.0.1:${item.port}`;
+      const res = await probeExit(url, { timeoutSec, checkGoogle: true });
+      const status = classifyScanResult(res);
+      return {
+        name: item.name,
+        status,
+        ip: res.ip || null,
+        country: res.country || null,
+        googleCountry: res.googleCountry || null,
+        googleSearchStatus: res.googleSearchStatus || null,
+        googleSupported: res.googleSupported ?? null,
+        googleFlaggedReason: res.googleFlaggedReason || null,
+        latencyMs: res.ok ? (res.latencyMs ?? null) : null,
+        error: res.ok ? null : (res.error || '超时或不可达'),
+      };
+    });
+
+    const rank = { ok: 0, unknown: 1, blocked: 2, dead: 3 };
+    const results = rawResults.sort((a, b) => {
+      const d = (rank[a.status] ?? 9) - (rank[b.status] ?? 9);
+      if (d !== 0) return d;
+      return (a.latencyMs ?? Number.MAX_SAFE_INTEGER) - (b.latencyMs ?? Number.MAX_SAFE_INTEGER);
+    });
+
+    const summary = {
+      total: results.length,
+      ok: results.filter((r) => r.status === 'ok').length,
+      blocked: results.filter((r) => r.status === 'blocked').length,
+      unknown: results.filter((r) => r.status === 'unknown').length,
+      dead: results.filter((r) => r.status === 'dead').length,
+      uniqueCleanIps: new Set(results.filter((r) => r.status === 'ok' && r.ip).map((r) => r.ip)).size,
+    };
+
+    const byName = new Map(results.map((r) => [r.name, r]));
+    const listeners = parsed.listeners.map((l) => ({
+      ...l,
+      scan: byName.get(l.proxy) || null,
+    }));
+
+    return {
+      success: true,
+      scannedAt: Date.now(),
+      includeHk,
+      summary,
+      listeners,
+      results,
+      recommended: pickRecommendedAssignments(results, parsed.listeners, { preferUniqueIp: true }),
+    };
+  } catch (err) {
+    return { success: false, reason: `节点检测失败：${err?.message || err}` };
+  } finally {
+    if (child) await waitForExit(child);
+    try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}
+
+export async function applyMihomoListeners({
+  settings = {},
+  assignments = [],
+  execProc = execFileAsync,
+  fetchFn = fetch,
+} = {}) {
+  const paths = resolveMihomoPaths(settings);
+  if (!paths.configPath || !existsSync(paths.configPath)) {
+    return { success: false, reason: `未找到 Mihomo 配置文件：${paths.configPath || '（未配置）'}` };
+  }
+
+  const raw = readFileSync(paths.configPath, 'utf8');
+  const parsed = parseMihomoConfig(raw, { includeHk: true });
+  const validNames = new Set(parsed.allProxyNames);
+
+  let updated;
+  try {
+    updated = updateMihomoListenersYaml(raw, assignments, validNames);
+  } catch (err) {
+    return { success: false, reason: err?.message || String(err) };
+  }
+
+  const tmpPath = `${paths.configPath}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmpPath, updated.yaml, 'utf8');
+    if (paths.mihomoExe && existsSync(paths.mihomoExe)) {
+      await execProc(paths.mihomoExe, ['-t', '-d', paths.baseDir, '-f', tmpPath], {
+        timeout: 10_000,
+        windowsHide: true,
+      });
+    }
+    renameSync(tmpPath, paths.configPath);
+  } catch (err) {
+    try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    return { success: false, reason: `配置校验或写入失败：${err?.message || err}` };
+  }
+
+  let reloaded = false;
+  let reloadNote = '（Mihomo 未运行，将在下次启动时生效）';
+  try {
+    const res = await fetchFn(`${parsed.controllerUrl}/configs?force=true`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: paths.configPath }),
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (res.ok) {
+      reloaded = true;
+      reloadNote = '（已热重载生效）';
+    } else {
+      reloadNote = `（配置已写入，热重载返回 HTTP ${res.status}）`;
+    }
+  } catch {
+    // Mihomo not running or controller unavailable; config is already saved on disk.
+  }
+
+  return {
+    success: true,
+    updatedPorts: updated.updatedPorts,
+    reloaded,
+    reloadNote,
+    listeners: parseMihomoConfig(updated.yaml, { includeHk: true }).listeners,
+  };
+}

@@ -178,36 +178,129 @@ export function checkTcpPort(proxyUrl, timeoutMs = 250) {
   });
 }
 
-export async function probeProxyExit(proxyUrl, { timeoutSec = 6, execProc = execFileAsync } = {}) {
+export const GOOGLE_UNSUPPORTED_COUNTRIES = [
+  'china',
+  'hong kong',
+  'macao',
+  'macau',
+  'russia',
+  'belarus',
+  'cuba',
+  'iran',
+  'north korea',
+  'syria',
+  'crimea',
+];
+
+export function evaluateGoogleSupport(googleCountry, { googleRedirectHk = false } = {}) {
+  const country = typeof googleCountry === 'string' ? googleCountry.trim() : '';
+  if (googleRedirectHk) {
+    return {
+      googleSupported: false,
+      googleFlaggedReason: country ? `Google 判定为 ${country}（跳转 google.com.hk）` : 'Google 跳转 google.com.hk',
+    };
+  }
+  if (!country) {
+    return { googleSupported: null, googleFlaggedReason: null };
+  }
+  const lower = country.toLowerCase();
+  const blocked = GOOGLE_UNSUPPORTED_COUNTRIES.some((name) => lower === name || lower.includes(name));
+  return {
+    googleSupported: !blocked,
+    googleFlaggedReason: blocked ? `Google 判定为不支持地区：${country}` : null,
+  };
+}
+
+export function parseGoogleTermsCountry(html) {
+  if (typeof html !== 'string' || html.length < 100) return null;
+  const match = html.match(/Country version:<\/a>\s*([^<]{1,40})<\/p>/i)
+    || html.match(/Country version:<\/span>\s*([^<]{1,40})/i);
+  if (!match) return null;
+  const value = match[1].replace(/\s+/g, ' ').trim();
+  return value || null;
+}
+
+export function parseGoogleSearchRedirect(headers) {
+  if (typeof headers !== 'string' || !headers) return { status: 'FAIL', redirectHk: false };
+  if (/google\.com\.hk|pref=hkredirect/i.test(headers)) return { status: '->HK', redirectHk: true };
+  if (/\/sorry\//i.test(headers)) return { status: 'CAPTCHA', redirectHk: false };
+  if (/HTTP\/[12](?:\.[01])?\s+200\s+OK/i.test(headers)) return { status: '200', redirectHk: false };
+  if (/HTTP\/[12](?:\.[01])?\s+302/i.test(headers)) return { status: '302', redirectHk: false };
+  return { status: 'FAIL', redirectHk: false };
+}
+
+export async function probeProxyExit(
+  proxyUrl,
+  { timeoutSec = 8, execProc = execFileAsync, checkGoogle = true } = {},
+) {
   const url = String(proxyUrl || '').trim();
   if (!isValidProxyUrl(url)) return { ok: false, url, error: '代理地址格式无效' };
   const started = Date.now();
   const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
-  try {
-    const { stdout } = await execProc(
+  const curlTimeout = (timeoutSec + 2) * 1000;
+
+  const ipTask = execProc(
+    curlBin,
+    ['-s', '-f', '-m', String(timeoutSec), '-x', url, 'https://ipinfo.io/json'],
+    { timeout: curlTimeout, windowsHide: true },
+  ).then(({ stdout }) => {
+    try { return JSON.parse(String(stdout || '').trim()); } catch { return null; }
+  }).catch(() => null);
+
+  const termsTask = checkGoogle
+    ? execProc(
+        curlBin,
+        ['--compressed', '-s', '-m', String(timeoutSec), '-x', url, '-H', 'Accept-Language: en-US', 'https://policies.google.com/terms'],
+        { timeout: curlTimeout, maxBuffer: 2 * 1024 * 1024, windowsHide: true },
+      )
+        .then(({ stdout }) => parseGoogleTermsCountry(String(stdout || '')))
+        .catch((err) => parseGoogleTermsCountry(String(err?.stdout || '')))
+    : Promise.resolve(null);
+
+  const [info, rawGoogleCountry] = await Promise.all([ipTask, termsTask]);
+  const latencyMs = Date.now() - started;
+
+  let googleCountry = rawGoogleCountry;
+  let googleSearchStatus = null;
+  let googleRedirectHk = false;
+
+  if (checkGoogle && (info || googleCountry)) {
+    const hdr = await execProc(
       curlBin,
-      ['-s', '-f', '-m', String(timeoutSec), '-x', url, 'https://ipinfo.io/json'],
-      { timeout: (timeoutSec + 2) * 1000, windowsHide: true },
-    );
-    const latencyMs = Date.now() - started;
-    let info = null;
-    try { info = JSON.parse(String(stdout || '').trim()); } catch { /* ignore */ }
-    return {
-      ok: true,
-      url,
-      latencyMs,
-      ip: info?.ip || null,
-      country: info?.country || null,
-      city: info?.city || null,
-    };
-  } catch (err) {
+      ['-s', '-m', String(Math.min(timeoutSec, 6)), '-x', url, '-H', 'Accept-Language: en-US', 'https://www.google.com/search?q=test', '-D', '-', '-o', process.platform === 'win32' ? 'NUL' : '/dev/null'],
+      { timeout: (Math.min(timeoutSec, 6) + 2) * 1000, windowsHide: true },
+    ).then(({ stdout }) => String(stdout || '')).catch(() => '');
+    const parsed = parseGoogleSearchRedirect(hdr);
+    googleSearchStatus = parsed.status;
+    googleRedirectHk = parsed.redirectHk;
+  }
+
+  if (!info && !googleCountry) {
     return {
       ok: false,
       url,
-      latencyMs: Date.now() - started,
-      error: err?.killed ? '超时' : '无法连接或请求失败',
+      latencyMs,
+      error: latencyMs >= timeoutSec * 1000 ? '超时' : '无法连接或请求失败',
     };
   }
+
+  const support = checkGoogle
+    ? evaluateGoogleSupport(googleCountry, { googleRedirectHk })
+    : { googleSupported: null, googleFlaggedReason: null };
+
+  return {
+    ok: true,
+    url,
+    latencyMs,
+    ip: info?.ip || null,
+    country: info?.country || null,
+    city: info?.city || null,
+    googleCountry: googleCountry || null,
+    googleSearchStatus,
+    googleRedirectHk,
+    googleSupported: support.googleSupported,
+    googleFlaggedReason: support.googleFlaggedReason,
+  };
 }
 
 export function getAgyShimStatus({ stateDir = defaultProxyStateDir(), env = process.env } = {}) {

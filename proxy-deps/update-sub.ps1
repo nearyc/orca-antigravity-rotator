@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $exe = Join-Path $dir 'mihomo.exe'
 $sub = Join-Path $dir 'sub.yaml'
@@ -45,7 +45,8 @@ bind-address: 127.0.0.1
 external-controller: '127.0.0.1:19090'
 "@
 
-    $listeners = @"
+    # Preserve existing listener node bindings across subscription updates if all bound proxies still exist.
+    $defaultListeners = @"
 
 listeners:
   - name: jp-1x-1
@@ -69,6 +70,25 @@ listeners:
     port: 17894
     proxy: "高速隧道1x-日本-4"
 "@
+
+    $listeners = $defaultListeners
+    if (Test-Path $cfg) {
+        $oldRaw = [System.IO.File]::ReadAllText($cfg, [System.Text.Encoding]::UTF8)
+        $oldMatch = [regex]::Match($oldRaw, '(?ms)^listeners:.*?(?=^\S|\z)')
+        if ($oldMatch.Success) {
+            $boundNames = [regex]::Matches($oldMatch.Value, '(?m)^\s+proxy:\s*["'']?([^"''\r\n]+)["'']?\s*$') | ForEach-Object { $_.Groups[1].Value.Trim() }
+            $allPresent = ($boundNames.Count -gt 0)
+            foreach ($bn in $boundNames) {
+                if ($text -notmatch [regex]::Escape($bn)) {
+                    $allPresent = $false
+                    break
+                }
+            }
+            if ($allPresent) {
+                $listeners = "`r`n" + $oldMatch.Value.TrimEnd()
+            }
+        }
+    }
 
     $final = $header + "`r`n" + $text.TrimStart() + "`r`n" + $listeners.TrimStart() + "`r`n"
     [System.IO.File]::WriteAllText($cfgTmp, $final, (New-Object System.Text.UTF8Encoding($false)))
