@@ -226,6 +226,7 @@
   .mihomo-status-ok { color: var(--healthy); }
   .mihomo-status-blocked { color: var(--danger); }
   .mihomo-status-dead { color: var(--warning); }
+  #tab-proxy .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .info-dot { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; border-radius: 99px; border: 1px solid var(--border); color: var(--quiet); font-size: 9.5px; font-weight: 700; cursor: help; flex-shrink: 0; }
   .info-dot:hover { color: var(--fg); border-color: var(--fg); }
   .ctx-toast { position: fixed; z-index: 90; max-width: min(300px, calc(100vw - 20px)); padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--fg); font-size: 11.5px; line-height: 1.35; box-shadow: 0 8px 24px rgba(0,0,0,.22); pointer-events: auto; cursor: pointer; }
@@ -2560,7 +2561,9 @@
     quickBtn.disabled = busy;
     scanBtn.disabled = busy;
     autoBtn.disabled = busy;
-    scanBtn.textContent = busy ? (prog?.total ? `${prog.done}/${prog.total}` : '扫描中…') : '扫描全部';
+    scanBtn.textContent = busy
+      ? (prog?.total ? `${prog.phase === 'retry' ? '复测' : '扫描'} ${prog.done}/${prog.total}` : '扫描中…')
+      : '扫描全部';
     detailBtn.disabled = !lastScan?.results?.length;
     detailBtn.textContent = lastScan?.results?.length ? `明细 (${lastScan.results.length})` : '明细';
 
@@ -3192,13 +3195,17 @@
     host.on('accounts.changed', receiveAgy);
     host.on('codex.changed', receiveCodex);
     host.on('deepseek.changed', receiveDsh);
+    host.on('proxyMonitor.changed', (state) => {
+      pmScanBusy = Boolean(state?.mihomo?.scanning);
+      renderProxyMonitor(state);
+    });
     host.on('proxyMonitor.progress', (p) => {
       const badge = $('pm-mihomo-badge');
       const scanBtn = $('pm-mihomo-scan');
       if (p?.total) {
         const prefix = p.phase === 'retry' ? '复测' : (p.phase === 'quick' ? '快测' : '扫描');
         if (badge) badge.textContent = `${prefix} ${p.done}/${p.total}`;
-        if (scanBtn && p.phase !== 'quick') scanBtn.textContent = `${p.done}/${p.total}`;
+        if (scanBtn && p.phase !== 'quick') scanBtn.textContent = `${prefix} ${p.done}/${p.total}`;
       }
     });
     if (activeTab === 'proxy') void pmRefresh();

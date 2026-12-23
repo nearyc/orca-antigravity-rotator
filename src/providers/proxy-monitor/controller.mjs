@@ -581,7 +581,9 @@ export function createProxyMonitorController(orca, {
         tone: (s.ok || 0) > 0 ? 'good' : 'warn',
         text: `节点检测完成：${s.ok || 0} 个正常（${s.uniqueCleanIps || 0} 个独立 IP）、${s.blocked || 0} 个送中/不支持、${s.dead || 0} 个超时。`,
       };
-      return { success: true, scan: res, state: await buildSnapshot() };
+      const finalState = await buildSnapshot();
+      try { orca?.panels?.post?.('proxyMonitor.changed', finalState); } catch { /* ignore */ }
+      return { success: true, scan: res, state: finalState };
     } finally {
       mihomoScanning = false;
       scanProgress = null;

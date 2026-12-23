@@ -445,8 +445,8 @@ export async function probeCurrentMihomoListeners({
 export async function scanMihomoNodes({
   settings = {},
   includeHk = false,
-  timeoutSec = 10,
-  concurrency = 4,
+  timeoutSec = 8,
+  concurrency = 5,
   retryDead = true,
   onProgress = null,
   probeExit = probeProxyExit,
