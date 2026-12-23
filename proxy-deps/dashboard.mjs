@@ -312,111 +312,305 @@ const HTML = `<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Mihomo & 代理分流实时面板</title>
 <style>
-  :root { color-scheme: dark; --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; }
+  :root {
+    color-scheme: dark;
+    --bg: #0b0f14;
+    --surface: #121821;
+    --surface-2: #171f2b;
+    --border: #253041;
+    --border-soft: #1c2432;
+    --fg: #e6edf3;
+    --muted: #8b98a9;
+    --accent: #58a6ff;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --bad: #f85149;
+    --tnt: #ffa657;
+  }
   * { box-sizing: border-box; }
-  body { margin:0; padding:18px; font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--fg); overflow-x:hidden; }
-  h1 { font-size:16px; margin:0 0 4px; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
-  .sub { color:var(--muted); font-size:12px; margin-bottom:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
-  .dot { width:8px; height:8px; border-radius:50%; display:inline-block; background:var(--ok); flex-shrink:0; }
-  .dot.off { background:var(--bad); }
-  .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap:12px; align-items:start; }
-  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; min-width:0; overflow:hidden; }
-  .card h2 { font-size:13px; margin:0 0 10px; color:var(--muted); font-weight:600; display:flex; justify-content:space-between; align-items:center; gap:8px; }
-  .big { font-size:22px; font-weight:700; margin:2px 0; }
-  .bar { height:8px; background:#21262d; border-radius:99px; overflow:hidden; margin:8px 0; }
-  .bar > div { height:100%; background:linear-gradient(90deg,#2ea043,#58a6ff); border-radius:99px; }
-  .table-wrap { width:100%; overflow-x:auto; }
-  table { width:100%; border-collapse:collapse; font-size:12px; }
-  th, td { text-align:left; padding:5px 8px 5px 0; border-bottom:1px solid #21262d; white-space:nowrap; }
-  th { color:var(--muted); font-weight:500; }
-  td.wrap { white-space:normal; word-break:break-word; }
-  .tag { display:inline-block; padding:1px 7px; border-radius:99px; font-size:11px; border:1px solid var(--border); white-space:nowrap; flex-shrink:0; }
-  .tag.tnt { color:#ffa657; border-color:#6b411d; }
-  .tag.jp { color:#79c0ff; border-color:#1f4f7f; }
-  .tag.ok { color:#3fb950; border-color:#235e30; }
-  .tag.bad { color:#f85149; border-color:#6e2420; }
-  .mono { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
-  .muted { color:var(--muted); }
-  .row { display:flex; justify-content:space-between; align-items:center; margin:4px 0; gap:8px; }
-  .full { grid-column: 1 / -1; }
-  .wide { grid-column: span 2; }
-  @media (max-width: 900px) { .wide { grid-column: 1 / -1; } }
-  button { background:#21262d; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:4px 10px; cursor:pointer; font-size:12px; }
-  button:hover { background:#30363d; }
-  tr.active-row td { background:rgba(88,166,255,0.06); }
+  body {
+    margin: 0;
+    padding: 16px 20px 28px;
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--fg);
+    overflow-x: hidden;
+  }
+  .page { max-width: 1720px; margin: 0 auto; }
+
+  /* Top bar */
+  .topbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 12px 16px;
+    margin-bottom: 14px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+  .brand h1 { font-size: 16px; font-weight: 650; margin: 0; letter-spacing: -0.01em; }
+  .dot {
+    width: 9px; height: 9px; border-radius: 50%; display: inline-block;
+    background: var(--ok); box-shadow: 0 0 0 3px rgba(63,185,80,0.18); flex-shrink: 0;
+  }
+  .dot.off { background: var(--bad); box-shadow: 0 0 0 3px rgba(248,81,73,0.2); }
+  .top-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; color: var(--muted); font-size: 12px; }
+  .ports-list { display: inline-flex; gap: 4px; flex-wrap: wrap; align-items: center; }
+  .port-pill {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 11px; padding: 1px 6px; border-radius: 5px;
+    background: var(--surface-2); border: 1px solid var(--border-soft); color: var(--muted);
+  }
+  button.btn {
+    background: var(--surface-2); color: var(--fg); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 11px; cursor: pointer; font-size: 12px; font-weight: 500;
+    transition: background .15s, border-color .15s;
+  }
+  button.btn:hover { background: #222d3d; border-color: #3a4a63; }
+
+  /* 12-column balanced grid */
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    gap: 12px;
+    align-items: stretch;
+  }
+  .span-3 { grid-column: span 3; }
+  .span-4 { grid-column: span 4; }
+  .span-5 { grid-column: span 5; }
+  .span-6 { grid-column: span 6; }
+  .span-8 { grid-column: span 8; }
+  .span-12 { grid-column: span 12; }
+
+  @media (max-width: 1320px) {
+    .span-3, .span-4 { grid-column: span 6; }
+    .span-5, .span-6, .span-8 { grid-column: span 12; }
+  }
+  @media (max-width: 780px) {
+    body { padding: 12px; }
+    .span-3, .span-4, .span-5, .span-6, .span-8, .span-12 { grid-column: span 12; }
+  }
+
+  /* Cards */
+  .card {
+    display: flex;
+    flex-direction: column;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+    min-width: 0;
+  }
+  .card-hd {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border-soft);
+  }
+  .card-hd h2 {
+    font-size: 13px; font-weight: 600; margin: 0; color: #c9d4e3;
+    display: flex; align-items: center; gap: 6px; min-width: 0;
+  }
+  .card-hd-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+  /* Metrics */
+  .big { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; margin: 2px 0 6px; }
+  .big small { font-size: 13px; font-weight: 500; color: var(--muted); }
+  .bar { height: 7px; background: var(--surface-2); border-radius: 99px; overflow: hidden; margin: 4px 0 10px; }
+  .bar > div { height: 100%; background: linear-gradient(90deg, #2ea043, #58a6ff); border-radius: 99px; transition: width .25s ease; }
+  .kv-list { display: flex; flex-direction: column; gap: 7px; margin-top: 2px; }
+  .kv { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 12.5px; }
+  .kv .k { color: var(--muted); }
+  .kv .v { font-variant-numeric: tabular-nums; }
+  .divider { height: 1px; background: var(--border-soft); margin: 8px 0; }
+
+  /* Tags */
+  .tag {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 1px 8px; border-radius: 99px; font-size: 11px; font-weight: 500;
+    border: 1px solid var(--border); background: var(--surface-2);
+    white-space: nowrap; flex-shrink: 0;
+  }
+  .tag.tnt { color: var(--tnt); border-color: rgba(255,166,87,0.35); background: rgba(255,166,87,0.08); }
+  .tag.jp { color: #79c0ff; border-color: rgba(88,166,255,0.35); background: rgba(88,166,255,0.08); }
+  .tag.ok { color: var(--ok); border-color: rgba(63,185,80,0.35); background: rgba(63,185,80,0.08); }
+  .tag.bad { color: var(--bad); border-color: rgba(248,81,73,0.35); background: rgba(248,81,73,0.08); }
+  .tag.muted { color: var(--muted); }
+
+  /* Tables */
+  .table-wrap { width: 100%; overflow-x: auto; overflow-y: auto; max-height: 270px; flex: 1; }
+  .table-wrap.tall { max-height: 320px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  thead th {
+    position: sticky; top: 0; z-index: 1; background: var(--surface);
+    color: var(--muted); font-weight: 500; font-size: 11.5px;
+    text-align: left; padding: 6px 10px 6px 0; border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  tbody td {
+    padding: 6px 10px 6px 0; border-bottom: 1px solid var(--border-soft);
+    white-space: nowrap; vertical-align: middle;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover td { background: rgba(255,255,255,0.025); }
+  tbody tr.active-row td { background: rgba(88,166,255,0.08); }
+  th.num, td.num { text-align: right; padding-right: 4px; font-variant-numeric: tabular-nums; }
+  th.num + th:not(.num), td.num + td:not(.num) { padding-left: 16px; }
+  .empty-cell { color: var(--muted); text-align: center; padding: 18px 0 !important; font-size: 12px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .muted { color: var(--muted); }
+  .truncate { max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Filter input */
+  .filter-input {
+    width: 170px; padding: 3px 8px; border-radius: 6px;
+    background: var(--bg); color: var(--fg); border: 1px solid var(--border);
+    font-size: 12px; outline: none;
+  }
+  .filter-input:focus { border-color: var(--accent); }
 </style>
 </head>
 <body>
-  <h1><span class="dot" id="liveDot"></span>Mihomo &amp; 代理分流实时面板 <button onclick="refresh()">立即刷新</button></h1>
-  <div class="sub">
-    <span id="updatedAt">加载中...</span>
-    <span id="portsInfo"></span>
-    <span id="activeAgyInfo"></span>
-  </div>
-  <div class="grid">
-    <div class="card">
-      <h2>悠兔订阅总流量 <span class="tag jp" id="subPoolTag">独立池</span></h2>
+<div class="page">
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="liveDot"></span>
+      <h1>Mihomo &amp; 代理分流实时面板</h1>
+      <span class="tag jp" id="activeAgyInfo" style="display:none"></span>
+    </div>
+    <div class="top-meta">
+      <span id="portsInfo" class="ports-list"></span>
+      <span id="updatedAt">加载中...</span>
+      <button class="btn" onclick="refresh()">立即刷新</button>
+    </div>
+  </header>
+
+  <main class="grid">
+    <!-- Row 1: 3 + 3 + 6 = 12 -->
+    <section class="card span-3">
+      <div class="card-hd">
+        <h2>悠兔订阅总流量</h2>
+        <span class="tag jp" id="subPoolTag">独立池</span>
+      </div>
       <div class="big" id="subUsed">--</div>
       <div class="bar"><div id="subBar" style="width:0%"></div></div>
-      <div class="row muted"><span id="subDetail">上传 -- / 下载 --</span><span id="subRemain">剩余 --</span></div>
-      <div class="row muted"><span id="subExpire">到期 --</span><span id="subPct">--</span></div>
-    </div>
+      <div class="kv-list">
+        <div class="kv"><span class="k">上传 / 下载</span><span class="v mono" id="subDetail">--</span></div>
+        <div class="kv"><span class="k">剩余流量</span><span class="v mono" id="subRemain">--</span></div>
+        <div class="kv"><span class="k">到期 / 已用占比</span><span class="v mono" id="subExpirePct">--</span></div>
+      </div>
+    </section>
 
-    <div class="card">
-      <h2>Mihomo 内核进程状态 <span class="tag ok" id="mihomoBadge">检测中</span></h2>
-      <div class="row"><span>独立 Mihomo (17891–17894)</span><strong class="mono" id="stInfo">--</strong></div>
-      <div class="row"><span>Cockpit 内置 Mihomo 隧道</span><strong class="mono" id="ckInfo">--</strong></div>
-      <div class="row muted"><span>独立内核本次累计</span><span class="mono" id="liveTraffic">--</span></div>
-      <div class="row muted"><span>独立内核活跃连接</span><span class="mono" id="liveActive">--</span></div>
-    </div>
+    <section class="card span-3">
+      <div class="card-hd">
+        <h2>Mihomo 内核进程状态</h2>
+        <span class="tag ok" id="mihomoBadge">检测中</span>
+      </div>
+      <div class="kv-list">
+        <div class="kv"><span class="k">独立 Mihomo (17891–17894)</span><strong class="v mono" id="stInfo">--</strong></div>
+        <div class="kv"><span class="k">Cockpit 内置隧道内核</span><strong class="v mono" id="ckInfo">--</strong></div>
+        <div class="divider"></div>
+        <div class="kv"><span class="k">独立内核本次累计</span><span class="v mono" id="liveTraffic">--</span></div>
+        <div class="kv"><span class="k">独立内核活跃连接</span><span class="v mono" id="liveActive">--</span></div>
+      </div>
+    </section>
 
-    <div class="card wide">
-      <h2>Mihomo 端口 ↔ 实时节点绑定（同步 config.yaml） <span class="tag jp" id="bindCount">0 端口</span></h2>
+    <section class="card span-6">
+      <div class="card-hd">
+        <h2>Mihomo 端口 ↔ 实时节点绑定 <span class="muted" style="font-weight:400">(同步 config.yaml)</span></h2>
+        <span class="tag jp" id="bindCount">0 端口</span>
+      </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>端口</th><th>当前节点 (config.yaml)</th><th>插件标签</th><th>绑定账号</th><th>连接数</th></tr></thead>
-          <tbody id="bindBody"><tr><td colspan="5" class="muted">加载中...</td></tr></tbody>
+          <thead><tr><th>端口</th><th>当前节点</th><th>插件标签</th><th class="num">绑定账号</th><th class="num">连接数</th></tr></thead>
+          <tbody id="bindBody"><tr><td colspan="5" class="empty-cell">加载中...</td></tr></tbody>
         </table>
       </div>
-    </div>
+    </section>
 
-    <div class="card">
-      <h2>TNTCloud (7892) 实时连接 <span class="tag tnt" id="tntTotal">0 条</span></h2>
-      <div class="table-wrap">
-        <table><thead><tr><th>进程 (ChatGPT/Codex/agy)</th><th>连接数</th><th>PID</th></tr></thead><tbody id="tntBody"><tr><td colspan="3" class="muted">加载中...</td></tr></tbody></table>
+    <!-- Row 2: 5 + 4 + 3 = 12 -->
+    <section class="card span-5">
+      <div class="card-hd">
+        <h2>Gemini Web (8083) Cookie 绑定分布</h2>
+        <span class="tag muted" id="gwTotal">--</span>
       </div>
-    </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>代理名称</th><th>端口</th><th>实时节点</th><th class="num">Cookie</th><th class="num">状态</th></tr></thead>
+          <tbody id="gwBody"><tr><td colspan="5" class="empty-cell">加载中...</td></tr></tbody>
+        </table>
+      </div>
+    </section>
 
-    <div class="card">
-      <h2>悠兔独立端口 (17891–17894) 实时连接 <span class="tag jp" id="jpTotal">0 条</span></h2>
-      <div class="table-wrap">
-        <table><thead><tr><th>进程</th><th>端口</th><th>绑定节点</th><th>连接数</th></tr></thead><tbody id="jpBody"><tr><td colspan="4" class="muted">加载中...</td></tr></tbody></table>
+    <section class="card span-4">
+      <div class="card-hd">
+        <h2>TNTCloud (7892) 实时连接</h2>
+        <span class="tag tnt" id="tntTotal">0 条</span>
       </div>
-    </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>进程</th><th class="num">连接数</th><th>PID</th></tr></thead>
+          <tbody id="tntBody"><tr><td colspan="3" class="empty-cell">加载中...</td></tr></tbody>
+        </table>
+      </div>
+    </section>
 
-    <div class="card">
-      <h2>Cockpit 内置 Mihomo → 悠兔节点 <span class="tag jp" id="ckOutTotal">0 条</span></h2>
-      <div class="row muted" style="margin-bottom:6px"><span>Cockpit 活跃隧道</span><span class="mono" id="ckLocalInfo">--</span></div>
-      <div class="table-wrap">
-        <table><thead><tr><th>悠兔节点入口</th><th>活跃隧道</th><th>PID 数</th></tr></thead><tbody id="ckOutBody"><tr><td colspan="3" class="muted">加载中...</td></tr></tbody></table>
+    <section class="card span-3">
+      <div class="card-hd">
+        <h2>Cockpit → 悠兔节点</h2>
+        <div class="card-hd-right">
+          <span class="muted mono" style="font-size:11.5px" id="ckLocalInfo"></span>
+          <span class="tag jp" id="ckOutTotal">0 条</span>
+        </div>
       </div>
-    </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>节点入口</th><th class="num">隧道</th><th class="num">PID</th></tr></thead>
+          <tbody id="ckOutBody"><tr><td colspan="3" class="empty-cell">加载中...</td></tr></tbody>
+        </table>
+      </div>
+    </section>
 
-    <div class="card">
-      <h2>Gemini Web (8083) Cookie 绑定分布 <span class="muted" id="gwTotal">--</span></h2>
-      <div class="table-wrap">
-        <table><thead><tr><th>代理名称</th><th>URL</th><th>实时节点</th><th>Cookie</th><th>状态</th></tr></thead><tbody id="gwBody"><tr><td colspan="5" class="muted">加载中...</td></tr></tbody></table>
+    <!-- Row 3: 4 + 8 = 12 -->
+    <section class="card span-4">
+      <div class="card-hd">
+        <h2>悠兔独立端口 (17891–17894) 实时连接</h2>
+        <span class="tag jp" id="jpTotal">0 条</span>
       </div>
-    </div>
+      <div class="table-wrap tall">
+        <table>
+          <thead><tr><th>进程</th><th>端口</th><th>绑定节点</th><th class="num">连接数</th></tr></thead>
+          <tbody id="jpBody"><tr><td colspan="4" class="empty-cell">加载中...</td></tr></tbody>
+        </table>
+      </div>
+    </section>
 
-    <div class="card full">
-      <h2>独立 Mihomo (19090) 活跃目标 <span class="tag ok" id="connTotal">0 条</span></h2>
-      <div class="table-wrap">
-        <table><thead><tr><th>目标域名</th><th>入口端口</th><th>当前节点</th><th>流量 (↑ / ↓)</th></tr></thead><tbody id="connBody"><tr><td colspan="4" class="muted">当前无活跃连接</td></tr></tbody></table>
+    <section class="card span-8">
+      <div class="card-hd">
+        <h2>独立 Mihomo (19090) 活跃目标</h2>
+        <div class="card-hd-right">
+          <input id="connFilter" class="filter-input" type="search" placeholder="筛选域名 / 端口 / 节点..." />
+          <span class="tag ok" id="connTotal">0 条</span>
+        </div>
       </div>
-    </div>
-  </div>
+      <div class="table-wrap tall">
+        <table>
+          <thead><tr><th>目标域名</th><th>入口端口</th><th>当前节点</th><th class="num">流量 (↑ / ↓)</th></tr></thead>
+          <tbody id="connBody"><tr><td colspan="4" class="empty-cell">当前无活跃连接</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</div>
 <script>
+let lastData = null;
 const fmtB = (b) => {
   b = Number(b || 0);
   if (b >= 1073741824) return (b / 1073741824).toFixed(3) + ' GB';
@@ -439,24 +633,60 @@ const portFromUrl = (u) => {
   const m = String(u || '').match(/:(\\d+)/);
   return m ? m[1] : '';
 };
+
+function renderConnections(d) {
+  const bind = d?.bindings || { byInbound: {}, byPort: {} };
+  const byPort = bind.byPort || {};
+  const byInbound = bind.byInbound || {};
+  const allConns = d?.live?.connections || [];
+  const q = (document.getElementById('connFilter')?.value || '').trim().toLowerCase();
+  const rows = allConns.map(c => {
+    const b = byInbound[c.inbound] || (c.inboundPort ? byPort[String(c.inboundPort)] : null);
+    const portLabel = b ? ':' + b.port : (c.inboundPort ? ':' + c.inboundPort : c.inbound);
+    const nodeLabel = c.chain || b?.proxy || '—';
+    return { host: c.host || '', portLabel, nodeLabel, upload: c.upload, download: c.download };
+  }).filter(r => !q || (r.host + ' ' + r.portLabel + ' ' + r.nodeLabel).toLowerCase().includes(q));
+
+  const total = d?.live?.activeCount ?? allConns.length;
+  document.getElementById('connTotal').textContent = q ? (rows.length + ' / ' + total + ' 条') : (total + ' 条');
+  document.getElementById('connBody').innerHTML = rows.length
+    ? rows.map(r =>
+        '<tr>'
+        + '<td class="mono truncate" title="' + esc(r.host) + '">' + esc(r.host) + '</td>'
+        + '<td class="mono">' + esc(r.portLabel) + '</td>'
+        + '<td>' + esc(r.nodeLabel) + '</td>'
+        + '<td class="num mono muted">↑ ' + fmtB(r.upload) + ' / ↓ ' + fmtB(r.download) + '</td>'
+        + '</tr>'
+      ).join('')
+    : '<tr><td colspan="4" class="empty-cell">' + (q ? '无匹配连接' : '当前无活跃连接') + '</td></tr>';
+}
+
 async function refresh() {
   try {
     const res = await fetch('/api/status');
     const d = await res.json();
+    lastData = d;
     const bind = d.bindings || { listeners: [], byInbound: {}, byPort: {} };
     const byPort = bind.byPort || {};
-    const byInbound = bind.byInbound || {};
     const liveByPort = d.live?.byPort || {};
 
     document.getElementById('liveDot').className = 'dot';
-    document.getElementById('updatedAt').textContent = '更新于 ' + new Date().toLocaleTimeString() + '（每 5 秒自动刷新，后台自动暂停）';
-    const ports = (d.sys?.listeningPorts || []).map(p => ':' + p).join(' ');
-    document.getElementById('portsInfo').textContent = '监听端口: ' + (ports || '无');
-    const activePort = portFromUrl(bind.activeAgyUrl);
-    const activeNode = activePort && byPort[activePort] ? ' → ' + byPort[activePort].proxy : '';
-    document.getElementById('activeAgyInfo').textContent = bind.activeAgyUrl
-      ? '当前 agy 出口: ' + (bind.activeAgyLabel || bind.activeAgyUrl) + activeNode
-      : '';
+    document.getElementById('updatedAt').textContent = '更新于 ' + new Date().toLocaleTimeString() + ' · 5s 自动刷新';
+
+    const ports = d.sys?.listeningPorts || [];
+    document.getElementById('portsInfo').innerHTML = ports.length
+      ? ports.map(p => '<span class="port-pill">:' + p + '</span>').join('')
+      : '<span class="muted">无监听端口</span>';
+
+    const agyEl = document.getElementById('activeAgyInfo');
+    if (bind.activeAgyUrl) {
+      const activePort = portFromUrl(bind.activeAgyUrl);
+      const activeNode = activePort && byPort[activePort] ? ' → ' + byPort[activePort].proxy : '';
+      agyEl.textContent = 'agy 出口: ' + (bind.activeAgyLabel || bind.activeAgyUrl) + activeNode;
+      agyEl.style.display = 'inline-flex';
+    } else {
+      agyEl.style.display = 'none';
+    }
 
     const ls = bind.listeners || [];
     document.getElementById('subPoolTag').textContent = ls.length + ' 独立端口';
@@ -464,26 +694,25 @@ async function refresh() {
     document.getElementById('bindBody').innerHTML = ls.length
       ? ls.map(l => {
           const cls = l.isActiveAgy ? 'active-row' : '';
-          const tag = l.isActiveAgy ? ' <span class="tag ok">agy 当前</span>' : '';
+          const tag = l.isActiveAgy ? ' <span class="tag ok">agy</span>' : '';
           const cnt = liveByPort[String(l.port)] || d.live?.byInbound?.[l.name] || 0;
           return '<tr class="' + cls + '">'
             + '<td class="mono"><strong>:' + l.port + '</strong>' + tag + '</td>'
             + '<td>' + esc(l.proxy || '—') + '</td>'
             + '<td class="muted">' + esc(l.label || '—') + '</td>'
-            + '<td class="mono">' + l.accounts + '</td>'
-            + '<td class="mono">' + cnt + '</td>'
+            + '<td class="num mono">' + l.accounts + '</td>'
+            + '<td class="num mono"><strong>' + cnt + '</strong></td>'
             + '</tr>';
         }).join('')
-      : '<tr><td colspan="5" class="muted">未读取到 config.yaml listeners</td></tr>';
+      : '<tr><td colspan="5" class="empty-cell">未读取到 config.yaml listeners</td></tr>';
 
     if (d.sub?.ok) {
       const pct = d.sub.total ? ((d.sub.used / d.sub.total) * 100) : 0;
-      document.getElementById('subUsed').textContent = fmtB(d.sub.used) + ' / ' + (d.sub.total / 1073741824).toFixed(0) + ' GB';
-      document.getElementById('subBar').style.width = Math.min(100, Math.max(0.4, pct)).toFixed(2) + '%';
-      document.getElementById('subDetail').textContent = '↑ ' + fmtB(d.sub.upload) + '  ↓ ' + fmtB(d.sub.download);
-      document.getElementById('subRemain').textContent = '剩余 ' + fmtB(d.sub.remain);
-      document.getElementById('subExpire').textContent = '到期 ' + (d.sub.expire ? d.sub.expire.slice(0, 10) : '--');
-      document.getElementById('subPct').textContent = pct.toFixed(2) + '%';
+      document.getElementById('subUsed').innerHTML = esc(fmtB(d.sub.used)) + ' <small>/ ' + (d.sub.total / 1073741824).toFixed(0) + ' GB</small>';
+      document.getElementById('subBar').style.width = Math.min(100, Math.max(0.5, pct)).toFixed(2) + '%';
+      document.getElementById('subDetail').textContent = '↑ ' + fmtB(d.sub.upload) + ' / ↓ ' + fmtB(d.sub.download);
+      document.getElementById('subRemain').textContent = fmtB(d.sub.remain);
+      document.getElementById('subExpirePct').textContent = (d.sub.expire ? d.sub.expire.slice(0, 10) : '--') + ' · ' + pct.toFixed(2) + '%';
     }
 
     const stN = d.sys?.standaloneMihomoCount ?? 0;
@@ -498,24 +727,24 @@ async function refresh() {
     const tntG = d.sys?.tntGroups || [];
     document.getElementById('tntTotal').textContent = (d.sys?.tntTotal ?? 0) + ' 条';
     document.getElementById('tntBody').innerHTML = tntG.length
-      ? tntG.map(g => '<tr><td>' + esc(badgeProc(g.name)) + '</td><td class="mono"><strong>' + g.count + '</strong></td><td class="mono muted">' + esc((g.pids||[]).join(',')) + '</td></tr>').join('')
-      : '<tr><td colspan="3" class="muted">当前无活跃连接</td></tr>';
+      ? tntG.map(g => '<tr><td>' + esc(badgeProc(g.name)) + '</td><td class="num mono"><strong>' + g.count + '</strong></td><td class="mono muted truncate" title="' + esc((g.pids||[]).join(', ')) + '">' + esc((g.pids||[]).join(', ')) + '</td></tr>').join('')
+      : '<tr><td colspan="3" class="empty-cell">当前无活跃连接</td></tr>';
 
     const ckG = d.sys?.cockpitOutGroups || [];
     document.getElementById('ckOutTotal').textContent = (d.sys?.cockpitOutTotal ?? 0) + ' 条';
-    document.getElementById('ckLocalInfo').textContent = '本地连接: ' + (d.sys?.cockpitLocalConns ?? 0);
+    document.getElementById('ckLocalInfo').textContent = '本地 ' + (d.sys?.cockpitLocalConns ?? 0);
     document.getElementById('ckOutBody').innerHTML = ckG.length
-      ? ckG.map(g => '<tr><td class="mono">' + esc(g.target) + '</td><td class="mono"><strong>' + g.count + '</strong></td><td class="mono muted">' + (g.pids||[]).length + '</td></tr>').join('')
-      : '<tr><td colspan="3" class="muted">当前无出站隧道连接</td></tr>';
+      ? ckG.map(g => '<tr><td class="mono">' + esc(g.target) + '</td><td class="num mono"><strong>' + g.count + '</strong></td><td class="num mono muted">' + (g.pids||[]).length + '</td></tr>').join('')
+      : '<tr><td colspan="3" class="empty-cell">当前无出站隧道连接</td></tr>';
 
     const jpG = d.sys?.jpGroups || [];
     document.getElementById('jpTotal').textContent = (d.sys?.jpTotal ?? 0) + ' 条';
     document.getElementById('jpBody').innerHTML = jpG.length
       ? jpG.map(g => {
           const b = byPort[String(g.port)];
-          return '<tr><td>' + esc(badgeProc(g.name)) + '</td><td class="mono">:' + g.port + '</td><td>' + esc(b?.proxy || '—') + '</td><td class="mono"><strong>' + g.count + '</strong></td></tr>';
+          return '<tr><td>' + esc(badgeProc(g.name)) + '</td><td class="mono">:' + g.port + '</td><td>' + esc(b?.proxy || '—') + '</td><td class="num mono"><strong>' + g.count + '</strong></td></tr>';
         }).join('')
-      : '<tr><td colspan="4" class="muted">当前无活跃连接</td></tr>';
+      : '<tr><td colspan="4" class="empty-cell">当前无活跃连接</td></tr>';
 
     const gw = d.gw?.items || [];
     document.getElementById('gwTotal').textContent = '共 ' + (d.gw?.totalCookies ?? 0) + ' 个 Cookie';
@@ -524,24 +753,25 @@ async function refresh() {
           const pt = portFromUrl(p.url);
           const b = pt && byPort[pt];
           const nodeName = b ? b.proxy : (pt === '7892' ? 'TNTCloud' : '—');
-          return '<tr><td>' + esc(b?.label || p.name) + '</td><td class="mono muted">:' + esc(pt || p.url) + '</td><td>' + esc(nodeName) + '</td><td class="mono"><strong>' + p.cookies + '</strong></td><td><span class="tag ' + (p.enabled ? 'ok' : 'bad') + '">' + (p.enabled ? '启用' : '禁用') + '</span></td></tr>';
+          return '<tr>'
+            + '<td>' + esc(b?.label || p.name) + '</td>'
+            + '<td class="mono muted">:' + esc(pt || p.url) + '</td>'
+            + '<td>' + esc(nodeName) + '</td>'
+            + '<td class="num mono"><strong>' + p.cookies + '</strong></td>'
+            + '<td class="num"><span class="tag ' + (p.enabled ? 'ok' : 'bad') + '">' + (p.enabled ? '启用' : '禁用') + '</span></td>'
+            + '</tr>';
         }).join('')
-      : '<tr><td colspan="5" class="muted">读取失败</td></tr>';
+      : '<tr><td colspan="5" class="empty-cell">读取失败</td></tr>';
 
-    const conns = d.live?.connections || [];
-    document.getElementById('connTotal').textContent = (d.live?.activeCount ?? conns.length) + ' 条';
-    document.getElementById('connBody').innerHTML = conns.length
-      ? conns.map(c => {
-          const b = byInbound[c.inbound] || (c.inboundPort ? byPort[String(c.inboundPort)] : null);
-          const portLabel = b ? ':' + b.port : (c.inboundPort ? ':' + c.inboundPort : c.inbound);
-          return '<tr><td class="mono">' + esc(c.host) + '</td><td class="mono">' + esc(portLabel) + '</td><td>' + esc(c.chain || b?.proxy || '—') + '</td><td class="mono muted">↑ ' + fmtB(c.upload) + ' / ↓ ' + fmtB(c.download) + '</td></tr>';
-        }).join('')
-      : '<tr><td colspan="4" class="muted">当前无活跃连接</td></tr>';
+    renderConnections(d);
   } catch (e) {
     document.getElementById('liveDot').className = 'dot off';
     document.getElementById('updatedAt').textContent = '刷新失败: ' + e;
   }
 }
+document.getElementById('connFilter').addEventListener('input', () => {
+  if (lastData) renderConnections(lastData);
+});
 refresh();
 setInterval(() => { if (!document.hidden) refresh(); }, 5000);
 document.addEventListener('visibilitychange', () => {
