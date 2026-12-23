@@ -1,23 +1,47 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
-const defaultNoProxy = "127.0.0.1,localhost,::1"
+const (
+	defaultNoProxy = "127.0.0.1,localhost,::1"
+	tcpProbeTimeout = 150 * time.Millisecond
+)
 
-func readActiveProxy() (string, bool) {
+type accountProxiesFile struct {
+	DefaultURL string `json:"defaultUrl"`
+}
+
+func isSupportedProxyURL(s string) bool {
+	return strings.HasPrefix(s, "http://") ||
+		strings.HasPrefix(s, "https://") ||
+		strings.HasPrefix(s, "socks5://") ||
+		strings.HasPrefix(s, "socks5h://")
+}
+
+func stateDirPath() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".config", "orca-agy-rotator")
+}
+
+func readActiveProxyFromDir(dir string) (string, bool) {
+	if dir == "" {
 		return "", false
 	}
-	p := filepath.Join(home, ".config", "orca-agy-rotator", "active-proxy.txt")
-	b, err := os.ReadFile(p)
+	b, err := os.ReadFile(filepath.Join(dir, "active-proxy.txt"))
 	if err != nil {
 		return "", false
 	}
@@ -25,10 +49,68 @@ func readActiveProxy() (string, bool) {
 	if s == "" {
 		return "", true // explicitly no proxy / follow system
 	}
-	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "socks5://") || strings.HasPrefix(s, "socks5h://") {
+	if isSupportedProxyURL(s) {
 		return s, true
 	}
 	return "", false
+}
+
+func readDefaultProxyFromDir(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "account-proxies.json"))
+	if err != nil {
+		return ""
+	}
+	var cfg accountProxiesFile
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return ""
+	}
+	s := strings.TrimSpace(cfg.DefaultURL)
+	if isSupportedProxyURL(s) {
+		return s
+	}
+	return ""
+}
+
+func isLoopbackProxyReachable(proxyURL string, timeout time.Duration) bool {
+	u, err := url.Parse(proxyURL)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	isLoopback := host == "127.0.0.1" || strings.EqualFold(host, "localhost") || host == "::1"
+	if !isLoopback {
+		return true
+	}
+	port := u.Port()
+	if port == "" {
+		if strings.EqualFold(u.Scheme, "https") {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", port), timeout)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func resolveProxyWithFallback(active, fallback string, reachable func(string) bool) (chosen string, notice string) {
+	if active == "" {
+		return "", ""
+	}
+	if reachable(active) {
+		return active, ""
+	}
+	if fallback != "" && fallback != active && reachable(fallback) {
+		return fallback, fmt.Sprintf("agy-proxy-shim: %s offline, falling back to %s\n", active, fallback)
+	}
+	return "", fmt.Sprintf("agy-proxy-shim: %s offline (no reachable fallback), running without proxy override\n", active)
 }
 
 func realAgyPath() string {
@@ -71,7 +153,15 @@ func setEnvCaseInsensitive(env []string, key, val string) []string {
 
 func main() {
 	realBin := realAgyPath()
-	proxy, _ := readActiveProxy()
+	dir := stateDirPath()
+	active, _ := readActiveProxyFromDir(dir)
+	fallback := readDefaultProxyFromDir(dir)
+	proxy, notice := resolveProxyWithFallback(active, fallback, func(u string) bool {
+		return isLoopbackProxyReachable(u, tcpProbeTimeout)
+	})
+	if notice != "" {
+		fmt.Fprint(os.Stderr, notice)
+	}
 
 	env := os.Environ()
 	if proxy != "" {

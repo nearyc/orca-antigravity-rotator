@@ -70,6 +70,35 @@ export function createAntigravityController(orca, {
   };
   let proxyHealth = {};
   let proxyHealthAt = 0;
+  let proxyProbes = {};
+
+  function computeUnhealthyProxyKeys() {
+    const bad = new Set();
+    if (!raw?.accounts?.length) return bad;
+    const pool = effectiveProxyPool();
+    const overrides = effectiveProxyOverrides();
+    const defUrl = effectiveDefaultProxyUrl();
+    for (const acc of raw.accounts) {
+      const proxy = pickProxyForAccount({ id: acc.id, email: acc.email }, pool, overrides, defUrl);
+      if (!proxy?.url) continue;
+      const tcpOk = proxyHealth[proxy.url];
+      const probe = proxyProbes[proxy.url];
+      const probeBad = probe && (probe.ok === false || probe.googleSupported === false);
+      if (tcpOk === false || probeBad) {
+        if (acc.id) bad.add(acc.id);
+        const mail = normalizedEmail(acc.email);
+        if (mail) bad.add(mail);
+        if (acc.identityKey) bad.add(acc.identityKey);
+      }
+    }
+    return bad;
+  }
+
+  function setProxyProbes(nextMap = {}) {
+    if (!nextMap || typeof nextMap !== 'object') return;
+    proxyProbes = { ...nextMap };
+    publish();
+  }
   let raw = null;
   let providerState = readProviderState(settingsPath);
   let activeSince = null;
@@ -208,6 +237,7 @@ export function createAntigravityController(orca, {
       fiveHourLow: prefs.fiveHourLow,
       weeklyLow: prefs.weeklyLow,
       excludedKeys: new Set(prefs.excludedKeys),
+      unhealthyProxyKeys: computeUnhealthyProxyKeys(),
     };
   }
 
@@ -351,21 +381,23 @@ export function createAntigravityController(orca, {
       upgradeMinutes: UPGRADE_MINUTES,
       policy, model: null, recommendedId, recommendation,
       nextId: !error && !raw?.identityUnavailable && current ? alternative?.id ?? null : null,
-      accounts: accounts.map(({ id, email, index, active, updatedAt, fiveHour, weekly, valid, low, score, switchable, excluded }) => {
+      accounts: accounts.map(({ id, email, index, active, updatedAt, fiveHour, weekly, valid, low, score, switchable, excluded, proxyUnhealthy }) => {
         const rawEntry = raw?.accounts.find((item) => item.id === id);
         const proxy = pickProxyForAccount({ id, email }, effectiveProxyPool(), effectiveProxyOverrides(), effectiveDefaultProxyUrl());
         const online = proxy.url ? (proxyHealth[proxy.url] ?? true) : true;
+        const probe = proxy.url ? (proxyProbes[proxy.url] ?? null) : null;
         return {
           id, label: prefs.masked ? `账号 ${index + 1}` : email || `账号 ${index + 1}（邮箱未提供）`,
           active, selected: rawEntry?.selected ?? active, excluded,
           updatedAt, fiveHour, weekly, valid, low, score, switchable,
           unswitchableReason: rawEntry?.unswitchableReason ?? null,
-          proxy: { ...proxy, online },
+          proxy: { ...proxy, online, probe, unhealthy: Boolean(proxyUnhealthy) },
         };
       }),
       proxyPool: effectiveProxyPool(),
       defaultProxyUrl: effectiveDefaultProxyUrl(),
       proxyHealth,
+      proxyProbes,
     };
   }
 
@@ -926,6 +958,7 @@ export function createAntigravityController(orca, {
       proxyPool: effectiveProxyPool(),
       defaultProxyUrl: effectiveDefaultProxyUrl(),
       proxyHealth,
+      proxyProbes,
     };
   }
 
@@ -1080,6 +1113,7 @@ export function createAntigravityController(orca, {
     toggleSkip,
     setAccountProxy,
     setProxyPoolConfig,
+    setProxyProbes,
     getProxyConfig,
     refreshProxyHealth,
     syncOrca,

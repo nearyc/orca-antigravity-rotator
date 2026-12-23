@@ -12,12 +12,13 @@ const INFO_NODE_RE = /剩余流量|距离下次重置|套餐到期|youtunice/i;
 const HK_NODE_RE = /香港|\bHK\b/i;
 
 export function resolveMihomoPaths(settings = {}) {
+  const dir = typeof settings?.mihomoDir === 'string' ? settings.mihomoDir.trim() : '';
   const startScript = typeof settings?.mihomoStartScript === 'string' ? settings.mihomoStartScript.trim() : '';
   const updateScript = typeof settings?.mihomoUpdateScript === 'string' ? settings.mihomoUpdateScript.trim() : '';
   const explicitCfg = typeof settings?.mihomoConfigPath === 'string' ? settings.mihomoConfigPath.trim() : '';
   const baseDir = explicitCfg
     ? dirname(explicitCfg)
-    : (startScript ? dirname(startScript) : (updateScript ? dirname(updateScript) : ''));
+    : (dir || (startScript ? dirname(startScript) : (updateScript ? dirname(updateScript) : '')));
   return {
     baseDir,
     configPath: explicitCfg || (baseDir ? join(baseDir, 'config.yaml') : ''),
@@ -343,11 +344,62 @@ export function readMihomoState(settings = {}, { includeHk = false } = {}) {
   }
 }
 
+export async function probeCurrentMihomoListeners({
+  settings = {},
+  probeExit = probeProxyExit,
+  timeoutSec = 8,
+  onProgress = null,
+} = {}) {
+  const state = readMihomoState(settings, { includeHk: true });
+  if (!state.available) return { success: false, reason: state.reason || '未找到 Mihomo 配置。' };
+  const listeners = state.listeners || [];
+  if (listeners.length === 0) return { success: false, reason: 'config.yaml 中未找到 Mihomo listeners。' };
+  const results = [];
+  for (let i = 0; i < listeners.length; i++) {
+    const l = listeners[i];
+    const url = `http://127.0.0.1:${l.port}`;
+    onProgress?.({ done: i, total: listeners.length, current: l.proxy || `:${l.port}` });
+    const res = await probeExit(url, { timeoutSec, checkGoogle: true });
+    const status = classifyScanResult(res);
+    results.push({
+      port: l.port,
+      url,
+      name: l.proxy,
+      status,
+      probe: res,
+      ip: res.ip || null,
+      country: res.country || null,
+      googleCountry: res.googleCountry || null,
+      googleSearchStatus: res.googleSearchStatus || null,
+      googleSupported: res.googleSupported ?? null,
+      googleFlaggedReason: res.googleFlaggedReason || null,
+      latencyMs: res.ok ? (res.latencyMs ?? null) : null,
+      error: res.ok ? null : (res.error || '超时或不可达'),
+      checkedAt: res.checkedAt ?? Date.now(),
+    });
+  }
+  onProgress?.({ done: listeners.length, total: listeners.length, current: '' });
+  return {
+    success: true,
+    checkedAt: Date.now(),
+    results,
+    summary: {
+      total: results.length,
+      ok: results.filter((r) => r.status === 'ok').length,
+      blocked: results.filter((r) => r.status === 'blocked').length,
+      unknown: results.filter((r) => r.status === 'unknown').length,
+      dead: results.filter((r) => r.status === 'dead').length,
+    },
+  };
+}
+
 export async function scanMihomoNodes({
   settings = {},
   includeHk = false,
   timeoutSec = 10,
   concurrency = 4,
+  retryDead = true,
+  onProgress = null,
   probeExit = probeProxyExit,
   spawnProc = spawn,
 } = {}) {
@@ -413,9 +465,10 @@ export async function scanMihomoNodes({
     }
     if (!ready) throw new Error('临时 Mihomo 测试端口未就绪。');
 
-    const rawResults = await runWithConcurrency(items, concurrency, async (item) => {
+    let doneCount = 0;
+    const probeOne = async (item, sec) => {
       const url = `http://127.0.0.1:${item.port}`;
-      const res = await probeExit(url, { timeoutSec, checkGoogle: true });
+      const res = await probeExit(url, { timeoutSec: sec, checkGoogle: true });
       const status = classifyScanResult(res);
       return {
         name: item.name,
@@ -428,8 +481,33 @@ export async function scanMihomoNodes({
         googleFlaggedReason: res.googleFlaggedReason || null,
         latencyMs: res.ok ? (res.latencyMs ?? null) : null,
         error: res.ok ? null : (res.error || '超时或不可达'),
+        checkedAt: res.checkedAt ?? Date.now(),
       };
+    };
+
+    onProgress?.({ done: 0, total: items.length, current: '', phase: 'scan' });
+    const rawResults = await runWithConcurrency(items, concurrency, async (item) => {
+      const r = await probeOne(item, timeoutSec);
+      doneCount += 1;
+      onProgress?.({ done: doneCount, total: items.length, current: item.name, phase: 'scan' });
+      return r;
     });
+
+    // Retry dead nodes once sequentially with a slightly longer timeout to cut AnyTLS concurrency false negatives.
+    if (retryDead) {
+      const deadIndices = rawResults
+        .map((r, i) => (r.status === 'dead' ? i : -1))
+        .filter((i) => i >= 0);
+      for (let k = 0; k < deadIndices.length; k++) {
+        const idx = deadIndices[k];
+        onProgress?.({ done: k + 1, total: deadIndices.length, current: items[idx].name, phase: 'retry' });
+        const retried = await probeOne(items[idx], Math.max(timeoutSec, 12));
+        if (retried.status !== 'dead') {
+          retried.retried = true;
+          rawResults[idx] = retried;
+        }
+      }
+    }
 
     const rank = { ok: 0, unknown: 1, blocked: 2, dead: 3 };
     const results = rawResults.sort((a, b) => {

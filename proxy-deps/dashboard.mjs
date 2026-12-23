@@ -116,7 +116,7 @@ async function getGeminiWebPool() {
 
 async function getSystemSnapshot() {
   const now = Date.now();
-  if (sysCache.data && now - sysCache.at < 2500) return sysCache.data;
+  if (sysCache.data && now - sysCache.at < 6000) return sysCache.data;
   const ps = `
 $ErrorActionPreference = 'SilentlyContinue'
 $procs = @{}
@@ -350,7 +350,10 @@ async function refresh() {
   }
 }
 refresh();
-setInterval(refresh, 3000);
+let timer = setInterval(() => { if (!document.hidden) refresh(); }, 5000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refresh();
+});
 </script>
 </body>
 </html>`;

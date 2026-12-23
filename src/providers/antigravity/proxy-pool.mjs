@@ -257,14 +257,19 @@ export async function probeProxyExit(
         .catch((err) => parseGoogleTermsCountry(String(err?.stdout || '')))
     : Promise.resolve(null);
 
-  const [info, rawGoogleCountry] = await Promise.all([ipTask, termsTask]);
+  const [rawInfo, rawGoogleCountry] = await Promise.all([ipTask, termsTask]);
+  let info = rawInfo;
   const latencyMs = Date.now() - started;
 
   let googleCountry = rawGoogleCountry;
   let googleSearchStatus = null;
   let googleRedirectHk = false;
 
-  if (checkGoogle && (info || googleCountry)) {
+  // Skip the extra google.com/search request when Terms already proved the IP is in an unsupported region.
+  const preliminarySupport = checkGoogle && googleCountry ? evaluateGoogleSupport(googleCountry) : null;
+  const needSearchCheck = checkGoogle && (info || googleCountry) && preliminarySupport?.googleSupported !== false;
+
+  if (needSearchCheck) {
     const hdr = await execProc(
       curlBin,
       ['-s', '-m', String(Math.min(timeoutSec, 6)), '-x', url, '-H', 'Accept-Language: en-US', 'https://www.google.com/search?q=test', '-D', '-', '-o', process.platform === 'win32' ? 'NUL' : '/dev/null'],
@@ -275,10 +280,25 @@ export async function probeProxyExit(
     googleRedirectHk = parsed.redirectHk;
   }
 
+  // Fallback to Cloudflare trace if ipinfo.io failed/rate-limited but Google responded.
+  if (!info && (googleCountry || googleSearchStatus === '200' || googleRedirectHk)) {
+    const trace = await execProc(
+      curlBin,
+      ['-s', '-m', String(Math.min(timeoutSec, 5)), '-x', url, 'https://cloudflare.com/cdn-cgi/trace'],
+      { timeout: (Math.min(timeoutSec, 5) + 2) * 1000, windowsHide: true },
+    ).then(({ stdout }) => String(stdout || '')).catch(() => '');
+    const ipM = trace.match(/^ip=([^\s]+)$/m);
+    const locM = trace.match(/^loc=([A-Z]{2})$/m);
+    if (ipM || locM) {
+      info = { ip: ipM ? ipM[1] : null, country: locM ? locM[1] : null, city: null };
+    }
+  }
+
   if (!info && !googleCountry) {
     return {
       ok: false,
       url,
+      checkedAt: Date.now(),
       latencyMs,
       error: latencyMs >= timeoutSec * 1000 ? '超时' : '无法连接或请求失败',
     };
@@ -291,6 +311,7 @@ export async function probeProxyExit(
   return {
     ok: true,
     url,
+    checkedAt: Date.now(),
     latencyMs,
     ip: info?.ip || null,
     country: info?.country || null,

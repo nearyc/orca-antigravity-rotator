@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { rankAccounts } from './src/core/quota-policy.mjs';
 import {
   DEFAULT_AGY_PROXY_POOL,
   DEFAULT_AGY_PROXY_URL,
@@ -88,7 +89,8 @@ test('probeProxyExit flags China-reclassified JP exit as ok=true, googleSupporte
   assert.equal(res.ip, '38.207.137.42');
   assert.equal(res.country, 'JP');
   assert.equal(res.googleCountry, 'China');
-  assert.equal(res.googleRedirectHk, true);
+  // Extra google.com/search check is intentionally skipped once Terms already flags China.
+  assert.equal(res.googleRedirectHk, false);
   assert.equal(res.googleSupported, false);
   assert.equal(classifyScanResult(res), 'blocked');
 });
@@ -245,4 +247,124 @@ test('proxyMonitor autoAssignMihomoNodes keeps TNTCloud 7892 default and updates
   assert.equal(poolState.find((p) => p.url === DEFAULT_AGY_PROXY_URL).label, 'TNTCloud-JP-08');
   assert.equal(poolState.find((p) => p.url === 'http://127.0.0.1:17891').label, 'Mihomo-日本-1');
   assert.equal(poolState.find((p) => p.url === 'http://127.0.0.1:17892').label, 'Mihomo-台湾-1');
+});
+
+test('probeProxyExit skips search check when Terms returns China and falls back to Cloudflare trace', async () => {
+  const called = [];
+  const res = await probeProxyExit('http://127.0.0.1:17892', {
+    execProc: async (_bin, args) => {
+      const target = args.find((a) => /^https:\/\//.test(a));
+      called.push(target);
+      if (target.includes('ipinfo.io')) throw new Error('rate limited');
+      if (target.includes('policies.google.com')) return { stdout: `${'x'.repeat(120)}Country version:</a> China</p>` };
+      if (target.includes('cloudflare.com')) return { stdout: 'ip=38.207.137.42\nloc=JP\n' };
+      return { stdout: '' };
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.ip, '38.207.137.42');
+  assert.equal(res.country, 'JP');
+  assert.equal(res.googleCountry, 'China');
+  assert.equal(res.googleSupported, false);
+  assert.equal(called.some((u) => u.includes('google.com/search')), false);
+});
+
+test('rankAccounts prefers healthy-proxy accounts over unhealthy ones, with clean fallback', () => {
+  const now = 1_000_000;
+  const makeAccount = (id, usedPercent) => ({
+    id,
+    email: `${id}@example.com`,
+    switchable: true,
+    usage: {
+      status: 'ok',
+      updatedAt: now - 1000,
+      buckets: [
+        { group: 'Gemini Models', windowMinutes: 300, usedPercent, resetsAt: now + 3600_000 },
+        { group: 'Gemini Models', windowMinutes: 10080, usedPercent: 10, resetsAt: now + 86400_000 },
+      ],
+    },
+  });
+  const data = { activeAccountId: 'a', accounts: [makeAccount('a', 95), makeAccount('b', 10), makeAccount('c', 30)] };
+  const withBadProxy = rankAccounts(data, now, { unhealthyProxyKeys: new Set(['b@example.com']) });
+  assert.equal(withBadProxy.alternative.id, 'c');
+  assert.equal(withBadProxy.accounts.find((x) => x.id === 'b').proxyUnhealthy, true);
+
+  // If every reserve has an unhealthy proxy, still falls back to the highest-scoring reserve.
+  const allBad = rankAccounts(data, now, { unhealthyProxyKeys: new Set(['b@example.com', 'c@example.com']) });
+  assert.equal(allBad.alternative.id, 'b');
+});
+
+test('proxyMonitor persists cache, runs quick listener probe, and auto-heals only bad Mihomo ports', async () => {
+  const storage = new Map();
+  let pushedProbes = null;
+  let notified = null;
+  let healedAssignments = null;
+  const orca = {
+    storage: {
+      get: async (k) => storage.get(k) ?? null,
+      set: async (k, v) => { storage.set(k, v); },
+    },
+  };
+  const antigravity = {
+    getProxyConfig: () => ({ proxyPool: DEFAULT_AGY_PROXY_POOL.map(({ url, label }) => ({ url, label })), defaultProxyUrl: DEFAULT_AGY_PROXY_URL }),
+    setProxyPoolConfig: async () => ({ success: true }),
+    setProxyProbes: (map) => { pushedProbes = map; },
+    refreshProxyHealth: async () => ({}),
+  };
+
+  const ctrl = createProxyMonitorController(orca, {
+    antigravity,
+    exists: () => true,
+    probe: async () => ({ online: false, summary: null }),
+    readShim: () => ({ installed: true, inPath: true, activeProxy: DEFAULT_AGY_PROXY_URL }),
+    notify: (title, body) => { notified = { title, body }; },
+    readMihomo: () => ({
+      available: true,
+      paths: { configPath: 'C:\\mock\\config.yaml' },
+      controllerUrl: 'http://127.0.0.1:19090',
+      candidates: ['高速隧道1x-日本-1', '高速隧道1x-台湾-1'],
+      listeners: [
+        { port: 17891, proxy: '高速隧道1x-日本-1' },
+        { port: 17892, proxy: '高速隧道1x-日本-2' },
+      ],
+    }),
+    probeListeners: async () => ({
+      success: true,
+      checkedAt: Date.now(),
+      summary: { total: 2, ok: 1, blocked: 1, unknown: 0, dead: 0 },
+      results: [
+        { port: 17891, url: 'http://127.0.0.1:17891', name: '高速隧道1x-日本-1', status: 'ok', probe: { ok: true, googleSupported: true, googleCountry: 'Japan' }, ip: '38.207.136.180', country: 'JP', googleCountry: 'Japan', latencyMs: 2500 },
+        { port: 17892, url: 'http://127.0.0.1:17892', name: '高速隧道1x-日本-2', status: 'blocked', probe: { ok: true, googleSupported: false, googleCountry: 'China' }, ip: '38.207.137.42', country: 'JP', googleCountry: 'China', latencyMs: 3000 },
+      ],
+    }),
+    scanMihomo: async () => ({
+      success: true,
+      scannedAt: Date.now(),
+      summary: { total: 2, ok: 2, blocked: 0, unknown: 0, dead: 0, uniqueCleanIps: 2 },
+      listeners: [],
+      results: [
+        { name: '高速隧道1x-日本-1', status: 'ok', ip: '38.207.136.180', googleCountry: 'Japan', latencyMs: 2500 },
+        { name: '高速隧道1x-台湾-1', status: 'ok', ip: '154.40.60.163', googleCountry: 'Taiwan', latencyMs: 2600 },
+      ],
+    }),
+    applyMihomo: async ({ assignments }) => {
+      healedAssignments = assignments;
+      return {
+        success: true,
+        updatedPorts: assignments.map((a) => a.port),
+        reloaded: true,
+        reloadNote: '（已热重载生效）',
+        listeners: assignments.map((a) => ({ port: a.port, proxy: a.proxy })),
+      };
+    },
+  });
+
+  const heal = await ctrl.runAutoHealCheck();
+  assert.equal(heal.success, true);
+  assert.deepEqual(healedAssignments.map((a) => ({ port: a.port, proxy: a.proxy })), [
+    { port: 17892, proxy: '高速隧道1x-台湾-1' },
+  ]);
+  assert.equal(notified?.title, 'Mihomo 已自动换节点');
+  assert.equal(pushedProbes['http://127.0.0.1:17892'].googleCountry, 'Taiwan');
+  assert.ok(storage.get('proxy-monitor-cache-v1')?.lastMihomoScan);
 });

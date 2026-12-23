@@ -226,6 +226,14 @@
   .mihomo-status-ok { color: var(--healthy); }
   .mihomo-status-blocked { color: var(--danger); }
   .mihomo-status-dead { color: var(--warning); }
+  .info-dot { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; border-radius: 99px; border: 1px solid var(--border); color: var(--quiet); font-size: 9.5px; font-weight: 700; cursor: help; flex-shrink: 0; }
+  .info-dot:hover { color: var(--fg); border-color: var(--fg); }
+  .ctx-toast { position: fixed; z-index: 90; max-width: min(300px, calc(100vw - 20px)); padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--fg); font-size: 11.5px; line-height: 1.35; box-shadow: 0 8px 24px rgba(0,0,0,.22); pointer-events: auto; cursor: pointer; }
+  .ctx-toast.good { border-color: color-mix(in srgb, var(--healthy) 55%, var(--border)); }
+  .ctx-toast.warn { border-color: color-mix(in srgb, var(--warning) 60%, var(--border)); color: var(--warning); }
+  .ctx-toast.bad { border-color: color-mix(in srgb, var(--danger) 60%, var(--border)); color: var(--danger); }
+  .inline-check { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; padding: 3px 0; }
+  .badge.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); background: color-mix(in srgb, var(--danger) 10%, transparent); }
   details.card.collapsible { padding: 0; overflow: hidden; }
   details.card.collapsible > summary { list-style: none; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; user-select: none; }
   details.card.collapsible > summary::-webkit-details-marker { display: none; }
@@ -790,18 +798,18 @@
     </div>
   </details>
   <details class="card collapsible" style="margin-top:8px;" open>
-    <summary><span class="summary-left"><span class="chev">▸</span><strong>Mihomo 节点检测 &amp; 换节点</strong></span><span id="pm-mihomo-badge" class="badge">未检测</span></summary>
+    <summary><span class="summary-left"><span class="chev">▸</span><strong>Mihomo 节点检测 &amp; 换节点</strong><span class="info-dot" title="默认出口保留 TNTCloud 7892 不改动；此处仅检测 Google 真实定位（防送中）并切换 Mihomo 独立端口。">?</span></span><span id="pm-mihomo-badge" class="badge">未检测</span></summary>
     <div class="collapse-body">
-      <div class="quiet" style="font-size:10.5px;">默认出口保留 TNTCloud 7892，这里仅检测 Google 真实定位（防送中）并切换 Mihomo 独立端口。</div>
-      <div class="action-bar" style="grid-template-columns: 1fr 1fr; margin-top:2px;">
-        <button id="pm-mihomo-scan" class="primary" type="button">检测全部非港节点</button>
-        <button id="pm-mihomo-auto" type="button">一键换干净节点</button>
+      <div class="action-bar" style="grid-template-columns: 1fr 1fr 1fr; margin-top:2px;">
+        <button id="pm-mihomo-quick" type="button" title="仅测当前 17891–17894 绑定的节点（约 3–5 秒）">快测端口</button>
+        <button id="pm-mihomo-scan" class="primary" type="button" title="用隔离临时 Mihomo 检测全部非港节点并自动复测超时项">扫描全部</button>
+        <button id="pm-mihomo-auto" type="button" title="优先挑选延迟最低且独立出口 IP 的干净节点绑定到 Mihomo 端口">一键换节点</button>
       </div>
       <div id="pm-mihomo-listeners" class="pool-editor" style="margin-top:4px;"></div>
-      <div class="action-bar" style="grid-template-columns: 1fr; margin-top:2px;">
-        <button id="pm-mihomo-apply" type="button" disabled>应用端口绑定（同步标签）</button>
+      <div class="action-bar" style="grid-template-columns: 1fr auto; margin-top:2px;">
+        <button id="pm-mihomo-apply" type="button" disabled>应用端口绑定</button>
+        <button id="pm-mihomo-detail" type="button" disabled>明细</button>
       </div>
-      <div id="pm-mihomo-results" class="mihomo-scan-list" hidden></div>
     </div>
   </details>
   <details class="card collapsible" style="margin-top:8px;">
@@ -823,7 +831,7 @@
         <button id="pm-pb-stop" type="button">停止</button>
       </div>
       <pre id="pm-pb-log" class="pb-log" hidden></pre>
-      <div class="quiet" style="font-size:10.5px;">提示：切回代理软件 TUN 模式前请先点「停止」，避免双重转发。</div>
+      <div class="quiet" style="font-size:10.5px;">提示：切回 TUN 模式前请先点「停止」。</div>
     </div>
   </details>
   <details class="card collapsible" style="margin-top:8px;">
@@ -839,6 +847,10 @@
   <details class="card collapsible" style="margin-top:8px;">
     <summary><span class="summary-left"><span class="chev">▸</span><strong>本地脚本与地址配置</strong></span><span class="quiet">均可选</span></summary>
     <div class="collapse-body">
+      <div class="field">
+        <div class="field-head"><span>Mihomo 根目录（自动派生默认脚本路径）</span></div>
+        <input id="pm-mihomo-dir" type="text" placeholder="C:\NeeProject\magpieSource\mihomo" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
+      </div>
       <div class="field">
         <div class="field-head"><span>面板地址</span></div>
         <input id="pm-url" type="text" placeholder="http://127.0.0.1:19099/" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
@@ -867,6 +879,14 @@
         <div class="field-head"><span>ProxyBridge 日志路径</span><span id="pm-file-pblog" class="badge">—</span></div>
         <input id="pm-pb-log-path" type="text" placeholder="C:\NeeProject\magpieSource\mihomo\proxybridge\proxybridge.log" style="width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:12px;" />
       </div>
+      <div class="inline-check">
+        <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+          <input id="pm-auto-heal" type="checkbox" />
+          <span>定时巡检并自动换掉送中/超时节点</span>
+          <span class="info-dot" title="仅针对 Mihomo 独立端口自动换节点并发送系统通知，绝不修改 TNTCloud 7892。">?</span>
+        </label>
+        <input id="pm-auto-heal-hours" type="number" min="1" max="48" value="6" title="巡检间隔（小时）" style="width:52px; padding:2px 6px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--ink, inherit); font-size:11.5px; text-align:right;" />
+      </div>
       <div class="action-bar" style="grid-template-columns: 1fr 1fr 1fr; margin-top:4px;">
         <button id="pm-save" class="primary" type="button">保存配置</button>
         <button id="pm-start-mihomo" type="button">启动 Mihomo</button>
@@ -875,6 +895,17 @@
     </div>
   </details>
 </div>
+<div id="pm-scan-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pm-scan-modal-title" hidden>
+  <div class="modal-card" style="max-width:440px;">
+    <h2 id="pm-scan-modal-title" class="modal-title">Mihomo 节点检测明细</h2>
+    <div id="pm-scan-modal-meta" class="quiet" style="margin-bottom:6px;">—</div>
+    <div id="pm-scan-modal-list" class="mihomo-scan-list" style="max-height:320px;"></div>
+    <div class="action-bar" style="grid-template-columns: 1fr; margin-top:10px;">
+      <button id="pm-scan-modal-close" type="button">关闭</button>
+    </div>
+  </div>
+</div>
+<div id="ctx-toast" class="ctx-toast" hidden></div>
 <div id="codex-redeem-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="codex-redeem-title" hidden>
   <div class="modal-card">
     <h2 id="codex-redeem-title" class="modal-title">确认消耗 1 张 Codex 重置券？</h2>
@@ -1454,7 +1485,16 @@
       }
       if (item.proxy?.url && item.proxy.online === false) {
         const ob = node('span', '出口离线', 'badge warn');
-        ob.title = `当前绑定端口未响应: ${item.proxy.url}`;
+        ob.title = `当前绑定端口未响应: ${item.proxy.url}（自动切号会优先避开此账号）`;
+        badges.append(ob);
+      } else if (item.proxy?.probe && item.proxy.probe.ok === false) {
+        const ob = node('span', '出口超时', 'badge warn');
+        ob.title = `上次检测失败 (${item.proxy.url}): ${item.proxy.probe.error || '超时'}（自动切号会优先避开）`;
+        badges.append(ob);
+      } else if (item.proxy?.probe && item.proxy.probe.googleSupported === false) {
+        const gLabel = item.proxy.probe.googleCountry || (item.proxy.probe.googleRedirectHk ? 'HK' : '不支持');
+        const ob = node('span', `送中·${gLabel}`, 'badge danger');
+        ob.title = `${item.proxy.url}${item.proxy.probe.ip ? ` (${item.proxy.probe.ip})` : ''} · ${item.proxy.probe.googleFlaggedReason || 'Google 地区不支持'}（自动切号会优先避开）`;
         badges.append(ob);
       }
 
@@ -2316,7 +2356,8 @@
   $('tab-btn-deepseek').addEventListener('click', () => setActiveTab('deepseek'));
   $('tab-btn-proxy').addEventListener('click', () => setActiveTab('proxy'));
 
-  let pmBusy = false;
+  let pmActionBusy = false;
+  let pmScanBusy = false;
   let pmFormDirty = false;
   let pmPoolDirty = false;
   let pmPoolDraft = [];
@@ -2324,6 +2365,36 @@
   const pmProbeResults = new Map();
   let pmMihomoDraft = new Map();
   let pmMihomoDirty = false;
+  let pmLastScanRef = null;
+  let ctxToastTimer = null;
+
+  function showCtxToast(anchorEl, text, tone = '') {
+    const el = $('ctx-toast');
+    if (!el || !text) return;
+    el.textContent = text;
+    el.className = `ctx-toast${tone ? ` ${tone}` : ''}`;
+    el.hidden = false;
+    const rect = anchorEl?.getBoundingClientRect?.();
+    if (rect) {
+      const w = Math.min(300, window.innerWidth - 20);
+      const left = Math.max(10, Math.min(rect.left, window.innerWidth - w - 10));
+      const above = rect.top > 72;
+      el.style.left = `${Math.round(left)}px`;
+      el.style.top = `${Math.round(above ? rect.top - el.offsetHeight - 8 : rect.bottom + 8)}px`;
+    } else {
+      el.style.left = '12px';
+      el.style.top = '12px';
+    }
+    if (ctxToastTimer) clearTimeout(ctxToastTimer);
+    ctxToastTimer = setTimeout(() => { el.hidden = true; }, tone === 'bad' || tone === 'warn' ? 5000 : 3200);
+  }
+  $('ctx-toast').addEventListener('click', () => { $('ctx-toast').hidden = true; });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      $('ctx-toast').hidden = true;
+      if (!$('pm-scan-modal').hidden) $('pm-scan-modal').hidden = true;
+    }
+  });
 
   function pmRenderPoolEditor(health = {}) {
     const defSel = $('pm-default-proxy');
@@ -2371,6 +2442,12 @@
           if (res?.result) pmProbeResults.set(targetUrl, res.result);
           if (res?.state) renderProxyMonitor(res.state);
           else pmRenderPoolEditor(health);
+          if (res?.result) {
+            const r = res.result;
+            if (!r.ok) showCtxToast(probeBtn, `测活失败：${r.error || '不可达'}`, 'warn');
+            else if (r.googleSupported === false) showCtxToast(probeBtn, `送中告警：Google 判定 ${r.googleCountry || 'HK'}`, 'bad');
+            else showCtxToast(probeBtn, `正常 · ${r.latencyMs}ms · Google:${r.googleCountry || '?'}`, 'good');
+          }
         } finally {
           probeBtn.disabled = false;
           probeBtn.textContent = '测活';
@@ -2410,6 +2487,7 @@
       }
       if (statusText) {
         const st = node('span', statusText, 'pool-row-status');
+        if (probe?.checkedAt) st.title = `检测时间：${new Date(probe.checkedAt).toLocaleString()}${probe.googleFlaggedReason ? `\n${probe.googleFlaggedReason}` : ''}`;
         if (statusColor) st.style.color = statusColor;
         row.append(st);
       }
@@ -2431,38 +2509,52 @@
     const badge = $('pm-mihomo-badge');
     const listEl = $('pm-mihomo-listeners');
     const applyBtn = $('pm-mihomo-apply');
+    const quickBtn = $('pm-mihomo-quick');
     const scanBtn = $('pm-mihomo-scan');
     const autoBtn = $('pm-mihomo-auto');
-    const resEl = $('pm-mihomo-results');
+    const detailBtn = $('pm-mihomo-detail');
 
     if (!mihomo?.available) {
       badge.textContent = '未配置';
       badge.className = 'badge';
       listEl.replaceChildren(node('span', mihomo?.reason || '未找到 Mihomo config.yaml（请在下方配置脚本路径）。', 'quiet'));
       applyBtn.disabled = true;
+      quickBtn.disabled = true;
       scanBtn.disabled = true;
       autoBtn.disabled = true;
-      resEl.hidden = true;
+      detailBtn.disabled = true;
+      pmLastScanRef = null;
       return;
     }
 
     const lastScan = mihomo.lastScan;
+    pmLastScanRef = lastScan || null;
     const scanByName = new Map((lastScan?.results || []).map((r) => [r.name, r]));
-    if (mihomo.scanning) {
-      badge.textContent = '检测中…';
+    const prog = mihomo.scanProgress;
+    if (mihomo.scanning || pmScanBusy) {
+      badge.textContent = prog?.total ? `${prog.phase === 'retry' ? '复测' : '扫描'} ${prog.done}/${prog.total}` : '检测中…';
       badge.className = 'badge';
     } else if (lastScan?.summary) {
       const s = lastScan.summary;
-      badge.textContent = `${s.ok} 可用 / ${s.blocked} 送中`;
+      const age = lastScan.scannedAt ? ageText(lastScan.scannedAt, Date.now()) : '';
+      const stale = lastScan.scannedAt && Date.now() - lastScan.scannedAt > 6 * 3600_000;
+      badge.textContent = `${s.ok} 可用 / ${s.blocked} 送中${age ? ` · ${age}` : ''}`;
       badge.className = `badge ${s.ok > 0 ? 'good' : 'warn'}`;
+      badge.style.opacity = stale ? '0.65' : '1';
+      badge.title = stale ? '检测结果已超过 6 小时，建议重新快测或扫描。' : '点击「明细」查看完整节点结果。';
     } else {
       badge.textContent = `${(mihomo.listeners || []).length} 端口`;
       badge.className = 'badge';
+      badge.style.opacity = '1';
     }
 
-    scanBtn.disabled = Boolean(mihomo.scanning);
-    autoBtn.disabled = Boolean(mihomo.scanning);
-    scanBtn.textContent = mihomo.scanning ? '检测中…' : '检测全部非港节点';
+    const busy = Boolean(mihomo.scanning || pmScanBusy);
+    quickBtn.disabled = busy;
+    scanBtn.disabled = busy;
+    autoBtn.disabled = busy;
+    scanBtn.textContent = busy ? (prog?.total ? `${prog.done}/${prog.total}` : '扫描中…') : '扫描全部';
+    detailBtn.disabled = !lastScan?.results?.length;
+    detailBtn.textContent = lastScan?.results?.length ? `明细 (${lastScan.results.length})` : '明细';
 
     const orderedNodes = lastScan?.results?.length
       ? lastScan.results.map((r) => r.name)
@@ -2499,7 +2591,15 @@
       });
       row.append(sel);
 
-      const sc = l.scan || scanByName.get(l.proxy);
+      const pr = l.probe;
+      const sc = l.scan || scanByName.get(l.proxy) || (pr ? {
+        status: pr.ok === false ? 'dead' : (pr.googleSupported === false ? 'blocked' : (pr.googleSupported === true ? 'ok' : 'unknown')),
+        ip: pr.ip,
+        country: pr.country,
+        googleCountry: pr.googleCountry,
+        latencyMs: pr.latencyMs,
+        error: pr.error,
+      } : null);
       if (sc) {
         const cls = sc.status === 'ok' ? 'mihomo-status-ok' : (sc.status === 'blocked' ? 'mihomo-status-blocked' : 'mihomo-status-dead');
         const label = sc.status === 'ok'
@@ -2508,6 +2608,7 @@
             ? `● 送中/不支持 · ${sc.country || '?'}→Google:${sc.googleCountry || 'HK'}${sc.ip ? ` · ${sc.ip}` : ''}`
             : `● 不可用 · ${sc.error || '超时'}`);
         const st = node('span', label, `pool-row-status ${cls}`);
+        if (pr?.checkedAt || sc.checkedAt) st.title = `检测于 ${new Date(pr?.checkedAt || sc.checkedAt).toLocaleString()}`;
         row.append(st);
       }
       frag.append(row);
@@ -2516,31 +2617,33 @@
       frag.append(node('span', 'config.yaml 中未找到 Mihomo listeners。', 'quiet'));
     }
     listEl.replaceChildren(frag);
-    applyBtn.disabled = listeners.length === 0 || Boolean(mihomo.scanning);
-
-    if (lastScan?.results?.length) {
-      const rFrag = document.createDocumentFragment();
-      for (const r of lastScan.results) {
-        const item = node('div', null, 'mihomo-scan-item');
-        const tagText = r.status === 'ok' ? '正常' : (r.status === 'blocked' ? '送中' : (r.status === 'dead' ? '超时' : '未知'));
-        const tagCls = r.status === 'ok' ? 'good' : 'warn';
-        item.append(node('span', tagText, `badge ${tagCls}`));
-        const nameEl = node('span', r.name);
-        nameEl.style.overflow = 'hidden';
-        nameEl.style.textOverflow = 'ellipsis';
-        nameEl.style.whiteSpace = 'nowrap';
-        item.append(nameEl);
-        const metaText = r.status === 'dead'
-          ? (r.error || '超时')
-          : `${r.country || '?'}→${r.googleCountry || '?'}${r.latencyMs != null ? ` · ${r.latencyMs}ms` : ''}`;
-        item.append(node('span', metaText, 'mihomo-scan-meta number'));
-        rFrag.append(item);
-      }
-      resEl.replaceChildren(rFrag);
-      resEl.hidden = false;
-    } else {
-      resEl.hidden = true;
+    applyBtn.disabled = listeners.length === 0 || busy;
+  }
+  function openMihomoScanModal() {
+    if (!pmLastScanRef?.results?.length) return;
+    const s = pmLastScanRef.summary || {};
+    const when = pmLastScanRef.scannedAt ? new Date(pmLastScanRef.scannedAt).toLocaleString() : '—';
+    $('pm-scan-modal-meta').textContent = `共 ${s.total || pmLastScanRef.results.length} 个 · ${s.ok || 0} 正常（${s.uniqueCleanIps || 0} 独立 IP）· ${s.blocked || 0} 送中 · ${s.dead || 0} 超时 · ${when}`;
+    const rFrag = document.createDocumentFragment();
+    for (const r of pmLastScanRef.results) {
+      const item = node('div', null, 'mihomo-scan-item');
+      const tagText = r.status === 'ok' ? '正常' : (r.status === 'blocked' ? '送中' : (r.status === 'dead' ? '超时' : '未知'));
+      const tagCls = r.status === 'ok' ? 'good' : (r.status === 'blocked' ? 'danger' : 'warn');
+      item.append(node('span', tagText, `badge ${tagCls}`));
+      const nameEl = node('span', r.name);
+      nameEl.style.overflow = 'hidden';
+      nameEl.style.textOverflow = 'ellipsis';
+      nameEl.style.whiteSpace = 'nowrap';
+      nameEl.title = `${r.name}${r.ip ? ` · ${r.ip}` : ''}${r.googleFlaggedReason ? ` · ${r.googleFlaggedReason}` : ''}${r.retried ? '（复测恢复）' : ''}`;
+      item.append(nameEl);
+      const metaText = r.status === 'dead'
+        ? (r.error || '超时')
+        : `${r.country || '?'}→${r.googleCountry || '?'}${r.latencyMs != null ? ` · ${r.latencyMs}ms` : ''}`;
+      item.append(node('span', metaText, 'mihomo-scan-meta number'));
+      rFrag.append(item);
     }
+    $('pm-scan-modal-list').replaceChildren(rFrag);
+    $('pm-scan-modal').hidden = false;
   }
   function pmFmtB(b) {
     if (!Number.isFinite(b) || b <= 0) return '—';
@@ -2562,6 +2665,7 @@
     $('pm-checked').textContent = state.checkedAt ? ageText(state.checkedAt, Date.now()) : '—';
     $('pm-url-display').textContent = state.settings?.dashboardUrl || 'http://127.0.0.1:19099/';
     if (!pmFormDirty && state.settings) {
+      $('pm-mihomo-dir').value = state.settings.mihomoDir || '';
       $('pm-url').value = state.settings.dashboardUrl || '';
       $('pm-dash-script').value = state.settings.dashboardScript || '';
       $('pm-start-script').value = state.settings.mihomoStartScript || '';
@@ -2569,6 +2673,13 @@
       $('pm-pb-profile').value = state.settings.proxyBridgeProfile || '';
       $('pm-pb-task').value = state.settings.proxyBridgeTask || '';
       $('pm-pb-log-path').value = state.settings.proxyBridgeLog || '';
+      $('pm-auto-heal').checked = Boolean(state.settings.autoHealEnabled);
+      $('pm-auto-heal-hours').value = String(state.settings.autoHealIntervalHours ?? 6);
+    }
+    if (state.proxyProbes && typeof state.proxyProbes === 'object') {
+      for (const [k, v] of Object.entries(state.proxyProbes)) {
+        if (v && typeof v === 'object') pmProbeResults.set(k, v);
+      }
     }
     pmSetFileBadge('pm-file-dash', Boolean(state.files?.dashboardScript));
     pmSetFileBadge('pm-file-start', Boolean(state.files?.mihomoStartScript));
@@ -2624,47 +2735,49 @@
     $('pm-tnt-count').textContent = sum ? `${sum.tntTotal} 条` : '—';
     $('pm-ck-count').textContent = sum ? `${sum.cockpitOutTotal} 条` : '—';
     $('pm-jp-count').textContent = sum ? `${sum.jpTotal} 条` : '—';
-    const msg = $('pm-message');
-    if (state.lastMessage?.text) {
-      msg.hidden = false;
-      msg.textContent = state.lastMessage.text;
-      msg.className = `message${state.lastMessage.tone === 'warn' ? ' warn' : ''}`;
-    } else {
-      msg.hidden = true;
-    }
+    // Keep top card clean; action feedback appears as a contextual toast near the clicked control.
+    $('pm-message').hidden = true;
   }
-  async function pmCall(method, payload) {
-    if (!host || pmBusy) return;
-    pmBusy = true;
+  async function pmCall(method, payload, anchorEl = null, { isScan = false } = {}) {
+    if (!host) return;
+    if (isScan ? pmScanBusy : pmActionBusy) return;
+    if (isScan) pmScanBusy = true;
+    else pmActionBusy = true;
     try {
       const res = await host.request(method, payload);
       if (res?.state) renderProxyMonitor(res.state);
       else if (res && 'online' in res) renderProxyMonitor(res);
+      const msg = res?.state?.lastMessage;
+      if (anchorEl && msg?.text) {
+        showCtxToast(anchorEl, msg.text, msg.tone === 'warn' ? 'warn' : 'good');
+      } else if (anchorEl && res?.reason) {
+        showCtxToast(anchorEl, res.reason, 'warn');
+      }
+      return res;
     } catch {
-      const msg = $('pm-message');
-      msg.hidden = false;
-      msg.textContent = '请求失败，请重试。';
-      msg.className = 'message warn';
+      showCtxToast(anchorEl, '请求失败，请重试。', 'warn');
     } finally {
-      pmBusy = false;
+      if (isScan) pmScanBusy = false;
+      else pmActionBusy = false;
     }
   }
-  const pmRefresh = () => pmCall('proxyMonitor.read');
-  for (const id of ['pm-url', 'pm-dash-script', 'pm-start-script', 'pm-update-script', 'pm-pb-profile', 'pm-pb-task', 'pm-pb-log-path']) {
+  const pmRefresh = (el = null) => pmCall('proxyMonitor.read', undefined, el);
+  for (const id of ['pm-mihomo-dir', 'pm-url', 'pm-dash-script', 'pm-start-script', 'pm-update-script', 'pm-pb-profile', 'pm-pb-task', 'pm-pb-log-path', 'pm-auto-heal', 'pm-auto-heal-hours']) {
     $(id).addEventListener('input', () => { pmFormDirty = true; });
+    $(id).addEventListener('change', () => { pmFormDirty = true; });
   }
-  $('pm-refresh').addEventListener('click', () => { void pmRefresh(); });
-  $('pm-start-open').addEventListener('click', () => { void pmCall('proxyMonitor.startAndOpen'); });
-  $('pm-open-only').addEventListener('click', () => { void pmCall('proxyMonitor.openOnly'); });
-  $('pm-stop').addEventListener('click', () => { void pmCall('proxyMonitor.stopDashboard'); });
-  $('pm-start-mihomo').addEventListener('click', () => { void pmCall('proxyMonitor.startMihomo'); });
-  $('pm-update-mihomo').addEventListener('click', () => { void pmCall('proxyMonitor.updateMihomo'); });
-  $('pm-pb-apply').addEventListener('click', () => {
+  $('pm-refresh').addEventListener('click', (e) => { void pmRefresh(e.currentTarget); });
+  $('pm-start-open').addEventListener('click', (e) => { void pmCall('proxyMonitor.startAndOpen', undefined, e.currentTarget); });
+  $('pm-open-only').addEventListener('click', (e) => { void pmCall('proxyMonitor.openOnly', undefined, e.currentTarget); });
+  $('pm-stop').addEventListener('click', (e) => { void pmCall('proxyMonitor.stopDashboard', undefined, e.currentTarget); });
+  $('pm-start-mihomo').addEventListener('click', (e) => { void pmCall('proxyMonitor.startMihomo', undefined, e.currentTarget); });
+  $('pm-update-mihomo').addEventListener('click', (e) => { void pmCall('proxyMonitor.updateMihomo', undefined, e.currentTarget); });
+  $('pm-pb-apply').addEventListener('click', (e) => {
     const val = Number($('pm-pb-select').value);
-    if (Number.isFinite(val)) void pmCall('proxyMonitor.setProxyBridgeTarget', { configId: val });
+    if (Number.isFinite(val)) void pmCall('proxyMonitor.setProxyBridgeTarget', { configId: val }, e.currentTarget);
   });
-  $('pm-pb-start').addEventListener('click', () => { void pmCall('proxyMonitor.controlProxyBridge', { action: 'start' }); });
-  $('pm-pb-stop').addEventListener('click', () => { void pmCall('proxyMonitor.controlProxyBridge', { action: 'stop' }); });
+  $('pm-pb-start').addEventListener('click', (e) => { void pmCall('proxyMonitor.controlProxyBridge', { action: 'start' }, e.currentTarget); });
+  $('pm-pb-stop').addEventListener('click', (e) => { void pmCall('proxyMonitor.controlProxyBridge', { action: 'stop' }, e.currentTarget); });
   $('pm-pb-log-btn').addEventListener('click', async () => {
     if (!host) return;
     const pre = $('pm-pb-log');
@@ -2677,9 +2790,10 @@
       pre.textContent = '读取日志失败。';
     }
   });
-  $('pm-save').addEventListener('click', async () => {
+  $('pm-save').addEventListener('click', async (e) => {
     pmFormDirty = false;
     await pmCall('proxyMonitor.saveSettings', {
+      mihomoDir: $('pm-mihomo-dir').value,
       dashboardUrl: $('pm-url').value,
       dashboardScript: $('pm-dash-script').value,
       mihomoStartScript: $('pm-start-script').value,
@@ -2687,7 +2801,9 @@
       proxyBridgeProfile: $('pm-pb-profile').value,
       proxyBridgeTask: $('pm-pb-task').value,
       proxyBridgeLog: $('pm-pb-log-path').value,
-    });
+      autoHealEnabled: $('pm-auto-heal').checked,
+      autoHealIntervalHours: Number($('pm-auto-heal-hours').value) || 6,
+    }, e.currentTarget);
   });
   $('pm-default-proxy').addEventListener('change', () => {
     pmDefaultDraft = $('pm-default-proxy').value;
@@ -2698,49 +2814,65 @@
     pmPoolDirty = true;
     pmRenderPoolEditor({});
   });
-  $('pm-pool-save').addEventListener('click', async () => {
+  $('pm-pool-save').addEventListener('click', async (e) => {
     pmPoolDirty = false;
     await pmCall('proxyMonitor.saveProxyPool', {
       pool: pmPoolDraft,
       defaultUrl: pmDefaultDraft,
-    });
+    }, e.currentTarget);
   });
-  $('pm-pool-reset').addEventListener('click', async () => {
+  $('pm-pool-reset').addEventListener('click', async (e) => {
     pmPoolDirty = false;
-    await pmCall('proxyMonitor.saveProxyPool', { reset: true });
+    await pmCall('proxyMonitor.saveProxyPool', { reset: true }, e.currentTarget);
   });
-  $('pm-mihomo-scan').addEventListener('click', async () => {
-    const btn = $('pm-mihomo-scan');
+  $('pm-mihomo-quick').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = '快测中…';
+    try {
+      await pmCall('proxyMonitor.probeMihomoListeners', undefined, btn, { isScan: true });
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '快测端口';
+    }
+  });
+  $('pm-mihomo-scan').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
     btn.disabled = true;
     btn.textContent = '检测中…';
     try {
-      await pmCall('proxyMonitor.scanMihomoNodes', { includeHk: false });
+      await pmCall('proxyMonitor.scanMihomoNodes', { includeHk: false }, btn, { isScan: true });
     } finally {
       btn.disabled = false;
-      btn.textContent = '检测全部非港节点';
+      btn.textContent = '扫描全部';
     }
   });
-  $('pm-mihomo-auto').addEventListener('click', async () => {
-    const btn = $('pm-mihomo-auto');
+  $('pm-mihomo-auto').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
     btn.disabled = true;
     btn.textContent = '切换中…';
     pmMihomoDirty = false;
     pmPoolDirty = false;
     try {
-      await pmCall('proxyMonitor.autoAssignMihomoNodes', { syncPoolLabels: true });
+      await pmCall('proxyMonitor.autoAssignMihomoNodes', { syncPoolLabels: true }, btn, { isScan: true });
     } finally {
       btn.disabled = false;
-      btn.textContent = '一键换干净节点';
+      btn.textContent = '一键换节点';
     }
   });
-  $('pm-mihomo-apply').addEventListener('click', async () => {
+  $('pm-mihomo-apply').addEventListener('click', async (e) => {
     const assignments = Array.from(pmMihomoDraft.entries())
       .map(([port, proxy]) => ({ port: Number(port), proxy: String(proxy || '').trim() }))
       .filter((a) => Number.isFinite(a.port) && a.port > 0 && a.proxy);
     if (assignments.length === 0) return;
     pmMihomoDirty = false;
     pmPoolDirty = false;
-    await pmCall('proxyMonitor.applyMihomoNodes', { assignments, syncPoolLabels: true });
+    await pmCall('proxyMonitor.applyMihomoNodes', { assignments, syncPoolLabels: true }, e.currentTarget);
+  });
+  $('pm-mihomo-detail').addEventListener('click', openMihomoScanModal);
+  $('pm-scan-modal-close').addEventListener('click', () => { $('pm-scan-modal').hidden = true; });
+  $('pm-scan-modal').addEventListener('click', (e) => {
+    if (e.target === $('pm-scan-modal')) $('pm-scan-modal').hidden = true;
   });
 
   $('dsh-refresh').addEventListener('click', () => dshAction('deepseek.refresh'));
@@ -3044,6 +3176,15 @@
     host.on('accounts.changed', receiveAgy);
     host.on('codex.changed', receiveCodex);
     host.on('deepseek.changed', receiveDsh);
+    host.on('proxyMonitor.progress', (p) => {
+      const badge = $('pm-mihomo-badge');
+      const scanBtn = $('pm-mihomo-scan');
+      if (p?.total) {
+        const prefix = p.phase === 'retry' ? '复测' : (p.phase === 'quick' ? '快测' : '扫描');
+        if (badge) badge.textContent = `${prefix} ${p.done}/${p.total}`;
+        if (scanBtn && p.phase !== 'quick') scanBtn.textContent = `${p.done}/${p.total}`;
+      }
+    });
     if (activeTab === 'proxy') void pmRefresh();
     await Promise.all([
       host.request('accounts.read').then(receiveAgy).catch(() => {

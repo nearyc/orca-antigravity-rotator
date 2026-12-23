@@ -77,6 +77,7 @@ export function rankAccounts(
     fiveHourLow = FIVE_HOUR_LOW,
     weeklyLow = WEEKLY_LOW,
     excludedKeys,
+    unhealthyProxyKeys,
     extractWindows = extractGeminiWindows,
     activeMaxAge = ACTIVE_MAX_AGE,
     reserveMaxAge = RESERVE_MAX_AGE,
@@ -102,16 +103,26 @@ export function rankAccounts(
         (normalized && excludedKeys.has(normalized))
       ),
     );
+    const proxyUnhealthy = Boolean(
+      unhealthyProxyKeys && (
+        unhealthyProxyKeys.has(id) ||
+        (identityKey && unhealthyProxyKeys.has(identityKey)) ||
+        (normalized && unhealthyProxyKeys.has(normalized))
+      ),
+    );
     return {
       id, email, index, active, updatedAt, fiveHour, weekly, monthly, monthlyOnly,
-      valid, low, lowReason, score, switchable, excluded,
+      valid, low, lowReason, score, switchable, excluded, proxyUnhealthy,
     };
   });
   const usable = accounts.filter((account) => !account.excluded && !account.monthlyOnly && (account.active || account.switchable));
   const allLow = usable.length > 0 && usable.every((account) => account.valid && account.low);
-  const ranked = usable.filter((account) => account.valid && !account.low).sort((a, b) =>
+  const rankedAll = usable.filter((account) => account.valid && !account.low).sort((a, b) =>
+    // Prefer accounts whose bound proxy is healthy; only fall back to unhealthy-proxy accounts if none are healthy.
+    (Number(a.proxyUnhealthy) - Number(b.proxyUnhealthy)) ||
     b.score - a.score || b.fiveHour.remaining - a.fiveHour.remaining ||
     (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const ranked = rankedAll;
   let nextRecovery = null;
   for (const account of usable) {
     if (!account.low && account.valid) continue;

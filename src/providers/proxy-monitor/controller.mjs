@@ -1,19 +1,23 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, openSync, readFileSync, readSync, closeSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { DEFAULT_AGY_PROXY_URL, getAgyShimStatus, probeProxyExit } from '../antigravity/proxy-pool.mjs';
 import {
   applyMihomoListeners,
   formatShortNodeLabel,
   pickRecommendedAssignments,
+  probeCurrentMihomoListeners as defaultProbeCurrentListeners,
   readMihomoState,
   scanMihomoNodes as defaultScanMihomoNodes,
 } from './mihomo-nodes.mjs';
 
 const execFileAsync = promisify(execFile);
 const SETTINGS_KEY = 'proxy-monitor-settings';
+const CACHE_KEY = 'proxy-monitor-cache-v1';
 
 export const DEFAULT_PROXY_MONITOR_SETTINGS = {
+  mihomoDir: 'C:\\NeeProject\\magpieSource\\mihomo',
   dashboardUrl: 'http://127.0.0.1:19099/',
   dashboardScript: 'C:\\NeeProject\\magpieSource\\mihomo\\dashboard.mjs',
   mihomoStartScript: 'C:\\NeeProject\\magpieSource\\mihomo\\start.ps1',
@@ -21,19 +25,28 @@ export const DEFAULT_PROXY_MONITOR_SETTINGS = {
   proxyBridgeProfile: 'C:\\NeeProject\\magpieSource\\mihomo\\proxybridge\\skydive-jp.pbprofile',
   proxyBridgeTask: 'ProxyBridge-Skydive-JP',
   proxyBridgeLog: 'C:\\NeeProject\\magpieSource\\mihomo\\proxybridge\\proxybridge.log',
+  autoHealEnabled: false,
+  autoHealIntervalHours: 6,
 };
 
 function sanitizeSettings(input, fallback = DEFAULT_PROXY_MONITOR_SETTINGS) {
   const s = (v, fb) => (typeof v === 'string' ? v.trim() : fb);
   const url = s(input?.dashboardUrl, fallback.dashboardUrl) || DEFAULT_PROXY_MONITOR_SETTINGS.dashboardUrl;
+  const mihomoDir = s(input?.mihomoDir, fallback.mihomoDir || '');
+  const derive = (explicit, relParts) => (explicit || (mihomoDir ? join(mihomoDir, ...relParts) : ''));
+  const rawHours = Number(input?.autoHealIntervalHours ?? fallback.autoHealIntervalHours ?? 6);
+  const autoHealIntervalHours = Number.isFinite(rawHours) ? Math.max(1, Math.min(48, Math.round(rawHours))) : 6;
   return {
+    mihomoDir,
     dashboardUrl: /^https?:\/\//i.test(url) ? url : DEFAULT_PROXY_MONITOR_SETTINGS.dashboardUrl,
-    dashboardScript: s(input?.dashboardScript, fallback.dashboardScript),
-    mihomoStartScript: s(input?.mihomoStartScript, fallback.mihomoStartScript),
-    mihomoUpdateScript: s(input?.mihomoUpdateScript, fallback.mihomoUpdateScript),
-    proxyBridgeProfile: s(input?.proxyBridgeProfile, fallback.proxyBridgeProfile),
+    dashboardScript: derive(s(input?.dashboardScript, fallback.dashboardScript), ['dashboard.mjs']),
+    mihomoStartScript: derive(s(input?.mihomoStartScript, fallback.mihomoStartScript), ['start.ps1']),
+    mihomoUpdateScript: derive(s(input?.mihomoUpdateScript, fallback.mihomoUpdateScript), ['update-sub.ps1']),
+    proxyBridgeProfile: derive(s(input?.proxyBridgeProfile, fallback.proxyBridgeProfile), ['proxybridge', 'skydive-jp.pbprofile']),
     proxyBridgeTask: s(input?.proxyBridgeTask, fallback.proxyBridgeTask),
-    proxyBridgeLog: s(input?.proxyBridgeLog, fallback.proxyBridgeLog),
+    proxyBridgeLog: derive(s(input?.proxyBridgeLog, fallback.proxyBridgeLog), ['proxybridge', 'proxybridge.log']),
+    autoHealEnabled: Boolean(input?.autoHealEnabled ?? fallback.autoHealEnabled ?? false),
+    autoHealIntervalHours,
   };
 }
 
@@ -147,20 +160,64 @@ export function createProxyMonitorController(orca, {
   readShim = getAgyShimStatus,
   readMihomo = readMihomoState,
   scanMihomo = defaultScanMihomoNodes,
+  probeListeners = defaultProbeCurrentListeners,
   applyMihomo = applyMihomoListeners,
+  schedule = setInterval,
+  cancel = clearInterval,
+  notify = (title, body) => { try { orca?.notifications?.show?.({ title, body }); } catch { /* ignore */ } },
 } = {}) {
   let settings = { ...DEFAULT_PROXY_MONITOR_SETTINGS };
   let lastMessage = null;
   let lastMihomoScan = null;
+  let proxyProbes = {};
+  let scanProgress = null;
   let mihomoScanning = false;
+  let autoHealTimer = null;
   let disposed = false;
 
+  function persistCache() {
+    return Promise.resolve()
+      .then(() => orca.storage.set(CACHE_KEY, { proxyProbes, lastMihomoScan }))
+      .catch(() => {});
+  }
+
+  function pushProbesToAntigravity() {
+    try { antigravity?.setProxyProbes?.(proxyProbes); } catch { /* ignore */ }
+  }
+
+  function syncAutoHealTimer() {
+    if (autoHealTimer) {
+      cancel(autoHealTimer);
+      autoHealTimer = null;
+    }
+    if (disposed || !settings.autoHealEnabled) return;
+    const intervalMs = Math.max(60_000, settings.autoHealIntervalHours * 3600_000);
+    autoHealTimer = schedule(() => {
+      if (disposed || mihomoScanning) return;
+      void runAutoHealCheck();
+    }, intervalMs);
+    autoHealTimer?.unref?.();
+  }
+
   const ready = Promise.resolve()
-    .then(() => orca.storage.get(SETTINGS_KEY))
-    .then((saved) => {
+    .then(async () => {
+      const [saved, cached] = await Promise.all([
+        orca.storage.get(SETTINGS_KEY).catch(() => null),
+        orca.storage.get(CACHE_KEY).catch(() => null),
+      ]);
       if (saved && typeof saved === 'object') {
         settings = sanitizeSettings(saved, DEFAULT_PROXY_MONITOR_SETTINGS);
       }
+      if (cached && typeof cached === 'object') {
+        if (cached.proxyProbes && typeof cached.proxyProbes === 'object' && !Array.isArray(cached.proxyProbes)) {
+          proxyProbes = { ...cached.proxyProbes };
+          pushProbesToAntigravity();
+        }
+        if (cached.lastMihomoScan && typeof cached.lastMihomoScan === 'object') {
+          lastMihomoScan = cached.lastMihomoScan;
+        }
+      }
+      syncAutoHealTimer();
     })
     .catch(() => {});
 
@@ -202,6 +259,7 @@ export function createProxyMonitorController(orca, {
       proxyPool: poolCfg.proxyPool || [],
       defaultProxyUrl: poolCfg.defaultProxyUrl ?? '',
       proxyHealth: health || {},
+      proxyProbes: { ...proxyProbes },
       shim: readShim(),
       mihomo: {
         available: Boolean(mihomoState?.available),
@@ -209,9 +267,11 @@ export function createProxyMonitorController(orca, {
         configPath: mihomoState?.paths?.configPath || '',
         controllerUrl: mihomoState?.controllerUrl || '',
         scanning: mihomoScanning,
+        scanProgress,
         listeners: (mihomoState?.listeners || []).map((l) => ({
           ...l,
           scan: scanByName.get(l.proxy) || null,
+          probe: proxyProbes[`http://127.0.0.1:${l.port}`] || null,
         })),
         candidates: mihomoState?.candidates || [],
         lastScan: lastMihomoScan,
@@ -320,10 +380,113 @@ export function createProxyMonitorController(orca, {
   async function probePoolProxy(url) {
     await ready;
     const result = await probeExit(url);
+    if (url && result) {
+      proxyProbes = { ...proxyProbes, [String(url).trim()]: { ...result, checkedAt: result.checkedAt ?? Date.now() } };
+      pushProbesToAntigravity();
+      void persistCache();
+    }
     if (antigravity?.refreshProxyHealth) {
       await antigravity.refreshProxyHealth(true).catch(() => {});
     }
     return { success: result.ok, result, state: await buildSnapshot() };
+  }
+
+  async function runProbeMihomoListeners() {
+    await ready;
+    if (disposed) return { success: false, reason: '插件已停止。' };
+    if (mihomoScanning) {
+      lastMessage = { tone: 'warn', text: '正在检测中，请稍候…' };
+      return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
+    }
+    mihomoScanning = true;
+    scanProgress = { done: 0, total: 0, current: '', phase: 'quick' };
+    try {
+      const res = await probeListeners({
+        settings,
+        probeExit,
+        onProgress: (p) => {
+          scanProgress = { ...p, phase: 'quick' };
+          try { orca?.panels?.post?.('proxyMonitor.progress', scanProgress); } catch { /* ignore */ }
+        },
+      });
+      if (!res?.success) {
+        lastMessage = { tone: 'warn', text: res?.reason || '快速检测失败。' };
+        return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
+      }
+      const nextProbes = { ...proxyProbes };
+      const byName = new Map((lastMihomoScan?.results || []).map((r) => [r.name, r]));
+      for (const r of res.results || []) {
+        nextProbes[r.url] = { ...r.probe, checkedAt: r.checkedAt ?? Date.now() };
+        byName.set(r.name, {
+          name: r.name,
+          status: r.status,
+          ip: r.ip,
+          country: r.country,
+          googleCountry: r.googleCountry,
+          googleSearchStatus: r.googleSearchStatus,
+          googleSupported: r.googleSupported,
+          googleFlaggedReason: r.googleFlaggedReason,
+          latencyMs: r.latencyMs,
+          error: r.error,
+          checkedAt: r.checkedAt,
+        });
+      }
+      proxyProbes = nextProbes;
+      if (lastMihomoScan) {
+        const results = Array.from(byName.values());
+        lastMihomoScan = {
+          ...lastMihomoScan,
+          results,
+          summary: {
+            total: results.length,
+            ok: results.filter((r) => r.status === 'ok').length,
+            blocked: results.filter((r) => r.status === 'blocked').length,
+            unknown: results.filter((r) => r.status === 'unknown').length,
+            dead: results.filter((r) => r.status === 'dead').length,
+            uniqueCleanIps: new Set(results.filter((r) => r.status === 'ok' && r.ip).map((r) => r.ip)).size,
+          },
+        };
+      }
+      pushProbesToAntigravity();
+      void persistCache();
+      const s = res.summary || {};
+      lastMessage = {
+        tone: (s.blocked || 0) === 0 && (s.dead || 0) === 0 ? 'good' : 'warn',
+        text: `快测完成：${s.ok || 0} 正常、${s.blocked || 0} 送中、${s.dead || 0} 超时。`,
+      };
+      return { success: true, result: res, state: await buildSnapshot() };
+    } finally {
+      mihomoScanning = false;
+      scanProgress = null;
+    }
+  }
+
+  async function runAutoHealCheck() {
+    await ready;
+    if (disposed || mihomoScanning) return { success: false, skipped: true };
+    const quick = await runProbeMihomoListeners();
+    if (!quick?.success) return quick;
+    const badListeners = (quick.result?.results || []).filter((r) => r.status === 'blocked' || r.status === 'dead');
+    if (badListeners.length === 0) return { success: true, healed: false, badCount: 0 };
+
+    const scanRes = await runMihomoScan({ includeHk: false });
+    if (!scanRes?.success) {
+      notify('Mihomo 巡检异常', `发现 ${badListeners.length} 个端口异常，但扫描新节点失败。`);
+      return scanRes;
+    }
+    const current = readMihomo(settings);
+    const recommended = pickRecommendedAssignments(scanRes.scan.results, current?.listeners || [], { preferUniqueIp: true });
+    const badPorts = new Set(badListeners.map((b) => Number(b.port)));
+    const targetAssignments = recommended.filter((a) => badPorts.has(Number(a.port)));
+    if (targetAssignments.length === 0) {
+      notify('Mihomo 巡检告警', `端口 ${Array.from(badPorts).join(', ')} 异常，暂无干净替代节点。`);
+      return { success: false, healed: false, badCount: badListeners.length };
+    }
+    const applied = await applyMihomoNodes({ assignments: targetAssignments, syncPoolLabels: true });
+    if (applied?.success) {
+      notify('Mihomo 已自动换节点', `已将异常端口 ${targetAssignments.map((a) => a.port).join(', ')} 切换为干净节点（7892 未改动）。`);
+    }
+    return applied;
   }
 
   async function syncPoolLabelsFromListeners(listeners) {
@@ -359,17 +522,43 @@ export function createProxyMonitorController(orca, {
       return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
     }
     mihomoScanning = true;
+    scanProgress = { done: 0, total: 0, current: '', phase: 'scan' };
     try {
       const res = await scanMihomo({
         settings,
         includeHk: Boolean(input?.includeHk),
         probeExit,
+        onProgress: (p) => {
+          scanProgress = p;
+          try { orca?.panels?.post?.('proxyMonitor.progress', p); } catch { /* ignore */ }
+        },
       });
       if (!res?.success) {
         lastMessage = { tone: 'warn', text: res?.reason || 'Mihomo 节点检测失败。' };
         return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
       }
       lastMihomoScan = res;
+      const nextProbes = { ...proxyProbes };
+      for (const l of res.listeners || []) {
+        if (l.scan) {
+          nextProbes[`http://127.0.0.1:${l.port}`] = {
+            ok: l.scan.status !== 'dead',
+            url: `http://127.0.0.1:${l.port}`,
+            ip: l.scan.ip,
+            country: l.scan.country,
+            googleCountry: l.scan.googleCountry,
+            googleSearchStatus: l.scan.googleSearchStatus,
+            googleSupported: l.scan.googleSupported,
+            googleFlaggedReason: l.scan.googleFlaggedReason,
+            latencyMs: l.scan.latencyMs,
+            error: l.scan.error,
+            checkedAt: l.scan.checkedAt ?? res.scannedAt,
+          };
+        }
+      }
+      proxyProbes = nextProbes;
+      pushProbesToAntigravity();
+      void persistCache();
       const s = res.summary || {};
       lastMessage = {
         tone: (s.ok || 0) > 0 ? 'good' : 'warn',
@@ -378,6 +567,7 @@ export function createProxyMonitorController(orca, {
       return { success: true, scan: res, state: await buildSnapshot() };
     } finally {
       mihomoScanning = false;
+      scanProgress = null;
     }
   }
 
@@ -394,6 +584,30 @@ export function createProxyMonitorController(orca, {
       lastMessage = { tone: 'warn', text: res?.reason || '切换 Mihomo 节点失败。' };
       return { success: false, reason: lastMessage.text, state: await buildSnapshot() };
     }
+    if (lastMihomoScan?.results?.length) {
+      const byName = new Map(lastMihomoScan.results.map((r) => [r.name, r]));
+      const nextProbes = { ...proxyProbes };
+      for (const a of assignments) {
+        const sc = byName.get(a.proxy);
+        if (!sc) continue;
+        nextProbes[`http://127.0.0.1:${a.port}`] = {
+          ok: sc.status !== 'dead',
+          url: `http://127.0.0.1:${a.port}`,
+          ip: sc.ip,
+          country: sc.country,
+          googleCountry: sc.googleCountry,
+          googleSearchStatus: sc.googleSearchStatus,
+          googleSupported: sc.googleSupported,
+          googleFlaggedReason: sc.googleFlaggedReason,
+          latencyMs: sc.latencyMs,
+          error: sc.error,
+          checkedAt: sc.checkedAt ?? lastMihomoScan.scannedAt,
+        };
+      }
+      proxyProbes = nextProbes;
+      pushProbesToAntigravity();
+      void persistCache();
+    }
     if (input?.syncPoolLabels !== false) {
       await syncPoolLabelsFromListeners(res.listeners);
     }
@@ -402,7 +616,7 @@ export function createProxyMonitorController(orca, {
     }
     lastMessage = {
       tone: 'good',
-      text: `已更新 Mihomo 端口 ${res.updatedPorts.join(', ')}${res.reloadNote || ''}，默认 TNTCloud 7892 未改动。`,
+      text: `已更新 Mihomo 端口 ${res.updatedPorts.join(', ')}${res.reloadNote || ''}（新启动的 agy 会话立即生效，7892 未改动）。`,
     };
     return { success: true, result: res, state: await buildSnapshot() };
   }
@@ -437,6 +651,7 @@ export function createProxyMonitorController(orca, {
     try {
       await orca.storage.set(SETTINGS_KEY, next);
       settings = next;
+      syncAutoHealTimer();
       lastMessage = { tone: 'good', text: '已保存监控路径配置。' };
       return { success: true, state: await buildSnapshot() };
     } catch {
@@ -499,6 +714,9 @@ export function createProxyMonitorController(orca, {
     }
     try {
       await execProc('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], { timeout: 30_000, windowsHide: true });
+      if (antigravity?.refreshProxyHealth) {
+        await antigravity.refreshProxyHealth(true).catch(() => {});
+      }
       lastMessage = { tone: 'good', text: okText };
       return { success: true, state: await buildSnapshot() };
     } catch (err) {
@@ -531,17 +749,22 @@ export function createProxyMonitorController(orca, {
     saveSettings,
     saveProxyPool,
     probePoolProxy,
+    probeMihomoListeners: runProbeMihomoListeners,
     scanMihomoNodes: runMihomoScan,
     applyMihomoNodes,
     autoAssignMihomoNodes,
+    runAutoHealCheck,
     startAndOpen,
     openOnly,
     stopDashboard,
     setProxyBridgeTarget,
     controlProxyBridge,
     readProxyBridgeLog,
-    startMihomo: async () => { await ready; return runPsScript(settings.mihomoStartScript, '已执行 Mihomo 启动脚本。'); },
-    updateMihomo: async () => { await ready; return runPsScript(settings.mihomoUpdateScript, '已执行订阅更新与热重载脚本。'); },
-    dispose() { disposed = true; },
+    startMihomo: async () => { await ready; return runPsScript(settings.mihomoStartScript, '已执行 Mihomo 启动脚本并刷新端口状态。'); },
+    updateMihomo: async () => { await ready; return runPsScript(settings.mihomoUpdateScript, '已执行订阅更新与热重载并刷新状态。'); },
+    dispose() {
+      disposed = true;
+      if (autoHealTimer) { cancel(autoHealTimer); autoHealTimer = null; }
+    },
   };
 }
