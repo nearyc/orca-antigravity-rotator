@@ -43,6 +43,50 @@ export function defaultDshProfilesDir(env = process.env, homeDir = os.homedir())
 
 const winEnvCache = new Map();
 
+function splitTopLevelCommas(text) {
+  const parts = [];
+  let quote = null;
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"') {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '{' || ch === '[') {
+      depth += 1;
+    } else if (ch === '}' || ch === ']') {
+      depth = Math.max(0, depth - 1);
+    } else if (ch === ',' && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+function parseFlowMapping(raw, refs) {
+  const inner = raw.trim().replace(/^\{/, '').replace(/\}$/, '').trim();
+  if (!inner) return;
+  for (const part of splitTopLevelCommas(inner)) {
+    const item = part.trim();
+    if (!item) continue;
+    const kv = splitKeyValue(item);
+    if (kv && kv.hasValue) {
+      const val = parseYamlScalar(kv.rest);
+      if (typeof val === 'string' && val.trim()) refs[kv.key] = val.trim();
+    }
+  }
+}
+
 export async function readDshCredentialRefs(profilesDir) {
   const credPath = path.resolve(profilesDir, '..', '.credentials.yaml');
   const raw = await fs.readFile(credPath, 'utf8').catch(() => null);
@@ -50,14 +94,35 @@ export async function readDshCredentialRefs(profilesDir) {
   const refs = {};
   let inRefs = false;
   let refsIndent = -1;
-  for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const indent = line.length - line.trimStart().length;
+  let flowBuf = null;
+  for (const rawLine of raw.replace(/\r\n/g, '\n').split('\n')) {
+    const cleaned = stripInlineComment(rawLine);
+    const trimmed = cleaned.trim();
+    if (!trimmed) continue;
+    if (flowBuf !== null) {
+      flowBuf += ` ${trimmed}`;
+      if (trimmed.includes('}')) {
+        parseFlowMapping(flowBuf, refs);
+        flowBuf = null;
+        break;
+      }
+      continue;
+    }
+    const indent = cleaned.length - cleaned.trimStart().length;
     if (!inRefs) {
-      if (/^refs\s*:\s*$/.test(trimmed)) {
-        inRefs = true;
-        refsIndent = indent;
+      const match = trimmed.match(/^refs\s*:(.*)$/);
+      if (match) {
+        const rest = match[1].trim();
+        if (!rest) {
+          inRefs = true;
+          refsIndent = indent;
+        } else if (rest.startsWith('{')) {
+          if (rest.includes('}')) {
+            parseFlowMapping(rest, refs);
+            break;
+          }
+          flowBuf = rest;
+        }
       }
       continue;
     }
@@ -69,6 +134,22 @@ export async function readDshCredentialRefs(profilesDir) {
     }
   }
   return refs;
+}
+
+export async function readDshDotEnv(profilesDir) {
+  const envPath = path.resolve(profilesDir, '..', '.env');
+  const raw = await fs.readFile(envPath, 'utf8').catch(() => null);
+  if (!raw) return {};
+  const out = {};
+  for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const match = trimmed.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!match) continue;
+    const val = parseYamlScalar(stripInlineComment(match[2]));
+    if (typeof val === 'string' && val.trim()) out[match[1]] = val.trim();
+  }
+  return out;
 }
 
 async function readWindowsRegistryEnv(keyName) {
@@ -102,6 +183,7 @@ export async function resolveDshApiKey({
   apiKeyEnv,
   env = process.env,
   credRefs = null,
+  dotEnv = null,
   allowRegistryLookup = env === process.env,
 } = {}) {
   const keyName = String(apiKeyEnv ?? '').trim();
@@ -111,6 +193,9 @@ export async function resolveDshApiKey({
   const refs = credRefs ?? (await readDshCredentialRefs(profilesDir));
   const fromCreds = String(refs?.[keyName] ?? '').trim();
   if (fromCreds) return { present: true, value: fromCreds, source: 'credentials.yaml' };
+  const fileEnv = dotEnv ?? (await readDshDotEnv(profilesDir));
+  const fromDotEnv = String(fileEnv?.[keyName] ?? '').trim();
+  if (fromDotEnv) return { present: true, value: fromDotEnv, source: 'dotenv' };
   if (allowRegistryLookup) {
     const fromReg = await readWindowsRegistryEnv(keyName);
     if (fromReg) return { present: true, value: fromReg, source: 'windows-env' };
@@ -461,6 +546,19 @@ function isPatchInScope(id, scopes) {
   return scopes.otherPatches;
 }
 
+function collectInsertItems(entries) {
+  const map = new Map();
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || !Array.isArray(entry.insert)) continue;
+    for (const item of entry.insert) {
+      if (item && typeof item === 'object' && item.id) {
+        map.set(item.id, cloneJson(item));
+      }
+    }
+  }
+  return map;
+}
+
 export function mergeCordisPatchEntries(sourceEntries, targetEntries, scopesInput = DEFAULT_SYNC_SCOPES) {
   const scopes = normalizeSyncScopes(scopesInput);
   const targetIds = new Set(targetEntries.map((e) => e?.id).filter(Boolean));
@@ -470,12 +568,14 @@ export function mergeCordisPatchEntries(sourceEntries, targetEntries, scopesInpu
       sourceById.set(entry.id, cloneJson(entry));
     }
   }
+  const sourceInsertsById = scopes.otherPatches ? collectInsertItems(sourceEntries) : new Map();
   const defaultEntry = scopes.defaultModel ? sourceById.get('agent-default-model') : null;
   const defaultProvider = defaultEntry?.config?.provider;
   const defaultModel = defaultEntry?.config?.model;
 
   const result = [];
   const seenIds = new Set();
+  const seenInsertIds = new Set();
 
   for (const entry of targetEntries) {
     if (!entry || typeof entry !== 'object') continue;
@@ -483,6 +583,16 @@ export function mergeCordisPatchEntries(sourceEntries, targetEntries, scopesInpu
     if (id && sourceById.has(id)) {
       result.push(cloneJson(sourceById.get(id)));
       seenIds.add(id);
+    } else if (!id && Array.isArray(entry.insert) && scopes.otherPatches) {
+      const mergedInsert = entry.insert.map((item) => {
+        if (item && typeof item === 'object' && item.id && sourceInsertsById.has(item.id)) {
+          seenInsertIds.add(item.id);
+          return cloneJson(sourceInsertsById.get(item.id));
+        }
+        if (item && typeof item === 'object' && item.id) seenInsertIds.add(item.id);
+        return cloneJson(item);
+      });
+      result.push({ ...cloneJson(entry), insert: mergedInsert });
     } else {
       const cloned = cloneJson(entry);
       if (id === 'acp' && cloned.config && defaultProvider && defaultModel) {
@@ -499,6 +609,16 @@ export function mergeCordisPatchEntries(sourceEntries, targetEntries, scopesInpu
       if (entry.id === 'acp' && !targetIds.has('acp')) continue;
       result.push(cloneJson(entry));
       seenIds.add(entry.id);
+    } else if (entry && typeof entry === 'object' && !entry.id && Array.isArray(entry.insert) && scopes.otherPatches) {
+      const missing = entry.insert
+        .filter((item) => item && typeof item === 'object' && item.id && !seenInsertIds.has(item.id))
+        .map((item) => {
+          seenInsertIds.add(item.id);
+          return cloneJson(item);
+        });
+      if (missing.length > 0) {
+        result.push({ ...cloneJson(entry), insert: missing });
+      }
     }
   }
 
@@ -546,6 +666,11 @@ function computePatchDiff(targetEntries, mergedEntries) {
   for (const entry of mergedEntries) {
     if (!entry?.id || entry.id === 'llm-pi-ai' || entry.id === 'agent-default-model') continue;
     if (!deepEqual(oldById.get(entry.id), entry)) changedPatchIds.push(entry.id);
+  }
+  const oldInserts = collectInsertItems(targetEntries);
+  const newInserts = collectInsertItems(mergedEntries);
+  for (const [id, item] of newInserts.entries()) {
+    if (!deepEqual(oldInserts.get(id), item)) changedPatchIds.push(id);
   }
 
   return {
@@ -910,6 +1035,7 @@ export async function readDshProfileSnapshot({
 
   const rawProviders = piAiEntry?.config?.providers ?? {};
   const credRefs = await readDshCredentialRefs(profilesDir);
+  const dotEnv = await readDshDotEnv(profilesDir);
   const providers = [];
   let enabledCount = 0;
   let totalCount = 0;
@@ -947,7 +1073,7 @@ export async function readDshProfileSnapshot({
 
     const apiKeyEnv = cfg?.apiKeyEnv ?? '';
     const resolvedKey = apiKeyEnv
-      ? await resolveDshApiKey({ profilesDir, apiKeyEnv, env, credRefs })
+      ? await resolveDshApiKey({ profilesDir, apiKeyEnv, env, credRefs, dotEnv })
       : { present: false, source: null };
     providers.push({
       id: providerId,

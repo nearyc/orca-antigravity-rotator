@@ -413,3 +413,64 @@ test('DeepSeek resolves API keys from ~/.dsh/.credentials.yaml refs', async () =
     await fs.rm(outer, { recursive: true, force: true });
   }
 });
+
+test('DeepSeek resolves flow-style refs in .credentials.yaml and ~/.dsh/.env', async () => {
+  const outer = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-cred-flow-test-'));
+  const profilesDir = path.join(outer, 'profiles');
+  await fs.mkdir(path.join(profilesDir, 'web'), { recursive: true });
+  await fs.writeFile(path.join(profilesDir, 'web', 'cordis.patch.yml'), SAMPLE_WEB_PATCH, 'utf8');
+  await fs.writeFile(
+    path.join(outer, '.credentials.yaml'),
+    'version: 1\nrefs: {Q1_3_API_KEY: sk-flow-creds, OTHER: foo}\nrecords:\n  foo: bar\n',
+    'utf8',
+  );
+  await fs.writeFile(
+    path.join(outer, '.env'),
+    'ANTHROPIC_API_KEY="sk-from-dotenv"\n',
+    'utf8',
+  );
+  try {
+    const snap = await readDshProfileSnapshot({ profilesDir, env: {} });
+    const q13 = snap.providers.find((p) => p.id === 'q1-3');
+    const q1 = snap.providers.find((p) => p.id === 'q1');
+    assert.equal(q13.apiKeyPresent, true);
+    assert.equal(q13.apiKeySource, 'credentials.yaml');
+    assert.equal(q1.apiKeyPresent, true);
+    assert.equal(q1.apiKeySource, 'dotenv');
+  } finally {
+    await fs.rm(outer, { recursive: true, force: true });
+  }
+});
+
+test('executeDshSync syncs insert patch entries by id while preserving target-only inserts', async () => {
+  const root = await createTempProfiles();
+  try {
+    const srcPatch = `${SAMPLE_WEB_PATCH}- insert:\n    - id: magpie-mcp-gemini-web\n      name: "@deepseek-ai/dsh-mcp-client"\n      config:\n        serverName: gemini-web\n        headers:\n          Authorization: Bearer secret-token\n        toolCallTimeoutMs: 180000\n`;
+    const acpPatch = `${SAMPLE_ACP_PATCH}- insert:\n    - id: orca-dispatch-counts\n      name: counts.mjs\n- insert:\n    - id: magpie-mcp-gemini-web\n      name: "@deepseek-ai/dsh-mcp-client"\n      config:\n        serverName: gemini-web\n        headers:\n          Authorization: Bearer\n`;
+    await fs.writeFile(path.join(root, 'web', 'cordis.patch.yml'), srcPatch, 'utf8');
+    await fs.writeFile(path.join(root, 'acp', 'cordis.patch.yml'), acpPatch, 'utf8');
+
+    const planBefore = await planDshSync({ profilesDir: root });
+    const acpPlan = planBefore.targets.find((t) => t.name === 'acp');
+    assert.equal(acpPlan.patchChanged, true);
+    assert.ok(acpPlan.diff.changedPatchIds.includes('magpie-mcp-gemini-web'));
+
+    await executeDshSync({ profilesDir: root, installDeps: false });
+
+    const acpAfter = parseCordisPatchYaml(await fs.readFile(path.join(root, 'acp', 'cordis.patch.yml'), 'utf8'));
+    const inserts = acpAfter.entries.flatMap((e) => (Array.isArray(e?.insert) ? e.insert : []));
+    assert.ok(inserts.some((item) => item.id === 'orca-dispatch-counts'));
+    const mcp = inserts.find((item) => item.id === 'magpie-mcp-gemini-web');
+    assert.equal(mcp?.config?.headers?.Authorization, 'Bearer secret-token');
+    assert.equal(mcp?.config?.toolCallTimeoutMs, 180000);
+
+    const desktopAfter = parseCordisPatchYaml(await fs.readFile(path.join(root, 'desktop', 'cordis.patch.yml'), 'utf8'));
+    const desktopInserts = desktopAfter.entries.flatMap((e) => (Array.isArray(e?.insert) ? e.insert : []));
+    assert.equal(desktopInserts.find((item) => item.id === 'magpie-mcp-gemini-web')?.config?.toolCallTimeoutMs, 180000);
+
+    const planAfter = await planDshSync({ profilesDir: root });
+    assert.ok(planAfter.targets.every((t) => t.inSync));
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

@@ -2289,12 +2289,14 @@
         const kb = node('span', p.apiKeyPresent ? `${p.apiKeyEnv} ✓` : `缺 ${p.apiKeyEnv}`, `badge ${p.apiKeyPresent ? 'good' : 'warn'}`);
         const srcText = p.apiKeySource === 'credentials.yaml'
           ? '~/.dsh/.credentials.yaml'
-          : p.apiKeySource === 'windows-env'
-            ? 'Windows 用户环境变量'
-            : '进程环境变量';
+          : p.apiKeySource === 'dotenv'
+            ? '~/.dsh/.env'
+            : p.apiKeySource === 'windows-env'
+              ? 'Windows 用户环境变量'
+              : '进程环境变量';
         kb.title = p.apiKeyPresent
           ? `已就绪（来源：${srcText}）`
-          : `在环境变量及 ~/.dsh/.credentials.yaml 中均未找到 ${p.apiKeyEnv}`;
+          : `在环境变量、~/.dsh/.credentials.yaml 及 ~/.dsh/.env 中均未找到 ${p.apiKeyEnv}`;
         left.append(kb);
       }
       const right = node('div', null, 'account-actions');
