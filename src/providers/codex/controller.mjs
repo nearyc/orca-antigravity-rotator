@@ -98,8 +98,8 @@ export function createCodexController(orca, {
   redeemResetCredit = consumeCodexResetCredit,
   resolveAccountHome = resolveCodexAccountHome,
   sseRelay = null,
-  previewSyncFromCockpit = () => previewCodexCockpitSync({ env }),
-  runSyncFromCockpit = () => executeCodexCockpitSync({ env }),
+  previewSyncFromCockpit = (opts) => previewCodexCockpitSync({ env, ...opts }),
+  runSyncFromCockpit = (opts) => executeCodexCockpitSync({ env, ...opts }),
 } = {}) {
   const relay = sseRelay ?? createCodexSseRelay({ log: (msg) => orca.log(msg) });
   let prefs = {
@@ -1643,11 +1643,27 @@ export function createCodexController(orca, {
     });
   }
 
+  function buildSyncFilter() {
+    const excludedKeys = new Set(prefs.excludedKeys);
+    const expiredKeys = new Set();
+    if (raw) {
+      const ranked = rankAccounts(raw, now(), rankingOptions());
+      for (const acc of ranked.accounts) {
+        if (!acc.valid && !acc.monthlyOnly) {
+          if (acc.id) expiredKeys.add(String(acc.id).toLowerCase());
+          const mail = normalizedEmail(acc.email);
+          if (mail) expiredKeys.add(mail);
+        }
+      }
+    }
+    return { excludedKeys, expiredKeys };
+  }
+
   async function previewCockpitSync() {
     await ready;
     if (operation || saving || switching || disposed) return refusal('正在读取或切换 Codex 账号，请稍后再试。');
     try {
-      const plan = await previewSyncFromCockpit();
+      const plan = await previewSyncFromCockpit(buildSyncFilter());
       const formatList = (items) => items.map((item, i) => maskableLabel(prefs.masked, item?.email, `账号 ${i + 1}`));
       return {
         success: true,
@@ -1656,6 +1672,8 @@ export function createCodexController(orca, {
         orcaCount: plan.orcaCount,
         toAdd: formatList(plan.toAdd),
         toRemove: formatList(plan.toRemove),
+        ignoredExcludedCount: plan.ignoredExcludedCount ?? 0,
+        ignoredExpiredCount: plan.ignoredExpiredCount ?? 0,
         alreadySynced: plan.alreadySynced,
       };
     } catch (err) {
@@ -1671,7 +1689,7 @@ export function createCodexController(orca, {
       switching = true;
       publish();
       try {
-        const res = await runSyncFromCockpit();
+        const res = await runSyncFromCockpit(buildSyncFilter());
         await readAccounts(true, false);
         const summary = `已从 Cockpit 同步 Codex 账号至 Orca：新增 ${res.added} 个，移除 ${res.removed} 个。`;
         lastSwitchNotice = { id: ++noticeSeq, text: res.errors.length ? `${summary}（部分失败：${res.errors[0]}）` : summary };

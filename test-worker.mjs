@@ -884,6 +884,11 @@ test('switchNext switches to alternative candidate even when current has highest
   assert.equal(initial.nextId, 'b');
   assert.equal(initial.poolSummary.eligibleCount, 3);
   assert.equal(initial.poolSummary.usableCount, 3);
+  assert.equal(initial.poolSummary.validCount, 3);
+  const expected5hAll = initial.accounts.reduce((s, a) => s + a.fiveHour.remaining, 0);
+  const expectedWAll = initial.accounts.reduce((s, a) => s + a.weekly.remaining, 0);
+  assert.equal(initial.poolSummary.fiveHourTotal, Math.round(expected5hAll));
+  assert.equal(initial.poolSummary.weeklyTotal, Math.round(expectedWAll));
 
   // Skip 'b' from rotation -> nextId falls back to 'c', eligibleCount becomes 2, explicit select still works.
   const skipped = await h.handlers.get('accounts.toggleSkip')({ id: 'b' });
@@ -891,7 +896,11 @@ test('switchNext switches to alternative candidate even when current has highest
   const afterSkip = await h.handlers.get('accounts.read')();
   assert.equal(afterSkip.nextId, 'c');
   assert.equal(afterSkip.poolSummary.eligibleCount, 2);
-  assert.equal(afterSkip.accounts.find((x) => x.id === 'b').excluded, true);
+  assert.equal(afterSkip.poolSummary.validCount, 2);
+  const accB = afterSkip.accounts.find((x) => x.id === 'b');
+  assert.equal(accB.excluded, true);
+  assert.equal(afterSkip.poolSummary.fiveHourTotal, Math.round(expected5hAll - accB.fiveHour.remaining));
+  assert.equal(afterSkip.poolSummary.weeklyTotal, Math.round(expectedWAll - accB.weekly.remaining));
 
   // switchNext picks 'c' (non-skipped alternative) despite 'a' having the highest score.
   const nextRes = await h.handlers.get('accounts.switchNext')();

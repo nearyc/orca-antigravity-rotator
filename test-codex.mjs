@@ -1289,6 +1289,36 @@ test('Cockpit-to-Orca sync: decrypts Cockpit Codex accounts, mirrors adds/remove
 
   const emptyCodexPlan = planCodexCockpitSync([], { accounts: [] });
   assert.equal(emptyCodexPlan.alreadySynced, true);
+
+  // Skipped and expired Cockpit accounts are omitted from toAdd without removing existing Orca accounts.
+  const filteredAgyPlan = planAntigravityCockpitSync(
+    [
+      { id: 'cpt-a', email: 'a@example.test' },
+      { id: 'cpt-skip', email: 'skip@example.test' },
+      { id: 'cpt-exp', email: 'exp@example.test' },
+      { id: 'cpt-ok', email: 'ok@example.test' },
+    ],
+    { accounts: [{ id: 'orca-a', email: 'a@example.test' }, { id: 'orca-skip', email: 'skip@example.test' }] },
+    { excludedKeys: ['skip@example.test'], expiredKeys: ['exp@example.test'] },
+  );
+  assert.deepEqual(filteredAgyPlan.toAdd.map((x) => x.email), ['ok@example.test']);
+  assert.equal(filteredAgyPlan.toRemove.length, 0);
+  assert.equal(filteredAgyPlan.ignoredExcludedCount, 0);
+  assert.equal(filteredAgyPlan.ignoredExpiredCount, 1);
+
+  const filteredCodexPlan = planCodexCockpitSync(
+    [
+      { cockpitId: 'c1', email: 'keep@example.test', accountId: 'acc-keep' },
+      { cockpitId: 'c2', email: 'skip@example.test', accountId: 'acc-skip' },
+      { cockpitId: 'c3', email: 'exp@example.test', accountId: 'acc-exp' },
+    ],
+    { accounts: [{ id: 'o1', email: 'keep@example.test', providerAccountId: 'acc-keep' }] },
+    { excludedKeys: ['skip@example.test'], expiredKeys: ['exp@example.test'] },
+  );
+  assert.equal(filteredCodexPlan.toAdd.length, 0);
+  assert.equal(filteredCodexPlan.toRemove.length, 0);
+  assert.equal(filteredCodexPlan.ignoredExcludedCount, 1);
+  assert.equal(filteredCodexPlan.ignoredExpiredCount, 1);
 });
 
 test('Custom 5h and weekly low thresholds: default 10%/1%, clamp 1..99, persist per platform, and trigger rotation', async (t) => {

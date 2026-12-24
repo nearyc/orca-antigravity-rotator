@@ -195,15 +195,47 @@ function matchCodexAccount(cockpitAcc, orcaHostAccounts) {
   return byEmail.length === 1 ? byEmail[0] : null;
 }
 
-export function planCodexCockpitSync(cockpitAccounts, orcaState) {
+function toLowerKeySet(value) {
+  const out = new Set();
+  if (!value) return out;
+  for (const item of value) {
+    const cleaned = cleanText(item).toLowerCase();
+    if (cleaned) out.add(cleaned);
+  }
+  return out;
+}
+
+function isFilteredSyncAccount(acc, excludedKeys, expiredKeys) {
+  const candidates = [
+    cleanText(acc?.id).toLowerCase(),
+    cleanText(acc?.cockpitId).toLowerCase(),
+    cleanText(acc?.accountId).toLowerCase(),
+    normalizedEmail(acc?.email),
+  ].filter(Boolean);
+  const excluded = candidates.some((key) => excludedKeys.has(key));
+  const expired = !excluded && candidates.some((key) => expiredKeys.has(key));
+  return { excluded, expired };
+}
+
+export function planCodexCockpitSync(cockpitAccounts, orcaState, options = {}) {
+  const excludedKeys = toLowerKeySet(options?.excludedKeys);
+  const expiredKeys = toLowerKeySet(options?.expiredKeys);
   const hostAccounts = (Array.isArray(orcaState?.accounts) ? orcaState.accounts : [])
     .filter((item) => item && item.managedHomeRuntime !== 'wsl');
   const matchedOrcaIds = new Set();
   const toAdd = [];
+  let ignoredExcludedCount = 0;
+  let ignoredExpiredCount = 0;
   for (const cAcc of cockpitAccounts) {
     const match = matchCodexAccount(cAcc, hostAccounts);
-    if (match) matchedOrcaIds.add(match.id);
-    else toAdd.push(cAcc);
+    if (match) {
+      matchedOrcaIds.add(match.id);
+      continue;
+    }
+    const status = isFilteredSyncAccount(cAcc, excludedKeys, expiredKeys);
+    if (status.excluded) { ignoredExcludedCount += 1; continue; }
+    if (status.expired) { ignoredExpiredCount += 1; continue; }
+    toAdd.push(cAcc);
   }
   const toRemove = hostAccounts.filter((oAcc) => !matchedOrcaIds.has(oAcc.id));
   return {
@@ -212,6 +244,8 @@ export function planCodexCockpitSync(cockpitAccounts, orcaState) {
     orcaCount: hostAccounts.length,
     toAdd,
     toRemove,
+    ignoredExcludedCount,
+    ignoredExpiredCount,
     alreadySynced: toAdd.length === 0 && toRemove.length === 0,
   };
 }
@@ -221,11 +255,13 @@ export async function previewCodexCockpitSync({
   env = process.env,
   userDataDir = resolveOrcaUserDataDir(env, home),
   rpcCall = callOrcaRuntimeRpc,
+  excludedKeys,
+  expiredKeys,
 } = {}) {
   const cockpitAccounts = readCockpitCodexAccountsFromDisk(home, env);
   const conn = readOrcaRuntimeConnection(userDataDir);
   const listRes = await rpcCall(conn, 'accounts.list', { refreshUsage: false });
-  return planCodexCockpitSync(cockpitAccounts, listRes?.codex ?? { accounts: [] });
+  return planCodexCockpitSync(cockpitAccounts, listRes?.codex ?? { accounts: [] }, { excludedKeys, expiredKeys });
 }
 
 export async function executeCodexCockpitSync({
@@ -233,11 +269,13 @@ export async function executeCodexCockpitSync({
   env = process.env,
   userDataDir = resolveOrcaUserDataDir(env, home),
   rpcCall = callOrcaRuntimeRpc,
+  excludedKeys,
+  expiredKeys,
 } = {}) {
   const cockpitAccounts = readCockpitCodexAccountsFromDisk(home, env);
   const conn = readOrcaRuntimeConnection(userDataDir);
   const initialList = await rpcCall(conn, 'accounts.list', { refreshUsage: false });
-  const plan = planCodexCockpitSync(cockpitAccounts, initialList?.codex ?? { accounts: [] });
+  const plan = planCodexCockpitSync(cockpitAccounts, initialList?.codex ?? { accounts: [] }, { excludedKeys, expiredKeys });
   if (plan.alreadySynced) {
     return { added: 0, removed: 0, errors: [], plan };
   }
@@ -276,7 +314,9 @@ export async function executeCodexCockpitSync({
   return { added, removed, errors, plan };
 }
 
-export function planAntigravityCockpitSync(cockpitAccounts, orcaState) {
+export function planAntigravityCockpitSync(cockpitAccounts, orcaState, options = {}) {
+  const excludedKeys = toLowerKeySet(options?.excludedKeys);
+  const expiredKeys = toLowerKeySet(options?.expiredKeys);
   const orcaAccounts = Array.isArray(orcaState?.accounts) ? orcaState.accounts : [];
   const orcaByEmail = new Map();
   for (const acc of orcaAccounts) {
@@ -285,11 +325,17 @@ export function planAntigravityCockpitSync(cockpitAccounts, orcaState) {
   }
   const cockpitEmails = new Set();
   const toAdd = [];
+  let ignoredExcludedCount = 0;
+  let ignoredExpiredCount = 0;
   for (const cAcc of cockpitAccounts) {
     const email = normalizedEmail(cAcc?.email);
     if (!email) continue;
     cockpitEmails.add(email);
-    if (!orcaByEmail.has(email)) toAdd.push(cAcc);
+    if (orcaByEmail.has(email)) continue;
+    const status = isFilteredSyncAccount(cAcc, excludedKeys, expiredKeys);
+    if (status.excluded) { ignoredExcludedCount += 1; continue; }
+    if (status.expired) { ignoredExpiredCount += 1; continue; }
+    toAdd.push(cAcc);
   }
   const toRemove = orcaAccounts.filter((oAcc) => {
     const email = normalizedEmail(oAcc?.email);
@@ -301,6 +347,8 @@ export function planAntigravityCockpitSync(cockpitAccounts, orcaState) {
     orcaCount: orcaAccounts.length,
     toAdd,
     toRemove,
+    ignoredExcludedCount,
+    ignoredExpiredCount,
     alreadySynced: toAdd.length === 0 && toRemove.length === 0,
   };
 }
@@ -318,13 +366,15 @@ export async function previewAntigravityCockpitSync({
   rpcCall = callOrcaRuntimeRpc,
   cockpitDiscover = () => discoverCockpit(home, env),
   cockpitRequest = requestCockpit,
+  excludedKeys,
+  expiredKeys,
 } = {}) {
   const server = await cockpitDiscover();
   const listRes = await cockpitRequest(server, { platform: 'antigravity', operation: 'list' }, 6000);
   const cockpitAccounts = extractCockpitRoster(listRes);
   const conn = readOrcaRuntimeConnection(userDataDir);
   const orcaState = await rpcCall(conn, 'accounts.antigravityList', { runtime: 'host' });
-  return planAntigravityCockpitSync(cockpitAccounts, orcaState);
+  return planAntigravityCockpitSync(cockpitAccounts, orcaState, { excludedKeys, expiredKeys });
 }
 
 export async function executeAntigravityCockpitSync({
@@ -334,13 +384,15 @@ export async function executeAntigravityCockpitSync({
   rpcCall = callOrcaRuntimeRpc,
   cockpitDiscover = () => discoverCockpit(home, env),
   cockpitRequest = requestCockpit,
+  excludedKeys,
+  expiredKeys,
 } = {}) {
   const server = await cockpitDiscover();
   const listRes = await cockpitRequest(server, { platform: 'antigravity', operation: 'list' }, 6000);
   const cockpitAccounts = extractCockpitRoster(listRes);
   const conn = readOrcaRuntimeConnection(userDataDir);
   const initialOrca = await rpcCall(conn, 'accounts.antigravityList', { runtime: 'host' });
-  const plan = planAntigravityCockpitSync(cockpitAccounts, initialOrca);
+  const plan = planAntigravityCockpitSync(cockpitAccounts, initialOrca, { excludedKeys, expiredKeys });
   if (plan.alreadySynced) {
     return { added: 0, removed: 0, errors: [], plan };
   }

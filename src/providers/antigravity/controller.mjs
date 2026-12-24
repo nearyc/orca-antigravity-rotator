@@ -51,8 +51,8 @@ export function createAntigravityController(orca, {
   readCockpit = createCockpitSource({ now }),
   settingsPath = defaultAgySettingsPath(),
   env = process.env,
-  previewSyncFromCockpit = () => previewAntigravityCockpitSync({ env }),
-  runSyncFromCockpit = () => executeAntigravityCockpitSync({ env }),
+  previewSyncFromCockpit = (opts) => previewAntigravityCockpitSync({ env, ...opts }),
+  runSyncFromCockpit = (opts) => executeAntigravityCockpitSync({ env, ...opts }),
 } = {}) {
   let prefs = {
     auto: false,
@@ -303,6 +303,7 @@ export function createAntigravityController(orca, {
       ? accounts.filter((account) => !account.switchable).length : 0;
     const unsyncedCockpitCount = prefs.source === 'cockpit'
       ? accounts.filter((account) => {
+          if (account.excluded || !account.valid) return false;
           const rawEntry = raw?.accounts.find((item) => item.id === account.id);
           return rawEntry?.unswitchableReason === 'not_in_orca';
         }).length
@@ -318,9 +319,19 @@ export function createAntigravityController(orca, {
     const recoveryLabel = nextRecovery
       ? maskableLabel(prefs.masked, nextRecovery.email, `账号 ${nextRecovery.index + 1}`)
       : null;
+    const validSummaryAccounts = accounts.filter((account) => !account.excluded && account.valid);
     const poolSummary = {
       eligibleCount,
       usableCount,
+      validCount: validSummaryAccounts.length,
+      fiveHourTotal: Math.round(validSummaryAccounts.reduce(
+        (sum, account) => sum + (Number.isFinite(account.fiveHour?.remaining) ? account.fiveHour.remaining : 0),
+        0,
+      )),
+      weeklyTotal: Math.round(validSummaryAccounts.reduce(
+        (sum, account) => sum + (Number.isFinite(account.weekly?.remaining) ? account.weekly.remaining : 0),
+        0,
+      )),
       nextRecoveryAt: nextRecovery?.at ?? null,
       nextRecoveryLabel: recoveryLabel,
     };
@@ -1034,11 +1045,27 @@ export function createAntigravityController(orca, {
     });
   }
 
+  function buildSyncFilter() {
+    const excludedKeys = new Set(prefs.excludedKeys);
+    const expiredKeys = new Set();
+    if (raw) {
+      const ranked = rankAccounts(raw, now(), rankingOptions());
+      for (const acc of ranked.accounts) {
+        if (!acc.valid) {
+          if (acc.id) expiredKeys.add(String(acc.id).toLowerCase());
+          const mail = normalizedEmail(acc.email);
+          if (mail) expiredKeys.add(mail);
+        }
+      }
+    }
+    return { excludedKeys, expiredKeys };
+  }
+
   async function previewCockpitSync() {
     await ready;
     if (operation || saving || switching || disposed) return refusal('正在读取或切换，请稍后再试。');
     try {
-      const plan = await previewSyncFromCockpit();
+      const plan = await previewSyncFromCockpit(buildSyncFilter());
       const formatList = (items) => items.map((item, i) => maskableLabel(prefs.masked, item?.email, `账号 ${i + 1}`));
       return {
         success: true,
@@ -1047,6 +1074,8 @@ export function createAntigravityController(orca, {
         orcaCount: plan.orcaCount,
         toAdd: formatList(plan.toAdd),
         toRemove: formatList(plan.toRemove),
+        ignoredExcludedCount: plan.ignoredExcludedCount ?? 0,
+        ignoredExpiredCount: plan.ignoredExpiredCount ?? 0,
         alreadySynced: plan.alreadySynced,
       };
     } catch (err) {
@@ -1062,7 +1091,7 @@ export function createAntigravityController(orca, {
       switching = true;
       publish();
       try {
-        const res = await runSyncFromCockpit();
+        const res = await runSyncFromCockpit(buildSyncFilter());
         await readAccounts(true, false);
         const summary = `已从 Cockpit 同步 Antigravity 账号至 Orca：新增 ${res.added} 个，移除 ${res.removed} 个。`;
         lastSwitchNotice = { id: ++noticeSeq, text: res.errors.length ? `${summary}（部分失败：${res.errors[0]}）` : summary };

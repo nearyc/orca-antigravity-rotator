@@ -108,6 +108,10 @@
   .stat { display: grid; gap: 1px; min-width: 0; }
   .stat-label { font-size: 10.5px; color: var(--quiet); white-space: nowrap; }
   .stat-value { font-size: 12px; font-weight: 650; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .quota-sum { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 9px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border); font-size: 11.5px; color: var(--quiet); min-width: 0; }
+  .quota-sum-label { white-space: nowrap; }
+  .quota-sum-values { white-space: nowrap; color: var(--fg); }
+  .quota-sum strong { font-weight: 650; color: var(--fg); }
 
   /* Status bar */
   .status-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 9px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border); min-width: 0; }
@@ -342,6 +346,11 @@
           <span class="stat-label">最快回血</span>
           <span id="agy-stat-recovery" class="stat-value number">—</span>
         </div>
+      </div>
+
+      <div id="agy-quota-sum" class="quota-sum" title="仅汇总未跳过且额度未过期的有效账号">
+        <span class="quota-sum-label">有效汇总 (<span id="agy-sum-count" class="number">—</span>)</span>
+        <span class="quota-sum-values number">5h <strong id="agy-sum-5h">—</strong> · 周 <strong id="agy-sum-weekly">—</strong></span>
       </div>
 
       <div id="agy-status-bar" class="status-bar">
@@ -1408,6 +1417,10 @@
     const recEl = $('agy-stat-recovery');
     recEl.textContent = Number.isFinite(ps?.nextRecoveryAt) ? resetCountdown(ps.nextRecoveryAt, now) : '—';
     recEl.title = Number.isFinite(ps?.nextRecoveryAt) ? `${ps.nextRecoveryLabel} 最快回血` : '';
+    const sumCount = hasData && Number.isFinite(ps?.validCount) ? ps.validCount : null;
+    $('agy-sum-count').textContent = sumCount === null ? '—' : `${sumCount}`;
+    $('agy-sum-5h').textContent = sumCount !== null && Number.isFinite(ps?.fiveHourTotal) ? `${ps.fiveHourTotal}%` : '—';
+    $('agy-sum-weekly').textContent = sumCount !== null && Number.isFinite(ps?.weeklyTotal) ? `${ps.weeklyTotal}%` : '—';
 
     const statusBar = $('agy-status-bar');
     const statusDot = $('agy-status-dot');
@@ -3014,11 +3027,15 @@
       $('cockpit-sync-add').textContent = preview.toAdd?.length ? `${preview.toAdd.length} 个（${preview.toAdd.join('、')}）` : '无';
       $('cockpit-sync-remove').textContent = preview.toRemove?.length ? `${preview.toRemove.length} 个（${preview.toRemove.join('、')}）` : '无';
       $('cockpit-sync-confirm').disabled = Boolean(preview.alreadySynced);
+      const ignoredParts = [];
+      if (preview.ignoredExcludedCount > 0) ignoredParts.push(`跳过 ${preview.ignoredExcludedCount} 个`);
+      if (preview.ignoredExpiredCount > 0) ignoredParts.push(`过期 ${preview.ignoredExpiredCount} 个`);
+      const ignoredHint = ignoredParts.length ? `（已忽略：${ignoredParts.join('、')}）` : '';
       $('cockpit-sync-note').textContent = preview.alreadySynced
-        ? 'Orca 托管账号已与 Cockpit 完全一致，无需同步。'
+        ? `Orca 托管账号已与 Cockpit 有效账号一致，无需同步${ignoredHint}。`
         : isCodex
-          ? '以 Cockpit 为准新增缺失账号并移除多余账号（不改动 ~/.codex 及 API 保底）。'
-          : '以 Cockpit 为准新增缺失账号并移除多余账号，完成后会恢复原选中账号。';
+          ? `以 Cockpit 为准新增缺失账号并移除多余账号（不改动 ~/.codex 及 API 保底）${ignoredHint}。`
+          : `以 Cockpit 为准新增缺失账号并移除多余账号，完成后会恢复原选中账号${ignoredHint}。`;
       $('cockpit-sync-modal').hidden = false;
     } catch (err) {
       if (errEl) {
