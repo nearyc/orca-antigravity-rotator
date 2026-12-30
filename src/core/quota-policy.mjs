@@ -2,18 +2,43 @@ export const FIVE_HOUR_LOW = 10;
 export const WEEKLY_LOW = 1;
 export const LOW_QUOTA = FIVE_HOUR_LOW;
 export const UPGRADE_INTERVAL_MINUTES = 60;
+export const DEFAULT_SWITCH_STRATEGY = 'low-and-expiry';
+export const PREEMPTION_MIN_STAY_MINUTES = 15;
+export const PREEMPTION_SCORE_MARGIN = 0.20;
 export const ACTIVE_MAX_AGE = 10 * 60_000;
 export const RESERVE_MAX_AGE = 5 * 60 * 60_000;
-const THREE_DAYS = 3 * 24 * 60 * 60_000;
 
 export const GEMINI_GROUP = 'Gemini Models';
 
-export function chooseAutomaticTarget({ current, alternative }, activeSince, now, upgradeMinutes = UPGRADE_INTERVAL_MINUTES) {
+export function chooseAutomaticTarget(
+  { current, alternative },
+  activeSince,
+  now,
+  upgradeOrOptions = UPGRADE_INTERVAL_MINUTES,
+) {
   if (!current?.valid || !alternative) return null;
   if (current.low) return alternative;
-  const upgradeMs = upgradeMinutes * 60_000;
-  return activeSince !== null && now - activeSince >= upgradeMs && alternative.score > current.score
-    ? alternative : null;
+  const opts = typeof upgradeOrOptions === 'number'
+    ? { strategy: 'periodic-upgrade', upgradeMinutes: upgradeOrOptions }
+    : (upgradeOrOptions && typeof upgradeOrOptions === 'object' ? upgradeOrOptions : {});
+  const {
+    strategy = DEFAULT_SWITCH_STRATEGY,
+    upgradeMinutes = UPGRADE_INTERVAL_MINUTES,
+    preemptionMinStayMinutes = PREEMPTION_MIN_STAY_MINUTES,
+    preemptionScoreMargin = PREEMPTION_SCORE_MARGIN,
+  } = opts;
+  if (strategy === 'low-and-expiry') {
+    if (alternative.expiringSoon !== true) return null;
+    if (activeSince === null || now - activeSince < preemptionMinStayMinutes * 60_000) return null;
+    if (!current.expiringSoon) return alternative.score > current.score ? alternative : null;
+    return alternative.score >= current.score + preemptionScoreMargin ? alternative : null;
+  }
+  if (strategy === 'periodic-upgrade') {
+    const upgradeMs = upgradeMinutes * 60_000;
+    return activeSince !== null && now - activeSince >= upgradeMs && alternative.score > current.score
+      ? alternative : null;
+  }
+  return null;
 }
 
 export function normalizeWindow(rawWindow, now, fresh) {
@@ -48,11 +73,30 @@ export function extractCodexWindows(usage, now, fresh) {
   };
 }
 
+export function explainQuotaScore(fiveHour, weekly, resetsAt, now) {
+  const baseScore = (fiveHour / 100) * (0.45 + 0.55 * (weekly / 100)) * Math.min(1, weekly / 15);
+  const hoursLeft = Number.isFinite(resetsAt) && resetsAt > now ? (resetsAt - now) / 3_600_000 : null;
+  let expiryBonus = 0;
+  let expiringSoon = false;
+  if (hoursLeft !== null && hoursLeft > 0 && hoursLeft <= 24) {
+    const u24 = Math.max(0, Math.min(1, 1 - hoursLeft / 24));
+    expiryBonus = (0.50 + 0.50 * u24) * Math.min(1, fiveHour / 30);
+    expiringSoon = true;
+  } else if (hoursLeft !== null && hoursLeft > 24 && hoursLeft <= 72) {
+    const u72 = Math.max(0, Math.min(1, 1 - (hoursLeft - 24) / 48));
+    expiryBonus = 0.08 * u72 * Math.min(1, fiveHour / 30) * Math.min(1, weekly / 20);
+  }
+  return {
+    baseScore,
+    expiryBonus,
+    score: baseScore + expiryBonus,
+    expiringSoon,
+    hoursLeft,
+  };
+}
+
 export function scoreQuota(fiveHour, weekly, resetsAt, now) {
-  const w = weekly / 100;
-  const u = resetsAt > now ? Math.max(0, 1 - (resetsAt - now) / THREE_DAYS) : 0;
-  const factor = 1 - 0.6 * (1 - w) * (1 - 0.7 * u) + 0.15 * w * u;
-  return (fiveHour / 100) * Math.max(0.35, Math.min(1.15, factor)) * Math.min(1, weekly / 20);
+  return explainQuotaScore(fiveHour, weekly, resetsAt, now).score;
 }
 
 function nextWindowReset(account, fiveHourLow, weeklyLow, now) {
@@ -94,7 +138,9 @@ export function rankAccounts(
     const valid = !monthlyOnly && Boolean(fiveHour?.valid && weekly?.valid);
     const low = valid && (fiveHour.remaining < fiveHourLow || weekly.remaining < weeklyLow);
     const lowReason = !valid ? null : fiveHour.remaining < fiveHourLow ? 'five_hour' : weekly.remaining < weeklyLow ? 'weekly' : null;
-    const score = valid ? scoreQuota(fiveHour.remaining, weekly.remaining, weekly.resetsAt, now) : null;
+    const scoreBreakdown = valid ? explainQuotaScore(fiveHour.remaining, weekly.remaining, weekly.resetsAt, now) : null;
+    const score = scoreBreakdown?.score ?? null;
+    const expiringSoon = Boolean(scoreBreakdown?.expiringSoon);
     const normalized = typeof email === 'string' ? email.trim().toLowerCase() : '';
     const excluded = Boolean(
       excludedKeys && (
@@ -112,7 +158,7 @@ export function rankAccounts(
     );
     return {
       id, email, index, active, updatedAt, fiveHour, weekly, monthly, monthlyOnly,
-      valid, low, lowReason, score, switchable, excluded, proxyUnhealthy,
+      valid, low, lowReason, score, scoreBreakdown, expiringSoon, switchable, excluded, proxyUnhealthy,
     };
   });
   const usable = accounts.filter((account) => !account.excluded && !account.monthlyOnly && (account.active || account.switchable));

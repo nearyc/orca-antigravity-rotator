@@ -2,9 +2,19 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Script } from 'node:vm';
 import test from 'node:test';
 import { createWorker, orcaCommandEnv, parseAccountResult, readProviderState, resolveOrcaBinary, writeProviderMode } from './src/worker.mjs';
-import { GEMINI_GROUP, rankAccounts, scoreQuota } from './src/quota-policy.mjs';
+import {
+  chooseAutomaticTarget,
+  DEFAULT_SWITCH_STRATEGY,
+  explainQuotaScore,
+  GEMINI_GROUP,
+  PREEMPTION_MIN_STAY_MINUTES,
+  PREEMPTION_SCORE_MARGIN,
+  rankAccounts,
+  scoreQuota,
+} from './src/quota-policy.mjs';
 import { createCockpitSource, normalizeCockpitQuota, requestCockpit } from './src/cockpit-quota.mjs';
 
 const OTHER_GROUP = 'Claude and GPT models';
@@ -183,7 +193,7 @@ test('only Gemini buckets affect the exact low threshold and composite ranking',
   assert.equal(weeklyZero.low, true);
   assert.equal(weeklyZero.lowReason, 'weekly');
   assert.ok(scoreQuota(81, 37, NOW + HOUR, NOW) > scoreQuota(81, 37, NOW + 100 * HOUR, NOW));
-  assert.ok(scoreQuota(80, 10, null, NOW) < scoreQuota(80, 20, null, NOW) / 2);
+  assert.ok(scoreQuota(80, 5, null, NOW) < scoreQuota(80, 15, null, NOW) / 2);
   assert.equal(scoreQuota(0, 100, NOW + HOUR, NOW), 0);
 });
 
@@ -301,7 +311,7 @@ for (const source of ['orca', 'cockpit']) {
     const writes = [];
     const accounts = () => Object.entries(remaining).map(([id, five]) => account(id, five, 70, at));
     const h = harness(t, {
-      prefs: { source, auto: true }, now: () => at,
+      prefs: { source, auto: true, switchStrategy: 'periodic-upgrade' }, now: () => at,
       readCockpit: async () => ({ accounts: accounts().map((row) => ({ ...row, id: `cpt-${row.id}` })) }),
       run: async (args) => {
         if (args[1] === 'select') {
@@ -318,6 +328,7 @@ for (const source of ['orca', 'cockpit']) {
     assert.equal(initial.lowQuota, 10);
     assert.equal(initial.weeklyLow, 1);
     assert.equal(initial.upgradeMinutes, 60);
+    assert.equal(initial.switchStrategy, 'periodic-upgrade');
 
     remaining.b = 80;
     at = NOW + period - 1;
@@ -1003,4 +1014,177 @@ test('Windows restoresSelectionAtLaunch credential drift treats Orca selected ac
   assert.equal(res.success, true);
   assert.deepEqual(selectWrites, ['b']);
   assert.equal((await h.handlers.get('accounts.read')()).syncIssue, null);
+});
+
+test('explainQuotaScore applies 24h expiry bonus, 5h attenuation, and 1-3d gentle tilt', () => {
+  const full7d = explainQuotaScore(100, 100, NOW + 168 * HOUR, NOW);
+  assert.equal(full7d.baseScore, 1);
+  assert.equal(full7d.expiryBonus, 0);
+  assert.equal(full7d.score, 1);
+  assert.equal(full7d.expiringSoon, false);
+  assert.equal(full7d.hoursLeft, 168);
+
+  const urgent25h = explainQuotaScore(100, 25, NOW + 2.5 * HOUR, NOW);
+  assert.equal(urgent25h.expiringSoon, true);
+  assert.equal(urgent25h.hoursLeft, 2.5);
+  assert.ok(urgent25h.score > full7d.score);
+  assert.equal(urgent25h.score, scoreQuota(100, 25, NOW + 2.5 * HOUR, NOW));
+  assert.ok(urgent25h.expiryBonus > 0.9 && urgent25h.expiryBonus <= 1.0);
+
+  const urgent18h = explainQuotaScore(60, 40, NOW + 18 * HOUR, NOW);
+  assert.equal(urgent18h.expiringSoon, true);
+  assert.ok(urgent18h.score > full7d.score);
+
+  const low5hFull = explainQuotaScore(30, 40, NOW + 2.5 * HOUR, NOW);
+  const low5hHalf = explainQuotaScore(15, 40, NOW + 2.5 * HOUR, NOW);
+  assert.ok(Math.abs(low5hHalf.expiryBonus - low5hFull.expiryBonus / 2) < 1e-12);
+
+  const tilt48h = explainQuotaScore(100, 80, NOW + 48 * HOUR, NOW);
+  assert.equal(tilt48h.expiringSoon, false);
+  assert.ok(tilt48h.expiryBonus > 0 && tilt48h.expiryBonus <= 0.08);
+  assert.equal(explainQuotaScore(100, 80, NOW + 72 * HOUR, NOW).expiryBonus, 0);
+  assert.equal(explainQuotaScore(100, 80, NOW - HOUR, NOW).hoursLeft, null);
+  assert.equal(explainQuotaScore(100, 80, NOW - HOUR, NOW).expiryBonus, 0);
+  assert.equal(explainQuotaScore(100, 80, null, NOW).hoursLeft, null);
+
+  const raw = {
+    accounts: [
+      { id: 'exp', email: 'e@example.test', usage: { status: 'ok', updatedAt: NOW, buckets: [bucket(GEMINI_GROUP, 300, 100), bucket(GEMINI_GROUP, 10080, 25, NOW + 2.5 * HOUR)] } },
+      { id: 'norm', email: 'n@example.test', usage: { status: 'ok', updatedAt: NOW, buckets: [bucket(GEMINI_GROUP, 300, 100), bucket(GEMINI_GROUP, 10080, 100, NOW + 168 * HOUR)] } },
+      { id: 'bad', email: 'b@example.test', usage: { status: 'ok', updatedAt: NOW - 10 * HOUR, buckets: [bucket(GEMINI_GROUP, 300, 100), bucket(GEMINI_GROUP, 10080, 100, NOW + 2 * HOUR)] } },
+    ],
+    activeAccountId: 'norm',
+    chatUsesAgy: true,
+  };
+  const ranked = rankAccounts(raw, NOW);
+  assert.equal(ranked.best.id, 'exp');
+  assert.equal(ranked.accounts.find((x) => x.id === 'exp').expiringSoon, true);
+  assert.ok(ranked.accounts.find((x) => x.id === 'exp').scoreBreakdown?.expiryBonus > 0.5);
+  assert.equal(ranked.accounts.find((x) => x.id === 'norm').expiringSoon, false);
+  assert.equal(ranked.accounts.find((x) => x.id === 'bad').scoreBreakdown, null);
+  assert.equal(ranked.accounts.find((x) => x.id === 'bad').expiringSoon, false);
+});
+
+test('chooseAutomaticTarget enforces low-and-expiry preemption rules and periodic-upgrade compatibility', () => {
+  assert.equal(DEFAULT_SWITCH_STRATEGY, 'low-and-expiry');
+  assert.equal(PREEMPTION_MIN_STAY_MINUTES, 15);
+  assert.equal(PREEMPTION_SCORE_MARGIN, 0.20);
+
+  const curNormal = { valid: true, low: false, expiringSoon: false, score: 0.6 };
+  const altNormal = { valid: true, low: false, expiringSoon: false, score: 1.0 };
+  const altExpiring = { valid: true, low: false, expiringSoon: true, score: 1.2 };
+  const curExpiring = { valid: true, low: false, expiringSoon: true, score: 1.0 };
+  const altExpSmallGap = { valid: true, low: false, expiringSoon: true, score: 1.19 };
+  const altExpExactGap = { valid: true, low: false, expiringSoon: true, score: 1.20 };
+  const curLow = { valid: true, low: true, expiringSoon: false, score: 0.05 };
+
+  // Low current switches immediately even at 0m stay.
+  assert.equal(chooseAutomaticTarget({ current: curLow, alternative: altNormal }, NOW, NOW, { strategy: 'low-and-expiry' }), altNormal);
+  // Normal account stays put even past 60m+ when alternative is not expiringSoon.
+  assert.equal(chooseAutomaticTarget({ current: curNormal, alternative: altNormal }, NOW - 120 * 60_000, NOW, { strategy: 'low-and-expiry' }), null);
+  // 24h expiring alternative waits for 15m debounce.
+  assert.equal(chooseAutomaticTarget({ current: curNormal, alternative: altExpiring }, NOW - 14 * 60_000, NOW, { strategy: 'low-and-expiry' }), null);
+  assert.equal(chooseAutomaticTarget({ current: curNormal, alternative: altExpiring }, NOW - 15 * 60_000, NOW, { strategy: 'low-and-expiry' }), altExpiring);
+  // Double-expiring requires >= 0.20 margin.
+  assert.equal(chooseAutomaticTarget({ current: curExpiring, alternative: altExpSmallGap }, NOW - 30 * 60_000, NOW, { strategy: 'low-and-expiry' }), null);
+  assert.equal(chooseAutomaticTarget({ current: curExpiring, alternative: altExpExactGap }, NOW - 30 * 60_000, NOW, { strategy: 'low-and-expiry' }), altExpExactGap);
+  // Numeric 4th arg remains backward-compatible as periodic-upgrade.
+  assert.equal(chooseAutomaticTarget({ current: curNormal, alternative: altNormal }, NOW - 59 * 60_000, NOW, 60), null);
+  assert.equal(chooseAutomaticTarget({ current: curNormal, alternative: altNormal }, NOW - 60 * 60_000, NOW, 60), altNormal);
+  // Under periodic-upgrade, expiring account with higher score is not displaced by normal 7d full account.
+  const full7d = { valid: true, low: false, expiringSoon: false, score: scoreQuota(100, 100, NOW + 168 * HOUR, NOW) };
+  const expCurrent = { valid: true, low: false, expiringSoon: true, score: scoreQuota(100, 25, NOW + 2.5 * HOUR, NOW) };
+  assert.equal(chooseAutomaticTarget({ current: expCurrent, alternative: full7d }, NOW - 120 * 60_000, NOW, { strategy: 'periodic-upgrade', upgradeMinutes: 60 }), null);
+});
+
+test('Antigravity default low-and-expiry holds steady, preempts expiring accounts with reason, and persists switchStrategy', async (t) => {
+  let at = NOW;
+  let active = 'norm';
+  let expiringReset = NOW + 100 * HOUR;
+  const writes = [];
+  const makeAccount = (id, five, week, weekReset) => ({
+    id, email: `${id}@example.test`, usage: {
+      status: 'ok', updatedAt: at,
+      buckets: [
+        bucket(GEMINI_GROUP, 300, five, at + 5 * HOUR),
+        bucket(GEMINI_GROUP, 10080, week, weekReset),
+      ],
+    },
+  });
+  const sharedPrefs = { pool: 'gemini', auto: true };
+  const run = async (args) => {
+    if (args[1] === 'select') {
+      active = args[5];
+      writes.push(active);
+    }
+    return {
+      accounts: [
+        makeAccount('norm', 50, 60, at + 140 * HOUR),
+        makeAccount('high', 100, 95, at + 160 * HOUR),
+        makeAccount('exp', 90, 30, expiringReset),
+      ],
+      activeAccountId: active,
+      chatUsesAgy: true,
+      currentAccount: { identityKnown: true, email: `${active}@example.test` },
+    };
+  };
+
+  const h1 = harness(t, { prefs: sharedPrefs, now: () => at, run });
+  const init = await h1.handlers.get('accounts.refresh')();
+  assert.equal(init.switchStrategy, 'low-and-expiry');
+  assert.match(init.policy, /24h 临期号出现可提前抢占/);
+  assert.equal(init.accounts.find((x) => x.id === 'exp').scoreBreakdown?.expiringSoon, false);
+
+  // Even after 90 minutes on 'norm', non-expiring higher-score 'high' must NOT preempt under default low-and-expiry.
+  at += 90 * 60_000;
+  await h1.tick();
+  assert.deepEqual(writes, []);
+
+  // Once 'exp' enters 24h expiry window, it preempts immediately (stay >= 15m) with expiring reason.
+  expiringReset = at + 2.5 * HOUR;
+  const afterPreempt = await h1.tick();
+  assert.deepEqual(writes, ['exp']);
+  assert.equal(afterPreempt.accounts.find((x) => x.id === 'exp').scoreBreakdown?.expiringSoon, true);
+  assert.match(afterPreempt.switchHistory[0].reason, /临期抢占（周额度剩 2\.5h，评分 /);
+
+  // Switch strategy to periodic-upgrade and verify persistence across restart + periodic rotation reason.
+  await h1.handlers.get('preferences.set')({ switchStrategy: 'periodic-upgrade' });
+  const persistedPrefs = h1.store.get('account-panel-preferences');
+  assert.equal(persistedPrefs.switchStrategy, 'periodic-upgrade');
+  const h2 = harness(t, { prefs: persistedPrefs, now: () => at, run });
+  active = 'norm';
+  expiringReset = at + 140 * HOUR;
+  const reloaded = await h2.handlers.get('accounts.refresh')();
+  assert.equal(reloaded.switchStrategy, 'periodic-upgrade');
+  assert.match(reloaded.policy, /满 60 分钟有更高分才切换/);
+  at += 61 * 60_000;
+  const afterPeriodic = await h2.tick();
+  assert.deepEqual(writes, ['exp', 'high']);
+  assert.match(afterPeriodic.switchHistory[0].reason, /用满 60 分钟均衡轮换（评分 /);
+});
+
+test('panel/index.html inline script parses cleanly and exposes strategy controls and referenced DOM IDs', () => {
+  const html = readFileSync(new URL('./panel/index.html', import.meta.url), 'utf8');
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, 'inline <script> block not found');
+  assert.doesNotThrow(() => new Script(scriptMatch[1], { filename: 'panel/index.html' }));
+
+  const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+  for (const requiredId of [
+    'agy-strategy-expiry',
+    'agy-strategy-periodic',
+    'codex-strategy-expiry',
+    'codex-strategy-periodic',
+    'auto-five-hour',
+    'auto-weekly',
+    'upgrade-minutes',
+    'codex-five-hour-floor',
+    'codex-weekly-floor',
+    'codex-upgrade-minutes',
+  ]) {
+    assert.ok(ids.has(requiredId), `missing required DOM id: ${requiredId}`);
+  }
+  const missingRefs = [...new Set([...scriptMatch[1].matchAll(/\$\('([^']+)'\)/g)].map((m) => m[1]))]
+    .filter((id) => !ids.has(id));
+  assert.deepEqual(missingRefs, []);
 });

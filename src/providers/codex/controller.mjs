@@ -16,7 +16,7 @@ import {
   UPGRADE_MINUTES,
   WEEKLY_THRESHOLD,
 } from '../../core/config.mjs';
-import { chooseAutomaticTarget, extractCodexWindows, rankAccounts } from '../../core/quota-policy.mjs';
+import { chooseAutomaticTarget, DEFAULT_SWITCH_STRATEGY, extractCodexWindows, rankAccounts } from '../../core/quota-policy.mjs';
 import { createSafetyTracker } from '../../core/safety.mjs';
 import { cleanText, createHistoryStore, maskableLabel, sanitizeExcluded } from '../../core/switch-history.mjs';
 import {
@@ -156,6 +156,7 @@ export function createCodexController(orca, {
     autoRedeemExpiringCredit: false,
     fiveHourLow: FIVE_HOUR_THRESHOLD,
     weeklyLow: WEEKLY_THRESHOLD,
+    switchStrategy: DEFAULT_SWITCH_STRATEGY,
     autoContinue: false,
     fallbackOrigin: null,
     excludedKeys: [],
@@ -379,6 +380,7 @@ export function createCodexController(orca, {
         : 7,
       fiveHourLow: clampThreshold(saved?.fiveHourLow, FIVE_HOUR_THRESHOLD),
       weeklyLow: clampThreshold(saved?.weeklyLow, WEEKLY_THRESHOLD),
+      switchStrategy: saved?.switchStrategy === 'periodic-upgrade' ? 'periodic-upgrade' : DEFAULT_SWITCH_STRATEGY,
       autoContinue: saved?.autoContinue === true,
       apiFallbackStats: bootApiStats,
       fallbackOrigin: originStillActive ? origin : null,
@@ -432,16 +434,27 @@ export function createCodexController(orca, {
     return account?.identityKey || normalizedEmail(account?.email) || account?.id || null;
   }
 
+  function autoTargetOptions() {
+    return { strategy: prefs.switchStrategy, upgradeMinutes: UPGRADE_MINUTES };
+  }
+
   function describeAutoReason(ranked, target) {
     const cur = ranked.current;
     if (cur?.low) {
       if (cur.lowReason === 'weekly') return `周额度低于 ${prefs.weeklyLow}%（余 ${cur.weekly.remaining}%）`;
       return `5h 额度低于 ${prefs.fiveHourLow}%（余 ${cur.fiveHour.remaining}%）`;
     }
-    if (cur?.score != null && target?.score != null) {
-      return `用满 ${UPGRADE_MINUTES} 分钟均衡轮换（${(cur.score * 100).toFixed(1)} 分 → ${(target.score * 100).toFixed(1)} 分）`;
+    const scores = cur?.score != null && target?.score != null
+      ? `评分 ${(cur.score * 100).toFixed(1)} → ${(target.score * 100).toFixed(1)}`
+      : null;
+    if (prefs.switchStrategy === 'low-and-expiry' && target?.expiringSoon) {
+      const h = target.scoreBreakdown?.hoursLeft;
+      const leftText = Number.isFinite(h) ? `周额度剩 ${h < 10 ? Number(h.toFixed(1)) : Math.round(h)}h` : '周额度即将重置';
+      return scores ? `临期抢占（${leftText}，${scores}）` : `临期抢占（${leftText}）`;
     }
-    return `用满 ${UPGRADE_MINUTES} 分钟均衡轮换`;
+    return scores
+      ? `用满 ${UPGRADE_MINUTES} 分钟均衡轮换（${scores}）`
+      : `用满 ${UPGRADE_MINUTES} 分钟均衡轮换`;
   }
 
   async function savePrefs(next) {
@@ -657,7 +670,7 @@ export function createCodexController(orca, {
       ? maskableLabel(prefs.masked, nextRecovery.email, `账号 ${nextRecovery.index + 1}`)
       : null;
 
-    const annotatedAccounts = accounts.map(({ id, index, active, updatedAt, fiveHour, weekly, monthly, monthlyOnly, valid, low, score, switchable, excluded }) => {
+    const annotatedAccounts = accounts.map(({ id, index, active, updatedAt, fiveHour, weekly, monthly, monthlyOnly, valid, low, score, scoreBreakdown, switchable, excluded }) => {
       const rawEntry = raw?.accounts.find((item) => item.id === id);
       const isApiKeyAccount = isCodexApiKeyAccount(rawEntry);
       const inApiPool = poolIds.has(id);
@@ -681,6 +694,7 @@ export function createCodexController(orca, {
         valid,
         low,
         score,
+        scoreBreakdown,
         switchable,
         unswitchableReason: rawEntry?.unswitchableReason ?? null,
         inApiPool,
@@ -799,8 +813,10 @@ export function createCodexController(orca, {
       } else {
         policy = '当前额度低，暂无可切换且额度充足的备用账号';
       }
-    } else if (chooseAutomaticTarget({ current, alternative }, activeSince, at, UPGRADE_MINUTES)) {
+    } else if (chooseAutomaticTarget({ current, alternative }, activeSince, at, autoTargetOptions())) {
       policy = '已找到符合轮换条件的账号，等待下一次自动检查';
+    } else if (prefs.switchStrategy === 'low-and-expiry') {
+      policy = `监控中：5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}% 切换，24h 临期号出现可提前抢占`;
     } else {
       policy = `监控中：5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}% 提前切换，满 ${UPGRADE_MINUTES} 分钟有更高分才切换`;
     }
@@ -907,6 +923,7 @@ export function createCodexController(orca, {
       lowQuota: prefs.fiveHourLow,
       fiveHourLow: prefs.fiveHourLow,
       weeklyLow: prefs.weeklyLow,
+      switchStrategy: prefs.switchStrategy,
       upgradeMinutes: UPGRADE_MINUTES,
       policy,
       recommendedId: cockpitManaged ? null : recommendedId,
@@ -1041,7 +1058,7 @@ export function createCodexController(orca, {
             return refusal('Codex 目标恢复账号额度已变化，已取消自动切回。');
           }
         } else {
-          const expectedId = chooseAutomaticTarget(rankedChecked, activeSince, at, UPGRADE_MINUTES)?.id;
+          const expectedId = chooseAutomaticTarget(rankedChecked, activeSince, at, autoTargetOptions())?.id;
           if (expectedId !== targetId) {
             return refusal('Codex 额度状态已变化，已取消自动切换。');
           }
@@ -1623,7 +1640,7 @@ export function createCodexController(orca, {
         return;
       }
       if (raw.identityUnavailable) return;
-      const target = chooseAutomaticTarget(ranked, activeSince, at, UPGRADE_MINUTES);
+      const target = chooseAutomaticTarget(ranked, activeSince, at, autoTargetOptions());
       if (target) {
         await select(target.id, true, { reason: describeAutoReason(ranked, target) });
       } else if (prefs.apiFallback && prefs.fallbackMode !== 'off' && ranked.allLow && isFallbackReady()) {
@@ -1811,6 +1828,9 @@ export function createCodexController(orca, {
     const thresholdChanged = input?.fiveHourLow !== undefined || input?.weeklyLow !== undefined;
     if (input?.fiveHourLow !== undefined) next.fiveHourLow = clampThreshold(input.fiveHourLow, next.fiveHourLow);
     if (input?.weeklyLow !== undefined) next.weeklyLow = clampThreshold(input.weeklyLow, next.weeklyLow);
+    const strategyChanged = (input?.switchStrategy === 'low-and-expiry' || input?.switchStrategy === 'periodic-upgrade') &&
+      input.switchStrategy !== prefs.switchStrategy;
+    if (strategyChanged) next.switchStrategy = input.switchStrategy;
     if (next.fallbackMode === 'custom-provider' && !next.fallbackProvider) {
       configState = readCodexConfigState(codexConfigPath);
       if (configState.customProviders.length === 1) {
@@ -1872,7 +1892,7 @@ export function createCodexController(orca, {
       return refusal('无法保存 Codex 面板偏好。');
     } finally { saving = false; }
     if (changeSource && !disposed) await refresh(false, false);
-    else if ((shouldResume || input?.autoRedeemExpiringCredit === true || (fallbackJustArmed && isFallbackReady()) || (thresholdChanged && next.auto)) && !disposed) {
+    else if ((shouldResume || input?.autoRedeemExpiringCredit === true || (fallbackJustArmed && isFallbackReady()) || ((thresholdChanged || strategyChanged) && next.auto)) && !disposed) {
       await refresh(true, false);
     }
     return { success: true };

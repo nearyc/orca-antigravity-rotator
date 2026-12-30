@@ -410,6 +410,13 @@
             <button id="agy-src-cockpit" type="button" aria-pressed="false" disabled>Cockpit</button>
           </div>
         </div>
+        <div class="field">
+          <div class="field-head"><span>切换策略</span></div>
+          <div class="seg-sm" role="group" aria-label="Antigravity 切换策略">
+            <button id="agy-strategy-expiry" type="button" aria-pressed="true" title="平时稳用当前号直到低额阈值；出现 24h 临期高分号时满 15m 防抖提前抢占" disabled>低额+临期</button>
+            <button id="agy-strategy-periodic" type="button" aria-pressed="false" title="低额立即切，或用满 60 分钟且有更高分候选时择优切换" disabled>定时择优</button>
+          </div>
+        </div>
         <div class="divider"></div>
         <div class="field">
           <div class="field-head"><span>切换阈值（低于即切，1~99%）</span></div>
@@ -467,7 +474,7 @@
       </summary>
       <div class="details-body">
         <ul class="rules">
-          <li>5h &lt; <span id="auto-five-hour"></span>% 或周 &lt; <span id="auto-weekly"></span>% 提前切换；用满 <span id="upgrade-minutes"></span> 分钟且存在更高分候选时择优切换。</li>
+          <li>5h &lt; <span id="auto-five-hour"></span>% 或周 &lt; <span id="auto-weekly"></span>% 切换；默认「低额+临期」仅在出现 24h 临期高分号时满 15 分钟提前抢占，亦可切为「定时择优」（满 <span id="upgrade-minutes"></span> 分钟有更高分才切）。</li>
           <li>全低自动切 API（<code>settings.json</code> → <code>gemini</code>），任一账号回血后自动切回；手动切 API 不会自动切回。</li>
           <li>切号后空闲聊天自动生效；终端建议在 Orca 设置中启用「总是重启」。</li>
         </ul>
@@ -592,8 +599,16 @@
         <div class="field">
           <div class="field-head"><span>协作模式</span></div>
           <div class="seg-sm" role="group" aria-label="Codex 协作模式">
-            <button id="codex-mode-plugin" type="button" aria-pressed="true" title="按 5h<10% / 周<1% / 60m 择优自动切号" disabled>插件策略</button>
+            <button id="codex-mode-plugin" type="button" aria-pressed="true" title="按插件切换策略（默认低额+临期抢占，或切换为定时择优）自动切号" disabled>插件策略</button>
             <button id="codex-mode-native" type="button" aria-pressed="false" title="仅监控推荐，由 Orca 原生自动切号接管" disabled>Orca 原生</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="field-head"><span>切换策略</span></div>
+          <div class="seg-sm" role="group" aria-label="Codex 切换策略">
+            <button id="codex-strategy-expiry" type="button" aria-pressed="true" title="平时稳用当前号直到低额阈值；出现 24h 临期高分号时满 15m 防抖提前抢占" disabled>低额+临期</button>
+            <button id="codex-strategy-periodic" type="button" aria-pressed="false" title="低额立即切，或用满 60 分钟且有更高分候选时择优切换" disabled>定时择优</button>
           </div>
         </div>
 
@@ -773,7 +788,7 @@
       </summary>
       <div class="details-body">
         <ul class="rules">
-          <li>5h &lt; <span id="codex-five-hour-floor"></span>% 或周 &lt; <span id="codex-weekly-floor"></span>% 提前切换；用满 <span id="codex-upgrade-minutes"></span> 分钟择优切换。</li>
+          <li>5h &lt; <span id="codex-five-hour-floor"></span>% 或周 &lt; <span id="codex-weekly-floor"></span>% 切换；默认「低额+临期」仅在出现 24h 临期高分号时满 15 分钟提前抢占，亦可切为「定时择优」（满 <span id="codex-upgrade-minutes"></span> 分钟有更高分才切）。</li>
           <li>System Default 同号自动去重，WSL 账号自动隔离；重置券支持手动二次确认兑换，或开启「到期前 10m 用券」在非 100% 满额时自动防浪费。</li>
           <li>API 网关保底保持 <code>model_provider = "openai"</code>，临时写入 <code>openai_base_url</code> 并原子切换 <code>auth.json</code>（备份原 OAuth），新老会话与回血还原全双向无缝。</li>
         </ul>
@@ -1276,12 +1291,31 @@
     return atIdx > 0 ? label.slice(0, atIdx) : label;
   }
 
+  function formatScoreTooltip(sb) {
+    if (!sb || !Number.isFinite(sb.baseScore)) return '';
+    const base = scoreFormat.format(sb.baseScore * 100);
+    const bonus = Number.isFinite(sb.expiryBonus) ? sb.expiryBonus * 100 : 0;
+    const hours = Number.isFinite(sb.hoursLeft) ? `${sb.hoursLeft < 10 ? Number(sb.hoursLeft.toFixed(1)) : Math.round(sb.hoursLeft)}h` : null;
+    if (sb.expiringSoon && bonus > 0) {
+      return `基础 ${base} + 临期加成 +${scoreFormat.format(bonus)}${hours ? `（周重置剩 ${hours}）` : ''}`;
+    }
+    if (bonus > 0) {
+      return `基础 ${base} + 1~3天倾斜 +${scoreFormat.format(bonus)}${hours ? `（周重置剩 ${hours}）` : ''}`;
+    }
+    return hours ? `基础 ${base}（周重置剩 ${hours}）` : `基础 ${base}`;
+  }
+
   function compactPolicy(state) {
     if (!state) return '等待读取…';
     if (state.paused) return '上次切换未确认，已暂停';
     const p = String(state.policy || '');
     if (p.startsWith('监控中：')) {
-      return `监控中 · 5h<${state.fiveHourLow ?? 10}% / 周<${state.weeklyLow ?? 1}% / ${state.upgradeMinutes ?? 60}m`;
+      const fiveLow = state.fiveHourLow ?? 10;
+      const weekLow = state.weeklyLow ?? 1;
+      if (state.switchStrategy === 'periodic-upgrade') {
+        return `监控中 · 5h<${fiveLow}% / 周<${weekLow}% / 满${state.upgradeMinutes ?? 60}m择优`;
+      }
+      return `监控中 · 5h<${fiveLow}% / 周<${weekLow}% / 24h临期抢占`;
     }
     if (p.startsWith('Orca 原生模式：')) return 'Orca 原生模式 · 仅监控与手动切号';
     if (p.includes('正在监控，任一可用账号恢复')) return 'API 保底中 · 等待账号回血自动切回';
@@ -1533,6 +1567,7 @@
     $('auto').disabled = $('mask').disabled = $('api-fallback').disabled = $('agy-auto-continue').disabled = blocked || !state;
     $('agy-five-hour-low').disabled = $('agy-weekly-low').disabled = blocked || !state;
     $('agy-src-orca').disabled = $('agy-src-cockpit').disabled = blocked || !state;
+    $('agy-strategy-expiry').disabled = $('agy-strategy-periodic').disabled = blocked || !state;
     $('toggle-provider').disabled = blocked || !state || !!state?.providerError;
     $('agy-reset-api-stats').disabled = blocked || !state || !(state.apiFallbackStats?.totalMs > 0);
     if (!state) return;
@@ -1547,8 +1582,11 @@
       if (document.activeElement !== $('agy-five-hour-low')) $('agy-five-hour-low').value = String(fiveHourLow);
       if (document.activeElement !== $('agy-weekly-low')) $('agy-weekly-low').value = String(weeklyLow);
     }
+    const agyIsPeriodic = state.switchStrategy === 'periodic-upgrade';
     $('agy-src-orca').setAttribute('aria-pressed', String(!cockpit));
     $('agy-src-cockpit').setAttribute('aria-pressed', String(cockpit));
+    $('agy-strategy-expiry').setAttribute('aria-pressed', String(!agyIsPeriodic));
+    $('agy-strategy-periodic').setAttribute('aria-pressed', String(agyIsPeriodic));
 
     const modeBadge = $('agy-mode-badge');
     if (inApiMode) {
@@ -1580,7 +1618,7 @@
     $('provider-mode').textContent = state.providerError ? '读取失败'
       : inApiMode ? (state.autoFallbackActive ? 'API 保底中' : '手动 API') : '账号模式';
     $('toggle-provider').textContent = inApiMode ? '切回账号' : '切至 API';
-    $('agy-settings-summary').textContent = `${cockpit ? 'Cockpit' : 'Orca'} · ${inApiMode ? 'API' : '账号'}`;
+    $('agy-settings-summary').textContent = `${cockpit ? 'Cockpit' : 'Orca'} · ${agyIsPeriodic ? '定时' : '临期'} · ${inApiMode ? 'API' : '账号'}`;
 
     const syncEl = $('sync');
     syncEl.textContent = state.switching ? '切换中…' : hasData ? ageText(state.syncedAt, now) : (state.error ? '失败' : '同步中…');
@@ -1683,6 +1721,12 @@
       if (item.selected && !item.active) badges.append(node('span', 'Orca 选中', 'badge warn'));
       if (item.id === state.nextId) badges.append(node('span', '候选', 'badge good'));
       if (item.excluded) badges.append(node('span', '已跳过', 'badge warn'));
+      if (live && item.scoreBreakdown?.expiringSoon) {
+        const eb = node('span', '临期优先', 'badge warn');
+        const tip = formatScoreTooltip(item.scoreBreakdown);
+        if (tip) eb.title = tip;
+        badges.append(eb);
+      }
       if (!item.fiveHour || !item.weekly) badges.append(node('span', '未知', 'badge'));
       else if (!item.valid || !live) badges.append(node('span', '过期', 'badge'));
       if (!item.active && !item.switchable && state.source === 'cockpit') {
@@ -1713,7 +1757,12 @@
       );
       const foot = node('div', null, 'account-foot');
       const meta = node('div', null, 'account-meta');
-      if (live && item.score != null) meta.append(node('span', `评分 ${scoreFormat.format(item.score * 100)}`, 'number'));
+      if (live && item.score != null) {
+        const scoreEl = node('span', `评分 ${scoreFormat.format(item.score * 100)}`, 'number');
+        const scoreTip = formatScoreTooltip(item.scoreBreakdown);
+        if (scoreTip) scoreEl.title = scoreTip;
+        meta.append(scoreEl);
+      }
       meta.append(node('span', item.updatedAt ? ageText(item.updatedAt, now) : '—', 'number'));
       foot.append(meta, actions);
 
@@ -1837,6 +1886,7 @@
 
     $('codex-src-orca').disabled = $('codex-src-cockpit').disabled = blocked || !state;
     $('codex-mode-plugin').disabled = $('codex-mode-native').disabled = blocked || !state;
+    $('codex-strategy-expiry').disabled = $('codex-strategy-periodic').disabled = blocked || !state;
     $('codex-fallback-mode').disabled = blocked || !state;
     $('codex-cockpit-active-refresh').disabled = blocked || !state;
     $('codex-auto-redeem').disabled = blocked || !state;
@@ -1903,10 +1953,13 @@
       }
     }
 
+    const codexIsPeriodic = state.switchStrategy === 'periodic-upgrade';
     $('codex-src-orca').setAttribute('aria-pressed', String(!cockpit));
     $('codex-src-cockpit').setAttribute('aria-pressed', String(cockpit));
     $('codex-mode-plugin').setAttribute('aria-pressed', String(!isNativeMode));
     $('codex-mode-native').setAttribute('aria-pressed', String(isNativeMode));
+    $('codex-strategy-expiry').setAttribute('aria-pressed', String(!codexIsPeriodic));
+    $('codex-strategy-periodic').setAttribute('aria-pressed', String(codexIsPeriodic));
     $('codex-cockpit-refresh-wrap').hidden = !cockpit;
     $('codex-relay-box').hidden = state.fallbackMode !== 'openai-relay';
     $('codex-custom-provider-box').hidden = state.fallbackMode !== 'custom-provider';
@@ -2045,7 +2098,7 @@
       : state.fallbackMode === 'openai-relay' ? relayHost
       : state.fallbackMode === 'system-default-api' ? 'System API'
       : state.fallbackProvider || '待选 Provider';
-    $('codex-settings-summary').textContent = `${cockpit ? 'Cockpit' : 'Orca'} · ${fbSummary}`;
+    $('codex-settings-summary').textContent = `${cockpit ? 'Cockpit' : 'Orca'} · ${codexIsPeriodic ? '定时' : '临期'} · ${fbSummary}`;
 
     const syncEl = $('codex-sync');
     syncEl.textContent = state.switching ? '切换中…' : hasData ? ageText(state.quotaUpdatedAt ?? state.checkedAt, now) : (state.error ? '失败' : '同步中…');
@@ -2422,6 +2475,12 @@
         badges.append(creditBadge);
       }
       if (item.excluded) badges.append(node('span', '已跳过', 'badge warn'));
+      if (live && !item.monthlyOnly && item.scoreBreakdown?.expiringSoon) {
+        const eb = node('span', '临期优先', 'badge warn');
+        const tip = formatScoreTooltip(item.scoreBreakdown);
+        if (tip) eb.title = tip;
+        badges.append(eb);
+      }
       if (item.monthlyOnly) {
         badges.append(node('span', '月度', 'badge info'));
       } else if (!item.fiveHour || !item.weekly) {
@@ -2447,7 +2506,12 @@
       }
       const foot = node('div', null, 'account-foot');
       const meta = node('div', null, 'account-meta');
-      if (live && !item.monthlyOnly && item.score != null) meta.append(node('span', `评分 ${scoreFormat.format(item.score * 100)}`, 'number'));
+      if (live && !item.monthlyOnly && item.score != null) {
+        const scoreEl = node('span', `评分 ${scoreFormat.format(item.score * 100)}`, 'number');
+        const scoreTip = formatScoreTooltip(item.scoreBreakdown);
+        if (scoreTip) scoreEl.title = scoreTip;
+        meta.append(scoreEl);
+      }
       meta.append(node('span', item.updatedAt ? ageText(item.updatedAt, now) : '—', 'number'));
       foot.append(meta, actions);
 
@@ -3601,6 +3665,8 @@
   $('agy-reset-api-stats').addEventListener('click', () => agyAction('preferences.set', { resetApiStats: true }, '已清零 Antigravity API 保底累计时长'));
   $('agy-src-orca').addEventListener('click', () => agyAction('preferences.set', { source: 'orca' }));
   $('agy-src-cockpit').addEventListener('click', () => agyAction('preferences.set', { source: 'cockpit' }));
+  $('agy-strategy-expiry').addEventListener('click', () => agyAction('preferences.set', { switchStrategy: 'low-and-expiry' }));
+  $('agy-strategy-periodic').addEventListener('click', () => agyAction('preferences.set', { switchStrategy: 'periodic-upgrade' }));
   $('auto').addEventListener('change', (event) => agyAction('preferences.set', { auto: event.target.checked }));
   function parseThresholdInput(el, fallback) {
     const num = Number(el.value);
@@ -3654,6 +3720,8 @@
   $('codex-src-cockpit').addEventListener('click', () => codexAction('codex.preferencesSet', { source: 'cockpit' }));
   $('codex-mode-plugin').addEventListener('click', () => codexAction('codex.preferencesSet', { automationMode: 'plugin' }));
   $('codex-mode-native').addEventListener('click', () => codexAction('codex.preferencesSet', { automationMode: 'orca-native' }));
+  $('codex-strategy-expiry').addEventListener('click', () => codexAction('codex.preferencesSet', { switchStrategy: 'low-and-expiry' }));
+  $('codex-strategy-periodic').addEventListener('click', () => codexAction('codex.preferencesSet', { switchStrategy: 'periodic-upgrade' }));
   $('codex-fallback-mode').addEventListener('change', (event) => {
     manualProviderEntry = false;
     void codexAction('codex.preferencesSet', { fallbackMode: event.target.value });

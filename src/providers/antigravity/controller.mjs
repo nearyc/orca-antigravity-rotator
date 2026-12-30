@@ -14,7 +14,7 @@ import {
   UPGRADE_MINUTES,
   WEEKLY_THRESHOLD,
 } from '../../core/config.mjs';
-import { chooseAutomaticTarget, rankAccounts } from '../../core/quota-policy.mjs';
+import { chooseAutomaticTarget, DEFAULT_SWITCH_STRATEGY, rankAccounts } from '../../core/quota-policy.mjs';
 import { createSafetyTracker } from '../../core/safety.mjs';
 import { createHistoryStore, maskableLabel, sanitizeExcluded } from '../../core/switch-history.mjs';
 import {
@@ -62,6 +62,7 @@ export function createAntigravityController(orca, {
     autoFallbackActive: false,
     fiveHourLow: FIVE_HOUR_THRESHOLD,
     weeklyLow: WEEKLY_THRESHOLD,
+    switchStrategy: DEFAULT_SWITCH_STRATEGY,
     autoContinue: false,
     excludedKeys: [],
     proxyOverrides: sanitizeProxyOverrides(config.agy_proxy_overrides),
@@ -196,6 +197,7 @@ export function createAntigravityController(orca, {
       autoFallbackActive: saved?.autoFallbackActive === true && providerState.mode === 'api',
       fiveHourLow: clampThreshold(saved?.fiveHourLow, FIVE_HOUR_THRESHOLD),
       weeklyLow: clampThreshold(saved?.weeklyLow, WEEKLY_THRESHOLD),
+      switchStrategy: saved?.switchStrategy === 'periodic-upgrade' ? 'periodic-upgrade' : DEFAULT_SWITCH_STRATEGY,
       autoContinue: saved?.autoContinue === true,
       apiFallbackStats: normalizeApiStats(saved?.apiFallbackStats, providerState.mode === 'api', now()),
       excludedKeys: sanitizeExcluded(saved?.excludedKeys),
@@ -246,16 +248,27 @@ export function createAntigravityController(orca, {
     return mail || account?.id || null;
   }
 
+  function autoTargetOptions() {
+    return { strategy: prefs.switchStrategy, upgradeMinutes: UPGRADE_MINUTES };
+  }
+
   function describeAutoReason(ranked, target) {
     const cur = ranked.current;
     if (cur?.low) {
       if (cur.lowReason === 'weekly') return `周额度低于 ${prefs.weeklyLow}%（余 ${cur.weekly.remaining}%）`;
       return `5h 额度低于 ${prefs.fiveHourLow}%（余 ${cur.fiveHour.remaining}%）`;
     }
-    if (cur?.score != null && target?.score != null) {
-      return `用满 ${UPGRADE_MINUTES} 分钟均衡轮换（${(cur.score * 100).toFixed(1)} 分 → ${(target.score * 100).toFixed(1)} 分）`;
+    const scores = cur?.score != null && target?.score != null
+      ? `评分 ${(cur.score * 100).toFixed(1)} → ${(target.score * 100).toFixed(1)}`
+      : null;
+    if (prefs.switchStrategy === 'low-and-expiry' && target?.expiringSoon) {
+      const h = target.scoreBreakdown?.hoursLeft;
+      const leftText = Number.isFinite(h) ? `周额度剩 ${h < 10 ? Number(h.toFixed(1)) : Math.round(h)}h` : '周额度即将重置';
+      return scores ? `临期抢占（${leftText}，${scores}）` : `临期抢占（${leftText}）`;
     }
-    return `用满 ${UPGRADE_MINUTES} 分钟均衡轮换`;
+    return scores
+      ? `用满 ${UPGRADE_MINUTES} 分钟均衡轮换（${scores}）`
+      : `用满 ${UPGRADE_MINUTES} 分钟均衡轮换`;
   }
 
   function toStorablePrefs(value) {
@@ -358,7 +371,8 @@ export function createAntigravityController(orca, {
       policy = prefs.apiFallback
         ? (allLow ? `所有可用账号额度均低于阈值（5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}%），等待切 API 保底` : '当前额度低，但仍有账号额度未知或过期，暂不切 API 保底')
         : '当前额度低，暂无可切换且额度充足的备用账号';
-    } else if (chooseAutomaticTarget({ current, alternative }, activeSince, at, UPGRADE_MINUTES)) policy = '已找到符合轮换条件的账号，等待下一次自动检查';
+    } else if (chooseAutomaticTarget({ current, alternative }, activeSince, at, autoTargetOptions())) policy = '已找到符合轮换条件的账号，等待下一次自动检查';
+    else if (prefs.switchStrategy === 'low-and-expiry') policy = `监控中：5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}% 切换，24h 临期号出现可提前抢占`;
     else policy = `监控中：5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}% 提前切换，满 ${UPGRADE_MINUTES} 分钟有更高分才切换`;
     const recommendedId = !error && !limit && !raw?.identityUnavailable && best && !best.active ? best.id : null;
     const recommendation = error ? '账号读取失败，无法推荐。'
@@ -389,10 +403,11 @@ export function createAntigravityController(orca, {
       poolSummary, switchHistory: historyStore.project(raw?.accounts, prefs.masked),
       intervalSeconds: POLL_SECONDS, lowQuota: prefs.fiveHourLow,
       fiveHourLow: prefs.fiveHourLow, weeklyLow: prefs.weeklyLow,
+      switchStrategy: prefs.switchStrategy,
       upgradeMinutes: UPGRADE_MINUTES,
       policy, model: null, recommendedId, recommendation,
       nextId: !error && !raw?.identityUnavailable && current ? alternative?.id ?? null : null,
-      accounts: accounts.map(({ id, email, index, active, updatedAt, fiveHour, weekly, valid, low, score, switchable, excluded, proxyUnhealthy }) => {
+      accounts: accounts.map(({ id, email, index, active, updatedAt, fiveHour, weekly, valid, low, score, scoreBreakdown, switchable, excluded, proxyUnhealthy }) => {
         const rawEntry = raw?.accounts.find((item) => item.id === id);
         const proxy = pickProxyForAccount({ id, email }, effectiveProxyPool(), effectiveProxyOverrides(), effectiveDefaultProxyUrl());
         const online = proxy.url ? (proxyHealth[proxy.url] ?? true) : true;
@@ -400,7 +415,7 @@ export function createAntigravityController(orca, {
         return {
           id, label: prefs.masked ? `账号 ${index + 1}` : email || `账号 ${index + 1}（邮箱未提供）`,
           active, selected: rawEntry?.selected ?? active, excluded,
-          updatedAt, fiveHour, weekly, valid, low, score, switchable,
+          updatedAt, fiveHour, weekly, valid, low, score, scoreBreakdown, switchable,
           unswitchableReason: rawEntry?.unswitchableReason ?? null,
           proxy: { ...proxy, online, probe, unhealthy: Boolean(proxyUnhealthy) },
         };
@@ -538,7 +553,7 @@ export function createAntigravityController(orca, {
         if (automatically) {
           const at = now();
           const rankedChecked = rankAccounts(checked, at, rankingOptions());
-          const expectedId = recovering ? rankedChecked.best?.id : chooseAutomaticTarget(rankedChecked, activeSince, at, UPGRADE_MINUTES)?.id;
+          const expectedId = recovering ? rankedChecked.best?.id : chooseAutomaticTarget(rankedChecked, activeSince, at, autoTargetOptions())?.id;
           if (expectedId !== targetId) {
             return refusal('额度状态已变化，已取消自动切换。');
           }
@@ -800,7 +815,7 @@ export function createAntigravityController(orca, {
         return;
       }
       if (!raw.chatUsesAgy || raw.identityUnavailable) return;
-      const target = chooseAutomaticTarget(ranked, activeSince, at, UPGRADE_MINUTES);
+      const target = chooseAutomaticTarget(ranked, activeSince, at, autoTargetOptions());
       if (target) {
         await select(target.id, true, { reason: describeAutoReason(ranked, target) });
       } else if (prefs.apiFallback && ranked.allLow) {
@@ -996,6 +1011,9 @@ export function createAntigravityController(orca, {
     const thresholdChanged = input?.fiveHourLow !== undefined || input?.weeklyLow !== undefined;
     if (input?.fiveHourLow !== undefined) next.fiveHourLow = clampThreshold(input.fiveHourLow, next.fiveHourLow);
     if (input?.weeklyLow !== undefined) next.weeklyLow = clampThreshold(input.weeklyLow, next.weeklyLow);
+    const strategyChanged = (input?.switchStrategy === 'low-and-expiry' || input?.switchStrategy === 'periodic-upgrade') &&
+      input.switchStrategy !== prefs.switchStrategy;
+    if (strategyChanged) next.switchStrategy = input.switchStrategy;
     if (input?.resetApiStats === true) {
       next.apiFallbackStats = {
         totalMs: 0,
@@ -1030,7 +1048,7 @@ export function createAntigravityController(orca, {
       return refusal('无法保存面板偏好。');
     } finally { saving = false; }
     if (changeSource && !disposed) await refresh(false, false);
-    else if ((shouldResume || (thresholdChanged && next.auto)) && !disposed) await refresh(true, false);
+    else if ((shouldResume || ((thresholdChanged || strategyChanged) && next.auto)) && !disposed) await refresh(true, false);
     return { success: true };
   }
 

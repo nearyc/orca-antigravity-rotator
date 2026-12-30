@@ -1688,3 +1688,106 @@ test('withCodexOrcaIdentity classifies Cockpit API_KEY providers as api_key_acco
   assert.equal(mapped.accounts[0].unswitchableReason, 'api_key_account');
   assert.equal(mapped.accounts[0].switchable, false);
 });
+
+test('Codex default low-and-expiry holds steady past 60m, preempts 24h expiring account after 15m debounce, and persists switchStrategy', async (t) => {
+  let at = NOW;
+  let active = 'norm';
+  let expiringReset = NOW + 120 * HOUR;
+  const writes = [];
+  const sharedStore = new Map([
+    ['account-panel-preferences', { pool: 'gemini', auto: false }],
+    ['account-switch-history', []],
+    ['codex-panel-preferences', { auto: true, automationMode: 'plugin', source: 'orca' }],
+    ['codex-switch-history', []],
+  ]);
+
+  const makeRl = (fiveRem, weekRem, weekResetsAt) => ({
+    ...codexRateLimit(100 - fiveRem, 100 - weekRem, { updatedAt: at }),
+    session: { usedPercent: 100 - fiveRem, windowMinutes: 300, resetsAt: at + 3 * HOUR },
+    weekly: { usedPercent: 100 - weekRem, windowMinutes: 10080, resetsAt: weekResetsAt },
+  });
+
+  const runCodex = async (args) => {
+    if (args[1] === 'select') {
+      active = args[5];
+      writes.push(active);
+      return {
+        accounts: [
+          codexAccountRow('norm', 'norm@example.test'),
+          codexAccountRow('high', 'high@example.test'),
+          codexAccountRow('exp', 'exp@example.test'),
+        ],
+        activeAccountId: active,
+        activeAccountIdsByRuntime: { host: active, wsl: {} },
+      };
+    }
+    const rls = {
+      norm: makeRl(50, 60, at + 140 * HOUR),
+      high: makeRl(100, 95, at + 160 * HOUR),
+      exp: makeRl(90, 30, expiringReset),
+    };
+    return {
+      codex: {
+        accounts: [
+          codexAccountRow('norm', 'norm@example.test'),
+          codexAccountRow('high', 'high@example.test'),
+          codexAccountRow('exp', 'exp@example.test'),
+        ],
+        activeAccountId: active,
+        activeAccountIdsByRuntime: { host: active, wsl: {} },
+        systemDefault: { hasAuth: false, authKind: 'none' },
+      },
+      rateLimits: {
+        codex: rls[active],
+        inactiveCodexAccounts: Object.entries(rls)
+          .filter(([id]) => id !== active)
+          .map(([accountId, rateLimits]) => ({ accountId, rateLimits })),
+      },
+    };
+  };
+
+  const h1 = codexHarness(t, { now: () => at, runCodex, store: sharedStore });
+  const init = await h1.handlers.get('codex.refresh')();
+  assert.equal(init.switchStrategy, 'low-and-expiry');
+  assert.match(init.policy, /24h 临期号出现可提前抢占/);
+  assert.equal(init.accounts.find((x) => x.id === 'exp').scoreBreakdown?.expiringSoon, false);
+
+  // At 14m stay with expiring account present, debounce blocks preemption.
+  expiringReset = at + 2.5 * HOUR;
+  at += 14 * 60_000;
+  await h1.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(writes, []);
+
+  // At 90m stay with non-expiring backup, default low-and-expiry holds steady.
+  expiringReset = at + 120 * HOUR;
+  at += 76 * 60_000;
+  await h1.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(writes, []);
+
+  // Once expiring backup returns within 24h (stay >= 15m), preempts with 临期抢占 reason.
+  expiringReset = at + 2.5 * HOUR;
+  await h1.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(writes, ['exp']);
+  const afterPreempt = await h1.handlers.get('codex.read')();
+  assert.equal(afterPreempt.accounts.find((x) => x.id === 'exp').scoreBreakdown?.expiringSoon, true);
+  assert.match(afterPreempt.switchHistory[0].reason, /临期抢占（周额度剩 2\.5h，评分 /);
+
+  // Switch to periodic-upgrade, verify persistence across reload, and rotate after 60m.
+  await h1.handlers.get('codex.preferencesSet')({ switchStrategy: 'periodic-upgrade' });
+  assert.equal(sharedStore.get('codex-panel-preferences').switchStrategy, 'periodic-upgrade');
+  active = 'norm';
+  expiringReset = at + 140 * HOUR;
+  const h2 = codexHarness(t, { now: () => at, runCodex, store: sharedStore });
+  const reloaded = await h2.handlers.get('codex.refresh')();
+  assert.equal(reloaded.switchStrategy, 'periodic-upgrade');
+  assert.match(reloaded.policy, /满 60 分钟有更高分才切换/);
+  at += 61 * 60_000;
+  await h2.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(writes, ['exp', 'high']);
+  const afterPeriodic = await h2.handlers.get('codex.read')();
+  assert.match(afterPeriodic.switchHistory[0].reason, /用满 60 分钟均衡轮换（评分 /);
+});
