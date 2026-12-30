@@ -303,7 +303,7 @@ function consumeBalancedContainer(text, startIdx, outerQuote = '') {
         continue;
       }
       if (inString) {
-        i += slashes > 1 ? slashes - 1 : (i + 1 < text.length ? 1 : 0);
+        i += (slashes % 2 === 1 && i + slashes < text.length) ? slashes : slashes - 1;
         continue;
       }
       i += slashes - 1;

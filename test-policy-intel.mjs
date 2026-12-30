@@ -3251,6 +3251,7 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
     { name: 'esc_cookie_json_payload', input: 'payload="{\\"cookie\\":\\"sid=DEMO_A; b=DEMO_B\\",\\"safe\\":\\"S_ESC_CK_OK\\"}"', leaks: ['DEMO_A', 'DEMO_B', 'sid='], mustKeep: ['S_ESC_CK_OK'] },
     { name: 'esc_nl_arr_in_quote', input: 'note="token=\n  [\\"DEMO_A\\"]" S_ESC_NL_ARR_OK', leaks: ['DEMO_A'], mustKeep: ['S_ESC_NL_ARR_OK'] },
     { name: 'cookie_space_nl_in_quote', input: 'note="Cookie: \nS_CK_SP_NL_OK', leaks: [], mustKeep: ['S_CK_SP_NL_OK'] },
+    { name: 'bs3_arr_escape', input: 'ctx {"access_token": ["a\\\\\\"b]", "DEMO_B"], "safe": "S_BS3_OK"}', leaks: ['DEMO_B'], mustKeep: ['S_BS3_OK'] },
   ];
   // Exact R13 regression output assertions
   assert.equal(cleanRedactedText('note="Cookie: token=[MASKED]; sid=DEMO_B"'), 'note="Cookie: [REDACTED]"');
