@@ -914,3 +914,89 @@ test('IQ monitor auto-ensures silent group on boot & quarantine, reconciles exte
   const ensureCtrl = await ctrl.iqEnsureSilentGroup();
   assert.equal(ensureCtrl.success, true);
 });
+
+test('resolveCockpitCliPath and createCockpitCli discover custom installs, PATH, COCKPIT_CLI_PATH dir, extraDirs, and give actionable error', async () => {
+  // ProgramFiles
+  assert.equal(
+    resolveCockpitCliPath({
+      platform: 'win32',
+      env: { PROGRAMFILES: 'C:\\Program Files' },
+      exists: (p) => p === 'C:\\Program Files\\Cockpit Tools\\cockpit-cli-bundled.exe',
+    }),
+    'C:\\Program Files\\Cockpit Tools\\cockpit-cli-bundled.exe',
+  );
+  // PATH
+  assert.equal(
+    resolveCockpitCliPath({
+      platform: 'win32',
+      env: { PATH: 'C:\\Windows\\System32;E:\\Bin\\Cockpit' },
+      exists: (p) => p === 'E:\\Bin\\Cockpit\\cockpit-cli-bundled.exe',
+    }),
+    'E:\\Bin\\Cockpit\\cockpit-cli-bundled.exe',
+  );
+  // COCKPIT_CLI_PATH as directory
+  assert.equal(
+    resolveCockpitCliPath({
+      platform: 'win32',
+      env: { COCKPIT_CLI_PATH: 'F:\\CustomCockpit' },
+      exists: (p) => p === 'F:\\CustomCockpit\\cockpit-cli-bundled.exe',
+    }),
+    'F:\\CustomCockpit\\cockpit-cli-bundled.exe',
+  );
+  // extraDirs with legacy cockpit-cli.exe filename
+  assert.equal(
+    resolveCockpitCliPath({
+      platform: 'win32',
+      env: {},
+      extraDirs: ['D:\\Apps\\Cockpit Tools'],
+      exists: (p) => p === 'D:\\Apps\\Cockpit Tools\\cockpit-cli.exe',
+    }),
+    'D:\\Apps\\Cockpit Tools\\cockpit-cli.exe',
+  );
+
+  // createCockpitCli falls back to async discoverInstallDirs when sync lookup misses, then caches it
+  const invoked = [];
+  let discoverCalls = 0;
+  const discoveredBin = 'D:\\Tools\\Cockpit Tools\\cockpit-cli-bundled.exe';
+  const cli = createCockpitCli({
+    platform: 'win32',
+    env: {},
+    exists: (p) => p === discoveredBin,
+    discoverInstallDirs: async () => {
+      discoverCalls += 1;
+      return ['D:\\Tools\\Cockpit Tools'];
+    },
+    execCli: async (bin, args) => {
+      invoked.push({ bin, args });
+      return { stdout: 'null' };
+    },
+  });
+  assert.equal(cli.isAvailable(), false);
+  assert.equal(await cli.pelicanActive(), null);
+  assert.equal(discoverCalls, 1);
+  assert.equal(cli.isAvailable(), true);
+  assert.equal(invoked[0].bin, discoveredBin);
+  await cli.pelicanActive();
+  assert.equal(discoverCalls, 1, 'cached discovered dir should avoid re-probing');
+
+  // Missing everywhere -> actionable message + negative cache prevents hammering
+  let missDiscoverCalls = 0;
+  let clock = NOW;
+  const missingCli = createCockpitCli({
+    platform: 'win32',
+    env: {},
+    exists: () => false,
+    now: () => clock,
+    discoverInstallDirs: async () => {
+      missDiscoverCalls += 1;
+      return [];
+    },
+    execCli: async () => ({ stdout: 'null' }),
+  });
+  await assert.rejects(() => missingCli.pelicanActive(), /升级至最新版.*COCKPIT_CLI_PATH/);
+  await assert.rejects(() => missingCli.pelicanActive(), /升级至最新版.*COCKPIT_CLI_PATH/);
+  assert.equal(missDiscoverCalls, 1, 'negative cache should suppress immediate re-probe');
+  clock += 5 * 60_000 + 1;
+  await assert.rejects(() => missingCli.pelicanActive(), /升级至最新版.*COCKPIT_CLI_PATH/);
+  assert.equal(missDiscoverCalls, 2);
+});

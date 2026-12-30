@@ -40,21 +40,24 @@ function findExportedNamesInSource(source, targets) {
   return matched;
 }
 
-function findLatestLmfpdPackageDir(explicitDir) {
-  if (explicitDir && existsSync(join(explicitDir, 'data', 'unified_bank.json'))) {
+export function findLatestLmfpdPackageDir(explicitDir, { cacheRoot = tmpdir() } = {}) {
+  if (explicitDir && existsSync(join(explicitDir, 'data', 'unified_bank.json')) && existsSync(join(explicitDir, 'bin'))) {
     return explicitDir;
   }
-  const root = tmpdir();
+  const nodePkg = join(cacheRoot, 'orca-rotator-lmfpd', 'node_modules', 'lmfpd');
+  if (existsSync(join(nodePkg, 'data', 'unified_bank.json')) && existsSync(join(nodePkg, 'bin'))) {
+    return nodePkg;
+  }
   let entries = [];
   try {
-    entries = readdirSync(root);
+    entries = readdirSync(cacheRoot);
   } catch {
     return null;
   }
   const candidates = [];
   for (const name of entries) {
     if (!/^bunx-.*-lmfpd/i.test(name)) continue;
-    const pkgDir = join(root, name, 'node_modules', 'lmfpd');
+    const pkgDir = join(cacheRoot, name, 'node_modules', 'lmfpd');
     const bankPath = join(pkgDir, 'data', 'unified_bank.json');
     const binDir = join(pkgDir, 'bin');
     if (existsSync(bankPath) && existsSync(binDir)) {
@@ -133,7 +136,7 @@ async function main() {
     await loadLmfpdExports(pkgDir);
 
   const [bank, detector] = await Promise.all([
-    Bun.file(join(pkgDir, 'data', 'unified_bank.json')).json(),
+    Promise.resolve().then(() => JSON.parse(readFileSync(join(pkgDir, 'data', 'unified_bank.json'), 'utf8'))),
     readDetector(),
   ]);
   if (!supportsSharedDetector(bank, detector)) {

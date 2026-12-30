@@ -1,10 +1,15 @@
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, statSync } from 'node:fs';
+import { posix, win32 } from 'node:path';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+const DISCOVERY_TIMEOUT_MS = 4_000;
+const NEGATIVE_CACHE_MS = 5 * 60_000;
 const MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 const SAFE_ID_RE = /^[\w.-]{1,160}$/;
+const CLI_NAMES_WIN = ['cockpit-cli-bundled.exe', 'cockpit-cli.exe'];
+const CLI_NAMES_POSIX = ['cockpit-cli-bundled', 'cockpit-cli'];
+const CLI_NOT_FOUND_MESSAGE = '未找到 Cockpit CLI（cockpit-cli-bundled.exe）：请将 Cockpit Tools 升级至最新版（≥1.7），或在环境变量 COCKPIT_CLI_PATH 中指定自定义安装路径。';
 
 function assertSafeIds(ids) {
   if (!Array.isArray(ids) || ids.length === 0) {
@@ -29,24 +34,123 @@ function cleanArg(value, label) {
   return text;
 }
 
-export function resolveCockpitCliPath({ cliPath = null, env = process.env, exists = existsSync } = {}) {
-  if (typeof cliPath === 'string' && cliPath.trim()) {
-    return exists(cliPath.trim()) ? cliPath.trim() : null;
-  }
-  const envPath = env?.COCKPIT_CLI_PATH?.trim();
-  if (envPath && exists(envPath)) return envPath;
+function cliNamesForPlatform(platform) {
+  return platform === 'win32' ? CLI_NAMES_WIN : CLI_NAMES_POSIX;
+}
 
-  const localAppData = env?.LOCALAPPDATA?.trim();
-  if (localAppData) {
-    const candidate = join(localAppData, 'Cockpit Tools', 'cockpit-cli-bundled.exe');
-    if (exists(candidate)) return candidate;
+function isExecutableTarget(target, exists) {
+  if (!exists(target)) return false;
+  if (exists !== existsSync) return true;
+  try {
+    return statSync(target).isFile();
+  } catch {
+    return false;
   }
-  const userProfile = env?.USERPROFILE?.trim();
-  if (userProfile) {
-    const candidate = join(userProfile, 'AppData', 'Local', 'Cockpit Tools', 'cockpit-cli-bundled.exe');
-    if (exists(candidate)) return candidate;
+}
+
+function findCliInDir(dir, p, names, exists) {
+  const cleaned = typeof dir === 'string' ? dir.trim().replace(/^"(.*)"$/, '$1') : '';
+  if (!cleaned) return null;
+  for (const name of names) {
+    const candidate = p.join(cleaned, name);
+    if (isExecutableTarget(candidate, exists)) return candidate;
   }
   return null;
+}
+
+function resolveExplicitTarget(rawTarget, p, names, exists) {
+  const cleaned = typeof rawTarget === 'string' ? rawTarget.trim().replace(/^"(.*)"$/, '$1') : '';
+  if (!cleaned) return null;
+  const inDir = findCliInDir(cleaned, p, names, exists);
+  if (inDir) return inDir;
+  return isExecutableTarget(cleaned, exists) ? cleaned : null;
+}
+
+export function resolveCockpitCliPath({
+  cliPath = null,
+  env = process.env,
+  exists = existsSync,
+  platform = process.platform,
+  extraDirs = [],
+} = {}) {
+  const isWin = platform === 'win32';
+  const p = isWin ? win32 : posix;
+  const names = cliNamesForPlatform(platform);
+
+  if (typeof cliPath === 'string' && cliPath.trim()) {
+    return resolveExplicitTarget(cliPath, p, names, exists);
+  }
+  const envPath = env?.COCKPIT_CLI_PATH?.trim();
+  if (envPath) {
+    const resolvedEnv = resolveExplicitTarget(envPath, p, names, exists);
+    if (resolvedEnv) return resolvedEnv;
+  }
+
+  const candidateDirs = [];
+  if (Array.isArray(extraDirs)) {
+    for (const d of extraDirs) {
+      if (typeof d === 'string' && d.trim()) candidateDirs.push(d.trim());
+    }
+  }
+  if (isWin) {
+    const localAppData = env?.LOCALAPPDATA?.trim();
+    if (localAppData) candidateDirs.push(p.join(localAppData, 'Cockpit Tools'));
+    const userProfile = env?.USERPROFILE?.trim();
+    if (userProfile) candidateDirs.push(p.join(userProfile, 'AppData', 'Local', 'Cockpit Tools'));
+    const progFiles = env?.PROGRAMFILES?.trim() || env?.ProgramFiles?.trim();
+    if (progFiles) candidateDirs.push(p.join(progFiles, 'Cockpit Tools'));
+    const progFiles86 = env?.['PROGRAMFILES(X86)']?.trim() || env?.['ProgramFiles(x86)']?.trim();
+    if (progFiles86) candidateDirs.push(p.join(progFiles86, 'Cockpit Tools'));
+  }
+  const rawPath = isWin ? (env?.PATH || env?.Path || '') : (env?.PATH || '');
+  for (const dir of rawPath.split(isWin ? ';' : ':')) {
+    if (dir.trim()) candidateDirs.push(dir.trim());
+  }
+
+  const seen = new Set();
+  for (const dir of candidateDirs) {
+    const key = isWin ? dir.toLowerCase() : dir;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const found = findCliInDir(dir, p, names, exists);
+    if (found) return found;
+  }
+  return null;
+}
+
+const WIN_DISCOVER_SCRIPT = [
+  "$ErrorActionPreference='SilentlyContinue'",
+  '$dirs = @()',
+  "Get-Process -Name 'cockpit-tools' | ForEach-Object { if ($_.Path) { $dirs += (Split-Path $_.Path -Parent) } }",
+  "if (-not $dirs) { Get-CimInstance Win32_Process -Filter \"Name='cockpit-tools.exe'\" | ForEach-Object { if ($_.ExecutablePath) { $dirs += (Split-Path $_.ExecutablePath -Parent) } } }",
+  "$roots = @('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')",
+  "Get-ItemProperty -Path $roots | Where-Object { $_.DisplayName -like '*Cockpit*' } | ForEach-Object {",
+  "  if ($_.InstallLocation) { $dirs += $_.InstallLocation.Trim('\"') }",
+  "  elseif ($_.UninstallString) { $u = $_.UninstallString.Trim(); if ($u.StartsWith('\"')) { $u = ($u -replace '^\"([^\"]+)\".*$','$1') } else { $u = ($u -replace '\\s+.*$','') }; if ($u) { $dirs += (Split-Path $u -Parent) } }",
+  '}',
+  "$dirs | Where-Object { $_ -and $_.Trim() } | ForEach-Object { $_.Trim().Trim('\"') } | Select-Object -Unique",
+].join('; ');
+
+export async function discoverCockpitInstallDirsWindows({
+  execProc = null,
+  platform = process.platform,
+  timeoutMs = DISCOVERY_TIMEOUT_MS,
+} = {}) {
+  if (platform !== 'win32' && !execProc) return [];
+  try {
+    const out = execProc
+      ? await execProc('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', WIN_DISCOVER_SCRIPT], { timeoutMs })
+      : await defaultExecCli('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', WIN_DISCOVER_SCRIPT], { timeoutMs });
+    const stdout = typeof out === 'string' ? out : out?.stdout ?? '';
+    return Array.from(new Set(
+      String(stdout)
+        .split(/\r?\n/)
+        .map((line) => line.trim().replace(/^"(.*)"$/, '$1').trim())
+        .filter(Boolean),
+    ));
+  } catch {
+    return [];
+  }
 }
 
 export function defaultExecCli(binaryPath, args, { timeoutMs = DEFAULT_TIMEOUT_MS, env = process.env } = {}) {
@@ -88,12 +192,74 @@ export function createCockpitCli({
   env = process.env,
   execCli = null,
   exists = existsSync,
+  platform = process.platform,
+  discoverInstallDirs = null,
+  now = Date.now,
   timeoutMs = DEFAULT_TIMEOUT_MS,
 } = {}) {
+  const pathHelper = platform === 'win32' ? win32 : posix;
+  let cachedDiscoveredDir = null;
+  let lastDiscoveryFailAt = 0;
+  let discoveryInFlight = null;
+
+  function resolveSyncBinary() {
+    if (cachedDiscoveredDir) {
+      const fromCache = resolveCockpitCliPath({ cliPath, env, exists, platform, extraDirs: [cachedDiscoveredDir] });
+      if (fromCache) return fromCache;
+      cachedDiscoveredDir = null;
+    }
+    return resolveCockpitCliPath({ cliPath, env, exists, platform });
+  }
+
+  async function discoverAsyncBinary() {
+    const canDiscover = Boolean(discoverInstallDirs) || platform === 'win32';
+    if (!canDiscover) return null;
+    if (lastDiscoveryFailAt > 0 && (now() - lastDiscoveryFailAt) < NEGATIVE_CACHE_MS) {
+      return null;
+    }
+    if (!discoveryInFlight) {
+      discoveryInFlight = (async () => {
+        try {
+          const dirs = discoverInstallDirs
+            ? await discoverInstallDirs()
+            : await discoverCockpitInstallDirsWindows({ platform });
+          const found = resolveCockpitCliPath({
+            cliPath,
+            env,
+            exists,
+            platform,
+            extraDirs: Array.isArray(dirs) ? dirs : [],
+          });
+          if (found) {
+            cachedDiscoveredDir = pathHelper.dirname(found);
+            lastDiscoveryFailAt = 0;
+          } else {
+            cachedDiscoveredDir = null;
+            lastDiscoveryFailAt = now();
+          }
+          return found;
+        } catch {
+          cachedDiscoveredDir = null;
+          lastDiscoveryFailAt = now();
+          return null;
+        } finally {
+          discoveryInFlight = null;
+        }
+      })();
+    }
+    return discoveryInFlight;
+  }
+
   async function invoke(args, { allowNull = false, callTimeoutMs = timeoutMs } = {}) {
-    const binary = execCli ? (cliPath || 'cockpit-cli-bundled.exe') : resolveCockpitCliPath({ cliPath, env, exists });
+    let binary = null;
+    if (execCli && !discoverInstallDirs) {
+      binary = cliPath || 'cockpit-cli-bundled.exe';
+    } else {
+      binary = resolveSyncBinary();
+      if (!binary) binary = await discoverAsyncBinary();
+    }
     if (!binary) {
-      throw new Error('未找到 Cockpit CLI（cockpit-cli-bundled.exe）。');
+      throw new Error(CLI_NOT_FOUND_MESSAGE);
     }
     const runner = execCli ?? defaultExecCli;
     const result = await runner(binary, args, { timeoutMs: callTimeoutMs, env });
@@ -102,7 +268,7 @@ export function createCockpitCli({
   }
 
   return {
-    isAvailable: () => Boolean(execCli || resolveCockpitCliPath({ cliPath, env, exists })),
+    isAvailable: () => Boolean((execCli && !discoverInstallDirs) || resolveSyncBinary()),
 
     async pelicanStartFingerprint(accountId, { model = 'gpt-6.3-astra', concurrency = 1 } = {}) {
       const [id] = assertSafeIds([accountId]);

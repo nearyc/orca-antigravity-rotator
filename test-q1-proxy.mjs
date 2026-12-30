@@ -5,7 +5,8 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { loadLmfpdExports } from './src/providers/codex/lmfpd-batch-runner.mjs';
+import { findLatestLmfpdPackageDir, loadLmfpdExports } from './src/providers/codex/lmfpd-batch-runner.mjs';
+import { resolveNpmInstallSpec } from './src/providers/codex/q1-monitor.mjs';
 import {
   classifyLmfpdSample,
   createQ1Monitor,
@@ -539,4 +540,67 @@ test('empty default upstream returns 503/missing_upstream, hot-updates via setCo
   t.after(() => monSaved.dispose());
   await monSaved.ready;
   assert.equal(monSaved.snapshot().config.upstreamBaseUrl, 'https://saved.example.com/v1');
+});
+
+test('lmfpd runner is pure Node (zero Bun. API), prefers orca-rotator-lmfpd cache, and resolves npm-cli/npm/bunx cleanly', (t) => {
+  const runnerSrc = readFileSync(new URL('./src/providers/codex/lmfpd-batch-runner.mjs', import.meta.url), 'utf8');
+  assert.equal(/\bBun\./.test(runnerSrc), false, 'lmfpd-batch-runner.mjs must not depend on Bun.* APIs');
+
+  const cacheRoot = mkdtempSync(join(tmpdir(), 'lmfpd-cache-order-'));
+  t.after(() => rmSync(cacheRoot, { recursive: true, force: true }));
+  const makePkg = (rel) => {
+    const pkgDir = join(cacheRoot, rel, 'node_modules', 'lmfpd');
+    mkdirSync(join(pkgDir, 'data'), { recursive: true });
+    mkdirSync(join(pkgDir, 'bin'), { recursive: true });
+    writeFileSync(join(pkgDir, 'data', 'unified_bank.json'), '{}', 'utf8');
+    return pkgDir;
+  };
+  const bunxDir = makePkg('bunx-1234-lmfpd');
+  assert.equal(findLatestLmfpdPackageDir(null, { cacheRoot }), bunxDir);
+  const nodeDir = makePkg('orca-rotator-lmfpd');
+  assert.equal(findLatestLmfpdPackageDir(null, { cacheRoot }), nodeDir);
+  const explicitDir = makePkg('explicit');
+  assert.equal(findLatestLmfpdPackageDir(explicitDir, { cacheRoot }), explicitDir);
+
+  // resolveNpmInstallSpec priority: npm-cli.js -> npm -> bunx -> null
+  const specCli = resolveNpmInstallSpec({
+    platform: 'win32',
+    execPath: 'C:\\Orca\\node.exe',
+    env: {},
+    cacheDir: 'C:\\Temp\\lmfpd',
+    exists: (p) => p === 'C:\\Orca\\node_modules\\npm\\bin\\npm-cli.js',
+  });
+  assert.equal(specCli?.kind, 'npm-cli');
+  assert.equal(specCli?.cmd, 'C:\\Orca\\node.exe');
+  assert.equal(specCli?.args[0], 'C:\\Orca\\node_modules\\npm\\bin\\npm-cli.js');
+  assert.ok(specCli?.args.includes('lmfpd@latest'));
+
+  const specNpm = resolveNpmInstallSpec({
+    platform: 'win32',
+    execPath: 'C:\\Orca\\node.exe',
+    env: { PATH: 'C:\\Tools\\nodejs', ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    cacheDir: 'C:\\Temp\\lmfpd',
+    exists: (p) => p === 'C:\\Tools\\nodejs\\npm.cmd',
+  });
+  assert.equal(specNpm?.kind, 'npm');
+  assert.equal(specNpm?.cmd, 'C:\\Windows\\System32\\cmd.exe');
+  assert.deepEqual(specNpm?.args.slice(0, 4), ['/d', '/s', '/c', 'npm']);
+
+  const specBunx = resolveNpmInstallSpec({
+    platform: 'win32',
+    execPath: 'C:\\Orca\\node.exe',
+    env: { USERPROFILE: 'C:\\Users\\alice' },
+    cacheDir: 'C:\\Temp\\lmfpd',
+    exists: (p) => p === 'C:\\Users\\alice\\.bun\\bin\\bunx.exe',
+  });
+  assert.equal(specBunx?.kind, 'bunx');
+  assert.equal(specBunx?.cmd, 'C:\\Users\\alice\\.bun\\bin\\bunx.exe');
+  assert.deepEqual(specBunx?.args, ['lmfpd@latest', '--help']);
+
+  assert.equal(resolveNpmInstallSpec({
+    platform: 'win32',
+    execPath: 'C:\\Orca\\node.exe',
+    env: {},
+    exists: () => false,
+  }), null);
 });

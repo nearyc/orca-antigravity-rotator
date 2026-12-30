@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cleanText } from '../../core/switch-history.mjs';
 import { defaultCockpitProvidersPath, readQ1ProviderRoutingStatus } from './cockpit-local-access.mjs';
+import { findLatestLmfpdPackageDir } from './lmfpd-batch-runner.mjs';
 import { DEFAULT_BLOCKED_PATTERNS, DEFAULT_Q1_PROXY_PORT, DEFAULT_Q1_UPSTREAM_URL, normalizeBlockedPatterns } from './q1-proxy.mjs';
 
 const MINUTE = 60_000;
@@ -154,17 +155,81 @@ export function evaluateQ1Round(results, targetModel = DEFAULT_Q1_CONFIG.model) 
   };
 }
 
-function hasCachedLmfpd() {
-  try {
-    const root = tmpdir();
-    for (const name of readdirSync(root)) {
-      if (!/^bunx-.*-lmfpd/i.test(name)) continue;
-      if (existsSync(join(root, name, 'node_modules', 'lmfpd', 'data', 'unified_bank.json'))) {
-        return true;
+export function findCachedLmfpdDir({ cacheRoot = tmpdir() } = {}) {
+  return findLatestLmfpdPackageDir(null, { cacheRoot });
+}
+
+export function resolveNpmInstallSpec({
+  execPath = process.execPath,
+  env = process.env,
+  platform = process.platform,
+  exists = existsSync,
+  cacheDir = join(tmpdir(), 'orca-rotator-lmfpd'),
+} = {}) {
+  const isWin = platform === 'win32';
+  const p = isWin ? win32 : posix;
+  const pathSep = isWin ? ';' : ':';
+  const rawPath = isWin ? (env?.PATH || env?.Path || '') : (env?.PATH || '');
+  const pathDirs = rawPath.split(pathSep).map((s) => s.trim()).filter(Boolean);
+  const installArgs = ['install', '--prefix', cacheDir, '--no-save', '--no-audit', '--no-fund', 'lmfpd@latest'];
+
+  // 1. Prefer direct npm-cli.js via execPath (no cmd.exe / shell needed).
+  const npmCliCandidates = [];
+  if (execPath) {
+    const execDir = p.dirname(execPath);
+    npmCliCandidates.push(p.join(execDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'));
+    if (!isWin) {
+      npmCliCandidates.push(p.join(p.dirname(execDir), 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'));
+    }
+  }
+  if (isWin) {
+    npmCliCandidates.push('C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js');
+    const progFiles = env?.PROGRAMFILES?.trim() || env?.ProgramFiles?.trim();
+    if (progFiles) npmCliCandidates.push(p.join(progFiles, 'nodejs', 'node_modules', 'npm', 'bin', 'npm-cli.js'));
+    const nvmSymlink = env?.NVM_SYMLINK?.trim();
+    if (nvmSymlink) npmCliCandidates.push(p.join(nvmSymlink, 'node_modules', 'npm', 'bin', 'npm-cli.js'));
+  }
+  for (const dir of pathDirs) {
+    npmCliCandidates.push(p.join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js'));
+  }
+  for (const npmCli of npmCliCandidates) {
+    if (npmCli && exists(npmCli)) {
+      return { kind: 'npm-cli', cmd: execPath, args: [npmCli, ...installArgs] };
+    }
+  }
+
+  // 2. Fallback to npm.cmd / npm on PATH.
+  for (const dir of pathDirs) {
+    if (isWin) {
+      if (exists(p.join(dir, 'npm.cmd')) || exists(p.join(dir, 'npm'))) {
+        return { kind: 'npm', cmd: env?.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', 'npm', ...installArgs] };
+      }
+    } else {
+      const npmBin = p.join(dir, 'npm');
+      if (exists(npmBin)) {
+        return { kind: 'npm', cmd: npmBin, args: installArgs };
       }
     }
-  } catch { /* ignore */ }
-  return false;
+  }
+
+  // 3. Final fallback to bunx (PATH or ~/.bun/bin).
+  for (const dir of pathDirs) {
+    const names = isWin ? ['bunx.exe', 'bunx.cmd', 'bunx'] : ['bunx'];
+    for (const name of names) {
+      const candidate = p.join(dir, name);
+      if (exists(candidate)) {
+        return { kind: 'bunx', cmd: candidate, args: ['lmfpd@latest', '--help'] };
+      }
+    }
+  }
+  const homeBunx = isWin
+    ? (env?.USERPROFILE?.trim() ? p.join(env.USERPROFILE.trim(), '.bun', 'bin', 'bunx.exe') : null)
+    : (env?.HOME?.trim() ? p.join(env.HOME.trim(), '.bun', 'bin', 'bunx') : null);
+  if (homeBunx && exists(homeBunx)) {
+    return { kind: 'bunx', cmd: homeBunx, args: ['lmfpd@latest', '--help'] };
+  }
+
+  return null;
 }
 
 function execFilePromise(cmd, args, opts) {
@@ -183,11 +248,22 @@ function execFilePromise(cmd, args, opts) {
 export async function defaultRunLmfpdBatch({ endpoint, model, samples, apiKey, env = process.env }) {
   if (!apiKey) throw new Error('未找到 q1 API Key（ANTHROPIC_API_KEY / Q1_API_KEY / codex_model_providers.json）');
   const scrub = (text) => String(text ?? '').replaceAll(apiKey, '[redacted]');
-  if (!hasCachedLmfpd()) {
+  let pkgDir = findCachedLmfpdDir();
+  if (!pkgDir) {
+    const cacheDir = join(tmpdir(), 'orca-rotator-lmfpd');
+    const spec = resolveNpmInstallSpec({ execPath: process.execPath, env, cacheDir });
+    if (!spec) {
+      throw new Error('未找到 npm 或 bunx（无法自动安装 lmfpd 测智依赖，请安装 Node.js/npm 或 Bun 后重试）');
+    }
     try {
-      await execFilePromise('bunx', ['lmfpd@latest', '--help'], { env, timeout: 120_000 });
+      if (spec.kind !== 'bunx') mkdirSync(cacheDir, { recursive: true });
+      await execFilePromise(spec.cmd, spec.args, { env, timeout: 120_000 });
     } catch (err) {
       throw new Error(`初始化 lmfpd 缓存失败：${scrub(err?.message)}`);
+    }
+    pkgDir = findCachedLmfpdDir();
+    if (!pkgDir) {
+      throw new Error('初始化 lmfpd 缓存失败：安装完成后未找到 lmfpd 包目录');
     }
   }
   const childEnv = {
@@ -197,10 +273,11 @@ export async function defaultRunLmfpdBatch({ endpoint, model, samples, apiKey, e
     LMFPD_MODEL: model,
     LMFPD_SAMPLES: String(samples),
     LMFPD_EFFORT: 'medium',
+    LMFPD_PACKAGE_DIR: pkgDir,
   };
   let out;
   try {
-    out = await execFilePromise('bun', [RUNNER_PATH], { env: childEnv, timeout: 240_000 });
+    out = await execFilePromise(process.execPath, [RUNNER_PATH], { env: childEnv, timeout: 240_000 });
   } catch (err) {
     throw new Error(`lmfpd 批测执行失败：${scrub(err?.message)}`);
   }
