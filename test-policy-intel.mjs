@@ -3271,6 +3271,8 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
     { name: 'bs5_arr_trunc', input: ('T_BS5_TR payload=' + JSON.stringify(JSON.stringify({ access_token: ['dir\\', 'x]', 'DEMO_B'], safe: 'DROP' }))).slice(0, -14), leaks: ['DEMO_B'], mustKeep: ['T_BS5_TR'] },
     { name: 'cookie_container_semi_same_line', input: '"Cookie": [MASKED]; sid=DEMO_B\nS_CK_CSEM_OK', leaks: ['DEMO_B', 'sid='], mustKeep: ['S_CK_CSEM_OK'] },
     { name: 'cookie_container_semi_cross_line', input: '"Cookie":\n  [MASKED]; sid=DEMO_B\nS_CK_XSEM_OK', leaks: ['DEMO_B', 'sid='], mustKeep: ['S_CK_XSEM_OK'] },
+    { name: 'unclosed_line1_then_3l', input: 'line1="unclosed\npayload=' + JSON.stringify(JSON.stringify(JSON.stringify({ access_token: ['dir\\', 'x]', 'DEMO_B'], safe: 'S_UL1_3L_OK' }))), leaks: ['DEMO_B'], mustKeep: ['S_UL1_3L_OK'] },
+    { name: 'trunc_3l_encoded', input: ('T_3L_TR payload=' + JSON.stringify(JSON.stringify(JSON.stringify({ access_token: ['dir\\', 'x]', 'DEMO_B'], safe: 'DROP' })))).slice(0, -20), leaks: ['DEMO_B'], mustKeep: ['T_3L_TR'] },
   ];
   assert.equal(redactSensitiveText('"Cookie": [MASKED]; sid=DEMO_B').includes('DEMO_B'), false);
   // Exact R13 regression output assertions

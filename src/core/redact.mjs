@@ -477,7 +477,30 @@ function redactKvUnified(text, { jsonDepth = 0 } = {}) {
         }
         const qLineEnd = getLineEnd(qIdx);
         const closeIdx = findUnescapedQuoteOnLine(text, '"', qIdx + 1, qLineEnd);
-        if (closeIdx === -1) break;
+        if (closeIdx === -1) {
+          const rawTail = text.slice(qIdx, qLineEnd);
+          if (rawTail.includes('\\"')) {
+            const safeTail = rawTail.replace(/\\+$/, (m) => (m.length % 2 === 1 ? m.slice(0, -1) : m));
+            try {
+              const decoded = JSON.parse(`${safeTail}"`);
+              if (typeof decoded === 'string') {
+                const redactedInner = redactSensitiveText(decoded, { jsonDepth: jsonDepth + 1 });
+                if (redactedInner !== decoded) {
+                  advanceScanState(text, cursor, qIdx, scanState);
+                  out += text.slice(cursor, qIdx);
+                  out += JSON.stringify(redactedInner);
+                  cursor = qLineEnd;
+                  strippedLiteral = true;
+                  break;
+                }
+              }
+            } catch { /* fall through */ }
+          }
+          if (qLineEnd >= limit) break;
+          advanceScanState(text, qIdx, qLineEnd + 1, tempState);
+          qSearch = qLineEnd + 1;
+          continue;
+        }
         const rawLiteral = text.slice(qIdx, closeIdx + 1);
         if (!rawLiteral.includes('\\')) {
           if (closeIdx < limit) {
