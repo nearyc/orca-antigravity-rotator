@@ -125,6 +125,19 @@ function isPairedOuterCookieTerminator(ch, state) {
 }
 
 const COOKIE_QUOTED_MARKER_RE = /^(?:"\[REDACTED\]"|'\[REDACTED\]')/;
+const TRAILING_EMPTY_SENSITIVE_KV_RE = new RegExp(`(?<![A-Za-z0-9_])(["']?${SENSITIVE_KEYS_GROUP}["']?[ \\t]*[:=])$`, 'i');
+
+function isCookieStandaloneEnd(rest, endIdx, scanState) {
+  const immediate = rest[endIdx] ?? '';
+  if (immediate === '') return true;
+  if (immediate === ',' || isPairedOuterCookieTerminator(immediate, scanState)) return true;
+  if (immediate !== ' ' && immediate !== '\t') return false;
+  let i = endIdx;
+  while (i < rest.length && (rest[i] === ' ' || rest[i] === '\t')) i += 1;
+  if (i >= rest.length) return true;
+  if (rest[i] === ';') return false;
+  return true;
+}
 
 function redactKvLine(line) {
   if (!line) return line;
@@ -155,16 +168,13 @@ function redactKvLine(line) {
         cursor = keyEnd;
         continue;
       }
-      // (b) Idempotent already-redacted Cookie marker (';' is NOT a safe terminator)
+      // (b) Idempotent already-redacted Cookie marker (';' after optional hws is NOT a safe terminator)
       if (!inQuote) {
         const quotedMarker = COOKIE_QUOTED_MARKER_RE.exec(rest);
-        if (quotedMarker) {
-          const after = rest[quotedMarker[0].length] ?? '';
-          if (after === '' || /\s/.test(after) || after === ',' || isPairedOuterCookieTerminator(after, scanState)) {
-            out += quotedMarker[0];
-            cursor = keyEnd + quotedMarker[0].length;
-            continue;
-          }
+        if (quotedMarker && isCookieStandaloneEnd(rest, quotedMarker[0].length, scanState)) {
+          out += quotedMarker[0];
+          cursor = keyEnd + quotedMarker[0].length;
+          continue;
         }
       } else if (rest.startsWith('[REDACTED]')) {
         const outerQuote = scanState.inDouble ? '"' : "'";
@@ -174,20 +184,18 @@ function redactKvLine(line) {
           continue;
         }
       }
-      // (c) Valid standalone quoted Cookie (e.g. JSON {"cookie": "a=1; b=2", "ok": true}); ';' continues to (d)
+      // (c) Valid standalone quoted Cookie (e.g. JSON {"cookie": "a=1; b=2", "ok": true}); ';' after optional hws continues to (d)
       if (!inQuote && (rest[0] === '"' || rest[0] === "'")) {
         const closeIdx = findUnescapedQuote(rest, rest[0], 1);
-        if (closeIdx > 0) {
-          const after = rest[closeIdx + 1] ?? '';
-          if (after === '' || /\s/.test(after) || after === ',' || isPairedOuterCookieTerminator(after, scanState)) {
-            out += `${rest[0]}[REDACTED]${rest[0]}`;
-            cursor = keyEnd + closeIdx + 1;
-            continue;
-          }
+        if (closeIdx > 0 && isCookieStandaloneEnd(rest, closeIdx + 1, scanState)) {
+          out += `${rest[0]}[REDACTED]${rest[0]}`;
+          cursor = keyEnd + closeIdx + 1;
+          continue;
         }
       }
       // (d) Full Cookie consumption tracking local quotes & nested brackets until paired outer boundary or EOL
       let endRel = rest.length;
+      let foundOuterClose = false;
       let localDouble = false;
       let localSingle = false;
       let localBraces = 0;
@@ -202,6 +210,7 @@ function redactKvLine(line) {
         if (inQuote) {
           if ((scanState.inDouble && ch === '"') || (scanState.inSingle && ch === "'")) {
             endRel = i;
+            foundOuterClose = true;
             break;
           }
           continue;
@@ -235,7 +244,12 @@ function redactKvLine(line) {
           continue;
         }
       }
-      out += inQuote ? '[REDACTED]' : '"[REDACTED]"';
+      if (inQuote) {
+        const outerQuote = scanState.inDouble ? '"' : "'";
+        out += foundOuterClose ? '[REDACTED]' : `[REDACTED]${outerQuote}`;
+      } else {
+        out += '"[REDACTED]"';
+      }
       cursor = keyEnd + endRel;
       continue;
     }
@@ -333,7 +347,28 @@ export function redactValue(value, depth = 0, maxDepth = 24) {
 }
 
 export function cleanRedactedText(value, maxLen = null) {
-  const cleaned = redactSensitiveText(value).replace(CTRL_SINGLE_RE, ' ').replace(/\s+/g, ' ').trim();
+  const redacted = redactSensitiveText(value);
+  const lines = redacted
+    .split(/\r\n|\n|\r/)
+    .map((l) => l.replace(CTRL_SINGLE_RE, ' ').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  for (let i = 0; i < lines.length - 1; i += 1) {
+    const m = TRAILING_EMPTY_SENSITIVE_KV_RE.exec(lines[i]);
+    if (!m) continue;
+    const isCookie = COOKIE_KEY_PREFIX_RE.test(m[1]);
+    if (!isCookie && SENSITIVE_ASSIGN_START_RE.test(lines[i + 1])) continue;
+    const lineState = { inDouble: false, inSingle: false, outerBraces: 0, outerBrackets: 0, outerParens: 0 };
+    advanceScanState(lines[i], 0, lines[i].length, lineState);
+    const sep = lines[i].endsWith(':') ? ' ' : '';
+    if (lineState.inDouble) {
+      lines[i] += `${sep}[REDACTED]"`;
+    } else if (lineState.inSingle) {
+      lines[i] += `${sep}[REDACTED]'`;
+    } else {
+      lines[i] += `${sep}"[REDACTED]"`;
+    }
+  }
+  const cleaned = lines.join(' ');
   if (Number.isInteger(maxLen) && maxLen > 0 && cleaned.length > maxLen) {
     return `${cleaned.slice(0, maxLen - 1)}…`;
   }
