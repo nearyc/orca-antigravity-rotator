@@ -708,6 +708,29 @@ function buildPoolHeadline(label, pool, kind, q1Summary) {
   return `${label} 5h 均余${verb} ${pool.avgFiveHour}% · q1 ${q1Summary}`;
 }
 
+function isAlertStillValidOnView(alert, liveView, delivered) {
+  if (!alert || !liveView) return false;
+  const codex = liveView.platforms?.codex;
+  const agy = liveView.platforms?.antigravity;
+  const d = delivered || {};
+  switch (alert.eventKey) {
+    case 'codex_exhausted':
+      return !d.codexExhausted && isPoolExhausted(codex);
+    case 'codex_recovered':
+      return Boolean(d.codexExhausted) && !isPoolExhausted(codex);
+    case 'agy_exhausted':
+      return !d.agyExhausted && isPoolExhausted(agy);
+    case 'agy_recovered':
+      return Boolean(d.agyExhausted) && !isPoolExhausted(agy);
+    case 'q1_blocked':
+      return !d.q1Blocked && Boolean(codex?.q1?.gptBlocked);
+    case 'q1_recovered':
+      return Boolean(d.q1Blocked) && !codex?.q1?.gptBlocked && codex?.q1?.status === 'ok';
+    default:
+      return true;
+  }
+}
+
 function buildPendingAlerts(observed, delivered, evalResult) {
   const codex = evalResult.platforms.codex;
   const agy = evalResult.platforms.antigravity;
@@ -1275,10 +1298,14 @@ export function createPoolMonitor({
         for (const alert of pendingAlerts) {
           if (disposed) break;
           const sendAt = now();
+          const baseEval = myEvalSeq < lastCommittedEvalSeq ? lastEval : nextEval;
+          const liveView = projectLiveEvalView(baseEval, sendAt, intel);
           if (alert.intelPlatform && intel && typeof intel.getEffectiveIntelForPlatform === 'function') {
             const liveRaw = intel.getEffectiveIntelForPlatform(alert.intelPlatform, sendAt);
             const liveCompact = compactIntelEntry(liveRaw);
+            const alreadyDelivered = Boolean(deliveredFlags?.deliveredIntelMap?.[alert.expectedEventId]);
             const stillMatches = Boolean(
+              !alreadyDelivered &&
               liveRaw &&
               liveCompact &&
               liveRaw.eventId === alert.expectedEventId &&
@@ -1292,8 +1319,10 @@ export function createPoolMonitor({
               appendLog('skip', `跳过裁决已变更/过窗情报告警：${alert.eventKey}`);
               continue;
             }
+          } else if (myEvalSeq < lastCommittedEvalSeq && !isAlertStillValidOnView(alert, liveView, deliveredFlags)) {
+            appendLog('skip', `跳过条件已解除的过期告警：${alert.eventKey}`);
+            continue;
           }
-          const liveView = projectLiveEvalView(nextEval, sendAt, intel);
           const liveFactsLine = buildFactsLine(liveView.platforms.codex, liveView.platforms.antigravity);
           appendLog('alert', `${alert.eventKey}｜${alert.headline}`);
           const pushRes = await dispatcher.pushAlertToMainSession({

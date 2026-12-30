@@ -12,8 +12,8 @@ const SLACK_TOKEN_RE = /\bxox[baprs]-[A-Za-z0-9-]{8,}/g;
 const SENSITIVE_KEYS_GROUP = '(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|session[_-]?token|auth[_-]?token|cookie|token|secret|password|passwd|authorization)';
 const SENSITIVE_KEY_NAME_RE = new RegExp(`^${SENSITIVE_KEYS_GROUP}$`, 'i');
 const KV_PREFIX_RE = new RegExp(`(?<![A-Za-z0-9_])(["']?${SENSITIVE_KEYS_GROUP}["']?[ \\t]*[:=][ \\t]*)`, 'gi');
-const GENERIC_ASSIGN_START_RE = /^(?:["'][A-Za-z_][A-Za-z0-9_-]*["']|[A-Za-z_][A-Za-z0-9_-]*)[ \t]*[:=]/;
 const SENSITIVE_ASSIGN_START_RE = new RegExp(`^["']?${SENSITIVE_KEYS_GROUP}["']?[ \\t]*[:=]`, 'i');
+const COOKIE_KEY_PREFIX_RE = /\bcookie\b/i;
 const REDACTED_MARKER_RE = /^(?:"\[REDACTED\]"|'\[REDACTED\]'|\[REDACTED\](?=$|[\s,;<>\]})"']))/;
 const KV_DELIM_SET = new Set([',', ';', '}', ']', ')', '>', '<']);
 const UNQUOTED_STOP_RE = /[\s,;<>\]})"']/;
@@ -73,31 +73,50 @@ export function sanitizeSafeExternalId(rawId, prefix = 'ext') {
   return `${safePrefix}_${hash}`;
 }
 
-function isOddQuoteBefore(line, endIdx, quoteChar) {
-  let count = 0;
-  for (let i = 0; i < endIdx; i += 1) {
-    if (line[i] !== quoteChar) continue;
-    let slashes = 0;
-    for (let j = i - 1; j >= 0 && line[j] === '\\'; j -= 1) slashes += 1;
-    if (slashes % 2 === 1) continue;
-    if (
-      quoteChar === "'" &&
-      i > 0 &&
-      i + 1 < line.length &&
-      /[A-Za-z]/.test(line[i - 1]) &&
-      /[A-Za-z]/.test(line[i + 1])
-    ) {
+function findUnescapedQuote(str, quoteChar, startIdx = 1) {
+  for (let i = startIdx; i < str.length; i += 1) {
+    const ch = str[i];
+    if (ch === '\\') {
+      i += 1;
       continue;
     }
-    count += 1;
+    if (ch === quoteChar) return i;
   }
-  return count % 2 === 1;
+  return -1;
+}
+
+function advanceQuoteState(line, from, to, state) {
+  for (let i = from; i < to; i += 1) {
+    const ch = line[i];
+    if (ch === '\\') {
+      if (i + 1 < to) i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      if (!state.inSingle) state.inDouble = !state.inDouble;
+    } else if (ch === "'") {
+      if (state.inDouble) continue;
+      const isWordApostrophe = i > 0
+        && i + 1 < line.length
+        && /[A-Za-z]/.test(line[i - 1])
+        && /[A-Za-z]/.test(line[i + 1]);
+      if (!isWordApostrophe) state.inSingle = !state.inSingle;
+    }
+  }
+}
+
+function isCookieTerminator(ch, quoteState) {
+  if (ch === '}' || ch === ']' || ch === ')') return true;
+  if (quoteState.inDouble && ch === '"') return true;
+  if (quoteState.inSingle && ch === "'") return true;
+  return false;
 }
 
 function redactKvLine(line) {
   if (!line) return line;
   let out = '';
   let cursor = 0;
+  const quoteState = { inDouble: false, inSingle: false };
   KV_PREFIX_RE.lastIndex = 0;
   while (cursor < line.length) {
     KV_PREFIX_RE.lastIndex = cursor;
@@ -109,23 +128,29 @@ function redactKvLine(line) {
     const prefix = match[1];
     const start = match.index;
     const keyEnd = start + prefix.length;
+    advanceQuoteState(line, cursor, keyEnd, quoteState);
     out += line.slice(cursor, keyEnd);
 
     const rest = line.slice(keyEnd);
+    const isCookie = COOKIE_KEY_PREFIX_RE.test(prefix);
     const markerMatch = REDACTED_MARKER_RE.exec(rest);
     if (markerMatch) {
-      out += markerMatch[0];
-      cursor = keyEnd + markerMatch[0].length;
-      continue;
+      const afterMarker = rest[markerMatch[0].length] ?? '';
+      const safeCookieEnd = !isCookie
+        || !markerMatch[0].startsWith('[REDACTED]')
+        || afterMarker === ''
+        || isCookieTerminator(afterMarker, quoteState);
+      if (safeCookieEnd) {
+        out += markerMatch[0];
+        cursor = keyEnd + markerMatch[0].length;
+        continue;
+      }
     }
     if (rest === '' || KV_DELIM_SET.has(rest[0])) {
       cursor = keyEnd;
       continue;
     }
-    if (
-      (/[ \t]$/.test(prefix) && GENERIC_ASSIGN_START_RE.test(rest)) ||
-      SENSITIVE_ASSIGN_START_RE.test(rest)
-    ) {
+    if (SENSITIVE_ASSIGN_START_RE.test(rest)) {
       cursor = keyEnd;
       continue;
     }
@@ -133,15 +158,18 @@ function redactKvLine(line) {
     const first = rest[0];
     if (first === '"' || first === "'") {
       const nextCh = rest[1] ?? '';
+      const inOuterQuote = first === '"' ? quoteState.inDouble : quoteState.inSingle;
       const isClosingOuterQuote =
         rest.length === 1 ||
-        (isOddQuoteBefore(line, keyEnd, first) && (nextCh === '' || /[\s,;<>\]})]/.test(nextCh)));
+        (inOuterQuote && (nextCh === '' || /[\s,;<>\]})]/.test(nextCh)));
       if (isClosingOuterQuote) {
         out += first;
+        if (first === '"') quoteState.inDouble = !quoteState.inDouble;
+        else quoteState.inSingle = !quoteState.inSingle;
         cursor = keyEnd + 1;
         continue;
       }
-      const closeIdx = rest.indexOf(first, 1);
+      const closeIdx = findUnescapedQuote(rest, first, 1);
       if (closeIdx > 0) {
         out += `${first}[REDACTED]${first}`;
         cursor = keyEnd + closeIdx + 1;
@@ -149,6 +177,25 @@ function redactKvLine(line) {
         out += `${first}[REDACTED]${first}`;
         cursor = line.length;
       }
+      continue;
+    }
+
+    if (isCookie) {
+      let endRel = rest.length;
+      const scanStart = rest.startsWith('[REDACTED]') ? 10 : 0;
+      for (let i = scanStart; i < rest.length; i += 1) {
+        const ch = rest[i];
+        if (ch === '\\') {
+          if (i + 1 < rest.length) i += 1;
+          continue;
+        }
+        if (isCookieTerminator(ch, quoteState)) {
+          endRel = i;
+          break;
+        }
+      }
+      out += '[REDACTED]';
+      cursor = keyEnd + endRel;
       continue;
     }
 

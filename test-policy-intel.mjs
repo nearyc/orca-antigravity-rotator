@@ -2766,26 +2766,51 @@ test('R7 P1-1 + P1-2 + P2-1 + P2-2: line-boundary KV redactor, full verdict-fing
   assert.match(vSends[1], /L2/);
   assert.equal(vSends[1].includes('L3'), false);
 
-  // 3) R7-P2-1: persistState() microtask writes 0 after dispose(); reset-intel reportIntel/clearAuxReport invoke 0 onLog/onChanged post-dispose (resolve & reject)
-  let stateWritesAfterDispose = 0;
-  let stateDisposedFlag = false;
-  const psStore = makeMemoryStorage({}, {
-    onSet: async (k) => { if (stateDisposedFlag && k === 'rotator-policy-state') stateWritesAfterDispose += 1; },
-  });
-  const psMon = createPoolMonitor({
-    storage: psStore,
+  // 3) R7-P2-1: persistState() microtask writes 0 after dispose(); undisposed control writes 1; reset-intel reportIntel/clearAuxReport invoke 0 onLog/onChanged post-dispose (resolve & reject)
+  let ctrlStateWrites = 0;
+  const ctrlPsMon = createPoolMonitor({
+    storage: makeMemoryStorage({}, {
+      onSet: async (k) => { if (k === 'rotator-policy-state') ctrlStateWrites += 1; },
+    }),
     codex: { read: async () => makeState([makeAccount('c1', 60, 80, { planType: 'plus' })]) },
     antigravity: { read: async () => makeState([]) },
     snapshotPath: null,
     now: () => BASE_NOW,
   });
-  await psMon.ready;
-  const evalDisposingP = psMon.evaluate({ allowDispatch: true });
-  stateDisposedFlag = true;
-  psMon.dispose();
-  await evalDisposingP;
+  await ctrlPsMon.ready;
+  await ctrlPsMon.evaluate({ allowDispatch: true });
   await new Promise((res) => setImmediate(res));
-  assert.equal(stateWritesAfterDispose, 0, 'persistState() microtask must not write after dispose()');
+  assert.equal(ctrlStateWrites, 1, 'undisposed control must persist rotator-policy-state once');
+  ctrlPsMon.dispose();
+
+  let stateWritesInPersistMicrotask = 0;
+  let disposedInsidePersistState = false;
+  let armDisposeInPersistState = true;
+  let psMon = null;
+  const psStore = makeMemoryStorage({}, {
+    onSet: async (k) => {
+      if (k === 'rotator-policy-state') stateWritesInPersistMicrotask += 1;
+    },
+  });
+  psMon = createPoolMonitor({
+    storage: psStore,
+    codex: { read: async () => makeState([makeAccount('c1', 60, 80, { planType: 'plus' })]) },
+    antigravity: { read: async () => makeState([]) },
+    snapshotPath: null,
+    now: () => {
+      if (armDisposeInPersistState && new Error().stack?.includes('persistState')) {
+        armDisposeInPersistState = false;
+        disposedInsidePersistState = true;
+        psMon.dispose();
+      }
+      return BASE_NOW;
+    },
+  });
+  await psMon.ready;
+  await psMon.evaluate({ allowDispatch: true });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(disposedInsidePersistState, true, 'test hook must dispose strictly inside persistState() before its .then microtask');
+  assert.equal(stateWritesInPersistMicrotask, 0, 'persistState() microtask must not write after dispose()');
 
   for (const rejectWrite of [false, true]) {
     let logsAfterDispose = 0;
@@ -2856,16 +2881,19 @@ test('R7 P1-1 + P1-2 + P2-1 + P2-2: line-boundary KV redactor, full verdict-fing
     assert.equal(clrChangesAfter, 0);
   }
 
-  // 4) R7-P2-2: Narrow cross-midnight window (usage cache 23:59:59, codex.read finishes 00:00:01)
-  const yest235959 = Date.parse('2026-12-30T23:59:59+08:00');
-  const today000001 = Date.parse('2026-12-31T00:00:01+08:00');
+  // 4) R7-P2-2: Narrow cross-midnight window using host-local calendar dates & deterministic deferred gate
+  const yest235959 = new Date(2026, 11, 30, 23, 59, 59, 0).getTime();
+  const today000001 = new Date(2026, 11, 31, 0, 0, 1, 0).getTime();
   let xClk = yest235959;
   let usageReadCount = 0;
+  let markFirstUsageDone;
+  const firstUsageDone = new Promise((res) => { markFirstUsageDone = res; });
   const xMon = createPoolMonitor({
     storage: makeMemoryStorage(),
     codex: {
       read: async () => {
-        xClk = today000001; // crosses midnight while account read is in flight!
+        await firstUsageDone;
+        xClk = today000001; // crosses local midnight AFTER usageReader returned yesterday cache!
         return makeState([makeAccount('c1', 60, 80, { planType: 'plus' })], { at: yest235959 });
       },
     },
@@ -2874,10 +2902,12 @@ test('R7 P1-1 + P1-2 + P2-1 + P2-2: line-boundary KV redactor, full verdict-fing
       read: async ({ force } = {}) => {
         usageReadCount += 1;
         if (force) throw new Error('TIMEOUT'); // simulate forced new-day refresh failure
-        return {
+        const res = {
           codex: { available: true, todayTotalTokens: 888_888, todayCacheHitRate: 0.9, weekTotalTokens: 888_888, updatedAt: yest235959 },
           antigravity: { available: true, todayTotalTokens: 222_222, todayCacheHitRate: 0.8, weekTotalTokens: 222_222, updatedAt: yest235959 },
         };
+        queueMicrotask(markFirstUsageDone);
+        return res;
       },
     },
     snapshotPath: null,
@@ -2904,4 +2934,150 @@ test('R7 P1-1 + P1-2 + P2-1 + P2-2: line-boundary KV redactor, full verdict-fing
   assert.equal(directCross.platforms.codex.usage.todayTotalTokens, null);
   assert.equal(directCross.platforms.antigravity.usage.staleReason, 'day_rollover');
   assert.equal(directCross.platforms.antigravity.usage.todayTotalTokens, null);
+});
+
+test('R8 P1-1 + P2-3 + P2-4: fail-closed O(N) KV redactor (Cookie, unquoted base64, escaped quotes) across all exits & latest committed eval guard in alert loop', async (t) => {
+  // 1) R8-P1-1 + P2-3: Fail-closed KV scanner direct checks + linear-time smoke test
+  assert.equal(redactSensitiveText('Cookie: sid=DEMO_CANARY; session=DEMO_SESS'), 'Cookie: [REDACTED]');
+  assert.equal(redactSensitiveText('Cookie: [REDACTED]; session=DEMO_SESS'), 'Cookie: [REDACTED]');
+  assert.equal(cleanRedactedText(cleanRedactedText('Cookie: sid=DEMO_CANARY; session=DEMO_SESS')), 'Cookie: [REDACTED]');
+  assert.equal(redactSensitiveText('access_token: QUJDRA=='), 'access_token: [REDACTED]');
+  assert.equal(redactSensitiveText('password="foo\\"bar" safe=ok'), 'password="[REDACTED]" safe=ok');
+  assert.equal(redactSensitiveText('password="foo\\\\" safe=ok'), 'password="[REDACTED]" safe=ok');
+  assert.equal(redactSensitiveText("password='foo\\'bar' safe=ok"), "password='[REDACTED]' safe=ok");
+  assert.equal(redactSensitiveText('note="Cookie: sid=DEMO_CANARY; a=1" tail=ok'), 'note="Cookie: [REDACTED]" tail=ok');
+  assert.equal(redactSensitiveText('token= access_token="DEMO_CANARY"'), 'token= access_token="[REDACTED]"');
+  assert.equal(redactSensitiveText('note="ends with token=" access_token="DEMO_CANARY"'), 'note="ends with token=" access_token="[REDACTED]"');
+  assert.equal(redactSensitiveText('note ends with token='), 'note ends with token=');
+
+  // Linear-time smoke check on 500 repeated KV pairs (must stay well under 250ms, no O(N^2) blowup)
+  const longLine = Array.from({ length: 500 }, (_, i) => `k${i}="v${i}" token=`).join(' ') + ' access_token="DEMO_END"';
+  const tStart = performance.now();
+  const longOut = redactSensitiveText(longLine);
+  const elapsedMs = performance.now() - tStart;
+  assert.equal(longOut.includes('DEMO_END'), false);
+  assert.equal(longOut.includes('access_token="[REDACTED]"'), true);
+  assert.ok(elapsedMs < 250, `O(N) redactor took too long: ${elapsedMs.toFixed(1)}ms`);
+
+  // Multi-exit end-to-end check: main override stdin, history, HTTP /monitor, HTTP /recommendation, MCP rotator_set_recommendation, repeated cleanRedactedText
+  const r8Sends = [];
+  const r8Store = makeMemoryStorage();
+  const r8Disp = createSessionDispatcher({
+    storage: r8Store,
+    now: () => BASE_NOW,
+    getConfig: () => ({ mainBotName: 'leader', mainChatId: 'c1', pushEnabled: false }),
+    execOrca: async (args, opts) => {
+      r8Sends.push({ to: args[args.indexOf('--to') + 1], stdin: opts?.stdin ?? '' });
+      return { delivered: true };
+    },
+  });
+  const r8Mon = createPoolMonitor({
+    storage: r8Store,
+    codex: { read: async () => makeState([makeAccount('c1', 60, 80, { planType: 'plus' })]) },
+    antigravity: { read: async () => makeState([makeAccount('g1', 70, 80, { planType: 'Google AI Pro' })]) },
+    dispatcher: r8Disp,
+    snapshotPath: null,
+    now: () => BASE_NOW,
+  });
+  await r8Mon.evaluate({ allowDispatch: false });
+  const stubCtrl = { read: async () => ({ platform: 'codex', accounts: [], poolSummary: {} }) };
+  const r8Srv = createControlServer({ antigravity: stubCtrl, codex: stubCtrl, policyEngine: r8Mon, preferredPort: 0 });
+  const r8Started = await r8Srv.start();
+  t.after(() => r8Srv.stop());
+  const r8Base = `http://127.0.0.1:${r8Started.port}`;
+
+  const secretSamples = [
+    'R8_COOKIE Cookie: sid=DEMO_CANARY; session=DEMO_SESS',
+    'R8_B64 access_token: QUJDRA==',
+    'R8_ESC_D password="foo\\"bar" safe=ok',
+    "R8_ESC_S password='foo\\'bar' safe=ok",
+    'R8_QCOOKIE note="Cookie: sid=DEMO_CANARY; a=1" tail=ok',
+  ].join('\n');
+
+  await r8Mon.setRecommendation(
+    { astra: 2, reason: `R8_MAIN\n${secretSamples}`, source: 'manual', notifyMain: true },
+    { allowManualOverride: true },
+  );
+  assert.ok(r8Sends.some((s) => s.to === 'bot:leader' && s.stdin.includes('R8_MAIN') && s.stdin.includes('safe=ok') && s.stdin.includes('tail=ok')));
+
+  const r8HttpRec = await (await fetch(`${r8Base}/recommendation`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ astra: 3, reason: `R8_HTTP\n${secretSamples}` }),
+  })).json();
+  const r8HttpMon = await (await fetch(`${r8Base}/monitor`)).text();
+  const r8Mcp = await (await fetch(`${r8Base}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'rotator_set_recommendation', arguments: { astra: 4, reason: `R8_MCP\n${secretSamples}` } },
+    }),
+  })).json();
+  const r8McpParsed = JSON.parse(r8Mcp.result.content[0].text);
+  const r8Recleaned = cleanRedactedText(r8McpParsed.recommendation.reason);
+  assert.equal(r8McpParsed.recommendation.reason.includes('safe=ok'), true);
+  assert.equal(r8McpParsed.recommendation.reason.includes('tail=ok'), true);
+  assert.equal(r8Recleaned.includes('safe=ok'), true);
+  assert.equal(r8Recleaned.includes('tail=ok'), true);
+  assert.equal(r8HttpRec.recommendation.reason.includes('safe=ok'), true);
+  assert.equal(r8Mon.snapshot().recommendationHistory.some((h) => h.reason.includes('tail=ok')), true);
+
+  const r8All = JSON.stringify({ r8Sends, r8HttpRec, r8HttpMon, r8McpParsed, r8Recleaned, snap: r8Mon.snapshot() });
+  for (const needle of ['DEMO_CANARY', 'DEMO_SESS', 'sid=', 'QUJDRA==', 'foo\\"bar', "foo\\'bar", 'foo', 'bar']) {
+    assert.equal(r8All.includes(needle), false, `leaked needle ${needle}`);
+  }
+
+  // 2) R8-P2-4: Alert loop uses latest committed eval for factsLine and skips non-intel alerts resolved by a newer eval
+  for (const mode of ['refresh_facts', 'resolve_second']) {
+    let cWk = 5;
+    let a5h = 5;
+    const sends = [];
+    let send1StartedRes;
+    const send1Started = new Promise((res) => { send1StartedRes = res; });
+    let releaseSend1;
+    const send1Gate = new Promise((res) => { releaseSend1 = res; });
+    let monRef = null;
+    monRef = createPoolMonitor({
+      storage: makeMemoryStorage(),
+      codex: { read: async () => makeState([{ id: 'pro1', planType: 'pro_200', valid: true, fiveHour: null, weekly: { remaining: cWk, valid: true, resetsAt: BASE_NOW + 48 * HOUR } }]) },
+      antigravity: { read: async () => makeState([makeAccount('g1', a5h, 80, { planType: 'Google AI Pro' })]) },
+      dispatcher: createSessionDispatcher({
+        storage: makeMemoryStorage(),
+        now: () => BASE_NOW,
+        getConfig: () => monRef?.getConfig?.() ?? {},
+        execOrca: async (args, opts) => {
+          sends.push({ subject: args[args.indexOf('--subject') + 1], body: opts?.stdin ?? '' });
+          if (sends.length === 1) {
+            send1StartedRes();
+            await send1Gate;
+          }
+          return { delivered: true };
+        },
+      }),
+      snapshotPath: null,
+      now: () => BASE_NOW,
+    });
+    await monRef.setConfig({ mainBotName: 'leader', mainChatId: 'c1', pushEnabled: true, maxDailyPushes: 10, pushCooldownMinutes: 1 });
+    cWk = 60; a5h = 70;
+    await monRef.evaluate({ allowDispatch: true }); // baseline
+    cWk = 5; a5h = 5;
+    const evalP = monRef.evaluate({ allowDispatch: true });
+    await send1Started;
+    // Commit a newer observation-only evaluation while alert #1 is in flight!
+    cWk = 60;
+    a5h = mode === 'resolve_second' ? 40 : 5;
+    await monRef.evaluate({ allowDispatch: false });
+    releaseSend1();
+    await evalP;
+
+    if (mode === 'refresh_facts') {
+      assert.equal(sends.length, 2);
+      assert.match(sends[1].subject, /AGY/);
+      assert.match(sends[1].body, /8\.4亿 Astra/, 'alert #2 factsLine must reflect newer committed eval (60% Pro200 = 8.4亿)');
+      assert.equal(sends[1].body.includes('0.7亿 Astra'), false);
+    } else {
+      assert.equal(sends.length, 1, 'alert #2 (agy_exhausted) must be skipped when newer committed eval recovered AGY to 40%');
+    }
+  }
 });
