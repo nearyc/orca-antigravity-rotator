@@ -159,6 +159,86 @@ export function findCachedLmfpdDir({ cacheRoot = tmpdir() } = {}) {
   return findLatestLmfpdPackageDir(null, { cacheRoot });
 }
 
+const NODE_BASENAME_RE = /^node(?:\.exe)?$/i;
+const BUN_BASENAME_RE = /^bun(?:\.exe)?$/i;
+
+export function resolveJsRuntime({
+  execPath = process.execPath,
+  env = process.env,
+  platform = process.platform,
+  exists = existsSync,
+  preferDirs = [],
+  allowBun = true,
+} = {}) {
+  const isWin = platform === 'win32';
+  const p = isWin ? win32 : posix;
+  const pathSep = isWin ? ';' : ':';
+  const rawPath = isWin ? (env?.PATH || env?.Path || '') : (env?.PATH || '');
+  const pathDirs = rawPath.split(pathSep).map((s) => s.trim()).filter(Boolean);
+
+  const pickFirst = (candidates) => {
+    const seen = new Set();
+    for (const raw of candidates) {
+      const candidate = typeof raw === 'string' ? raw.trim() : '';
+      if (!candidate) continue;
+      const key = isWin ? candidate.toLowerCase() : candidate;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (exists(candidate)) return candidate;
+    }
+    return null;
+  };
+
+  const nodeCandidates = [];
+  if (Array.isArray(preferDirs)) {
+    for (const dir of preferDirs) {
+      const cleaned = typeof dir === 'string' ? dir.trim() : '';
+      if (!cleaned) continue;
+      nodeCandidates.push(p.join(cleaned, isWin ? 'node.exe' : 'node'));
+      if (!isWin) nodeCandidates.push(p.join(cleaned, 'bin', 'node'));
+    }
+  }
+  if (typeof execPath === 'string' && execPath.trim() && NODE_BASENAME_RE.test(p.basename(execPath.trim()))) {
+    nodeCandidates.push(execPath.trim());
+  }
+  for (const dir of pathDirs) {
+    nodeCandidates.push(p.join(dir, isWin ? 'node.exe' : 'node'));
+  }
+  if (isWin) {
+    nodeCandidates.push('C:\\Program Files\\nodejs\\node.exe');
+    const progFiles = env?.PROGRAMFILES?.trim() || env?.ProgramFiles?.trim();
+    if (progFiles) nodeCandidates.push(p.join(progFiles, 'nodejs', 'node.exe'));
+    const nvmSymlink = env?.NVM_SYMLINK?.trim();
+    if (nvmSymlink) nodeCandidates.push(p.join(nvmSymlink, 'node.exe'));
+    const localAppData = env?.LOCALAPPDATA?.trim();
+    if (localAppData) nodeCandidates.push(p.join(localAppData, 'Programs', 'nodejs', 'node.exe'));
+  } else {
+    nodeCandidates.push('/usr/local/bin/node', '/opt/homebrew/bin/node', '/usr/bin/node');
+  }
+
+  const nodeCmd = pickFirst(nodeCandidates);
+  if (nodeCmd) return { kind: 'node', cmd: nodeCmd };
+
+  if (allowBun) {
+    const bunCandidates = [];
+    if (typeof execPath === 'string' && execPath.trim() && BUN_BASENAME_RE.test(p.basename(execPath.trim()))) {
+      bunCandidates.push(execPath.trim());
+    }
+    for (const dir of pathDirs) {
+      bunCandidates.push(p.join(dir, isWin ? 'bun.exe' : 'bun'));
+    }
+    if (isWin) {
+      if (env?.USERPROFILE?.trim()) bunCandidates.push(p.join(env.USERPROFILE.trim(), '.bun', 'bin', 'bun.exe'));
+    } else if (env?.HOME?.trim()) {
+      bunCandidates.push(p.join(env.HOME.trim(), '.bun', 'bin', 'bun'));
+    }
+    const bunCmd = pickFirst(bunCandidates);
+    if (bunCmd) return { kind: 'bun', cmd: bunCmd };
+  }
+
+  return null;
+}
+
 export function resolveNpmInstallSpec({
   execPath = process.execPath,
   env = process.env,
@@ -173,7 +253,7 @@ export function resolveNpmInstallSpec({
   const pathDirs = rawPath.split(pathSep).map((s) => s.trim()).filter(Boolean);
   const installArgs = ['install', '--prefix', cacheDir, '--no-save', '--no-audit', '--no-fund', 'lmfpd@latest'];
 
-  // 1. Prefer direct npm-cli.js via execPath (no cmd.exe / shell needed).
+  // 1. Prefer direct npm-cli.js paired with a REAL node executable (never orca-runtime.exe).
   const npmCliCandidates = [];
   if (execPath) {
     const execDir = p.dirname(execPath);
@@ -194,17 +274,34 @@ export function resolveNpmInstallSpec({
   }
   for (const npmCli of npmCliCandidates) {
     if (npmCli && exists(npmCli)) {
-      return { kind: 'npm-cli', cmd: execPath, args: [npmCli, ...installArgs] };
+      const npmRoot = isWin
+        ? p.dirname(p.dirname(p.dirname(p.dirname(npmCli))))
+        : p.dirname(p.dirname(p.dirname(p.dirname(p.dirname(npmCli)))));
+      const nodeRuntime = resolveJsRuntime({ execPath, env, platform, exists, preferDirs: [npmRoot], allowBun: false });
+      if (nodeRuntime?.cmd) {
+        return { kind: 'npm-cli', cmd: nodeRuntime.cmd, args: [npmCli, ...installArgs] };
+      }
     }
   }
 
-  // 2. Fallback to npm.cmd / npm on PATH.
-  for (const dir of pathDirs) {
-    if (isWin) {
-      if (exists(p.join(dir, 'npm.cmd')) || exists(p.join(dir, 'npm'))) {
-        return { kind: 'npm', cmd: env?.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', 'npm', ...installArgs] };
+  // 2. Fallback to npm.cmd / npm on PATH (and common Windows install locations).
+  if (isWin) {
+    const npmCmdCandidates = [];
+    for (const dir of pathDirs) {
+      npmCmdCandidates.push(p.join(dir, 'npm.cmd'), p.join(dir, 'npm'));
+    }
+    npmCmdCandidates.push('C:\\Program Files\\nodejs\\npm.cmd');
+    const progFiles = env?.PROGRAMFILES?.trim() || env?.ProgramFiles?.trim();
+    if (progFiles) npmCmdCandidates.push(p.join(progFiles, 'nodejs', 'npm.cmd'));
+    const nvmSymlink = env?.NVM_SYMLINK?.trim();
+    if (nvmSymlink) npmCmdCandidates.push(p.join(nvmSymlink, 'npm.cmd'));
+    for (const npmCmdPath of npmCmdCandidates) {
+      if (npmCmdPath && exists(npmCmdPath)) {
+        return { kind: 'npm', cmd: env?.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', npmCmdPath, ...installArgs] };
       }
-    } else {
+    }
+  } else {
+    for (const dir of pathDirs) {
       const npmBin = p.join(dir, 'npm');
       if (exists(npmBin)) {
         return { kind: 'npm', cmd: npmBin, args: installArgs };
@@ -275,9 +372,13 @@ export async function defaultRunLmfpdBatch({ endpoint, model, samples, apiKey, e
     LMFPD_EFFORT: 'medium',
     LMFPD_PACKAGE_DIR: pkgDir,
   };
+  const runtime = resolveJsRuntime({ execPath: process.execPath, env });
+  if (!runtime) {
+    throw new Error('lmfpd 批测执行失败：未找到 Node.js 或 Bun 运行时（请安装 Node.js ≥22 或 Bun 后重试）');
+  }
   let out;
   try {
-    out = await execFilePromise(process.execPath, [RUNNER_PATH], { env: childEnv, timeout: 240_000 });
+    out = await execFilePromise(runtime.cmd, [RUNNER_PATH], { env: childEnv, timeout: 240_000 });
   } catch (err) {
     throw new Error(`lmfpd 批测执行失败：${scrub(err?.message)}`);
   }

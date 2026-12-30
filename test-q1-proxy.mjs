@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { findLatestLmfpdPackageDir, loadLmfpdExports } from './src/providers/codex/lmfpd-batch-runner.mjs';
-import { resolveNpmInstallSpec } from './src/providers/codex/q1-monitor.mjs';
+import { resolveJsRuntime, resolveNpmInstallSpec } from './src/providers/codex/q1-monitor.mjs';
 import {
   classifyLmfpdSample,
   createQ1Monitor,
@@ -568,12 +568,84 @@ test('lmfpd runner is pure Node (zero Bun. API), prefers orca-rotator-lmfpd cach
     execPath: 'C:\\Orca\\node.exe',
     env: {},
     cacheDir: 'C:\\Temp\\lmfpd',
-    exists: (p) => p === 'C:\\Orca\\node_modules\\npm\\bin\\npm-cli.js',
+    exists: (p) => p === 'C:\\Orca\\node_modules\\npm\\bin\\npm-cli.js' || p === 'C:\\Orca\\node.exe',
   });
   assert.equal(specCli?.kind, 'npm-cli');
   assert.equal(specCli?.cmd, 'C:\\Orca\\node.exe');
   assert.equal(specCli?.args[0], 'C:\\Orca\\node_modules\\npm\\bin\\npm-cli.js');
   assert.ok(specCli?.args.includes('lmfpd@latest'));
+
+  // Regression: orca-runtime.exe must NEVER be used as the JS runtime for npm-cli.js or runner!
+  const orcaExec = 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\resources\\runtime\\bun-aot\\orca-runtime.exe';
+  const specFromOrca = resolveNpmInstallSpec({
+    platform: 'win32',
+    execPath: orcaExec,
+    env: {},
+    cacheDir: 'C:\\Temp\\lmfpd',
+    exists: (p) => p === 'C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js' || p === 'C:\\Program Files\\nodejs\\node.exe' || p === orcaExec,
+  });
+  assert.equal(specFromOrca?.kind, 'npm-cli');
+  assert.equal(specFromOrca?.cmd, 'C:\\Program Files\\nodejs\\node.exe');
+  assert.notEqual(specFromOrca?.cmd, orcaExec);
+  assert.equal(specFromOrca?.args[0], 'C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js');
+
+  const specNoNodeFallback = resolveNpmInstallSpec({
+    platform: 'win32',
+    execPath: orcaExec,
+    env: { USERPROFILE: 'C:\\Users\\alice' },
+    cacheDir: 'C:\\Temp\\lmfpd',
+    exists: (p) => p === 'C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js' || p === 'C:\\Program Files\\nodejs\\npm.cmd' || p === orcaExec,
+  });
+  assert.equal(specNoNodeFallback?.kind, 'npm');
+  assert.notEqual(specNoNodeFallback?.cmd, orcaExec);
+  assert.deepEqual(specNoNodeFallback?.args.slice(0, 4), ['/d', '/s', '/c', 'C:\\Program Files\\nodejs\\npm.cmd']);
+
+  const specNoNodeBunx = resolveNpmInstallSpec({
+    platform: 'win32',
+    execPath: orcaExec,
+    env: { USERPROFILE: 'C:\\Users\\alice' },
+    cacheDir: 'C:\\Temp\\lmfpd',
+    exists: (p) => p === 'C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js' || p === 'C:\\Users\\alice\\.bun\\bin\\bunx.exe' || p === orcaExec,
+  });
+  assert.equal(specNoNodeBunx?.kind, 'bunx');
+  assert.equal(specNoNodeBunx?.cmd, 'C:\\Users\\alice\\.bun\\bin\\bunx.exe');
+
+  // resolveJsRuntime rejects non-script hosts and resolves real node -> bun fallback
+  for (const hostExec of [
+    orcaExec,
+    'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\orca.exe',
+    'C:\\Users\\demo\\AppData\\Local\\Programs\\app\\electron.exe',
+  ]) {
+    assert.equal(resolveJsRuntime({ platform: 'win32', execPath: hostExec, env: {}, exists: (p) => p === hostExec }), null);
+  }
+  assert.deepEqual(
+    resolveJsRuntime({
+      platform: 'win32',
+      execPath: orcaExec,
+      env: { PATH: 'C:\\CustomNode' },
+      preferDirs: ['D:\\PreferredNode'],
+      exists: (p) => p === 'D:\\PreferredNode\\node.exe' || p === 'C:\\CustomNode\\node.exe' || p === orcaExec,
+    }),
+    { kind: 'node', cmd: 'D:\\PreferredNode\\node.exe' },
+  );
+  assert.deepEqual(
+    resolveJsRuntime({
+      platform: 'win32',
+      execPath: orcaExec,
+      env: { PATH: 'C:\\CustomNode' },
+      exists: (p) => p === 'C:\\CustomNode\\node.exe' || p === orcaExec,
+    }),
+    { kind: 'node', cmd: 'C:\\CustomNode\\node.exe' },
+  );
+  assert.deepEqual(
+    resolveJsRuntime({
+      platform: 'win32',
+      execPath: orcaExec,
+      env: { USERPROFILE: 'C:\\Users\\alice' },
+      exists: (p) => p === 'C:\\Users\\alice\\.bun\\bin\\bun.exe' || p === orcaExec,
+    }),
+    { kind: 'bun', cmd: 'C:\\Users\\alice\\.bun\\bin\\bun.exe' },
+  );
 
   const specNpm = resolveNpmInstallSpec({
     platform: 'win32',
@@ -584,7 +656,7 @@ test('lmfpd runner is pure Node (zero Bun. API), prefers orca-rotator-lmfpd cach
   });
   assert.equal(specNpm?.kind, 'npm');
   assert.equal(specNpm?.cmd, 'C:\\Windows\\System32\\cmd.exe');
-  assert.deepEqual(specNpm?.args.slice(0, 4), ['/d', '/s', '/c', 'npm']);
+  assert.deepEqual(specNpm?.args.slice(0, 4), ['/d', '/s', '/c', 'C:\\Tools\\nodejs\\npm.cmd']);
 
   const specBunx = resolveNpmInstallSpec({
     platform: 'win32',
