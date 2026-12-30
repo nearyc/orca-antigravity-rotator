@@ -1785,6 +1785,9 @@ test('R4 P1-6 + P2-3 + P2-4 + P2-5 + cache hit rate + copy cleanup', async (t) =
   let persistGate;
   const pGate = new Promise((res) => { persistGate = res; });
   let holdFirstPersist = true;
+  let capSendCount = 0;
+  let releaseSecondSend;
+  const secondSent = new Promise((res) => { releaseSecondSend = res; });
   const capDisp = createSessionDispatcher({
     storage: makeMemoryStorage({}, {
       onSet: async (k) => {
@@ -1797,14 +1800,20 @@ test('R4 P1-6 + P2-3 + P2-4 + P2-5 + cache hit rate + copy cleanup', async (t) =
     }),
     now: () => BASE_NOW,
     getConfig: () => ({ mainBotName: 'leader', mainChatId: 'c1', pushEnabled: true, maxDailyPushes: 2, pushCooldownMinutes: 45 }),
-    execOrca: async () => ({ delivered: true }),
+    execOrca: async () => {
+      capSendCount += 1;
+      if (capSendCount === 2) releaseSecondSend();
+      return { delivered: true };
+    },
   });
   const firstAlert = capDisp.pushAlertToMainSession({ eventKey: 'ev1', severity: 'info', headline: 'h1', factsLine: 'f1' });
   await persistStarted;
   assert.equal((await capDisp.pushAlertToMainSession({ eventKey: 'ev1', severity: 'info', headline: 'dup', factsLine: 'f1' })).skipped, 'in_flight');
-  const secondAlert = await capDisp.pushAlertToMainSession({ eventKey: 'ev2', severity: 'info', headline: 'h2', factsLine: 'f2' });
-  assert.equal(secondAlert.sent, true);
+  const secondAlert = capDisp.pushAlertToMainSession({ eventKey: 'ev2', severity: 'info', headline: 'h2', factsLine: 'f2' });
+  await secondSent;
+  assert.equal(capSendCount, 2, 'ev2 must dispatch while ev1 is still awaiting slow persist()');
   persistGate();
+  assert.equal((await secondAlert).sent, true);
   assert.equal((await firstAlert).sent, true);
 
   // 4) Today real cache hit rate (Codex + AGY scan-wins + overview-wins + 0-denominator)
@@ -1865,4 +1874,428 @@ test('R4 P1-6 + P2-3 + P2-4 + P2-5 + cache hit rate + copy cleanup', async (t) =
   assert.match(overrideBody, /囊括对应模型的 Bot、worker 与子代理；仅为软推荐非卡死上限，请据此调整后续调度并回写策略记录。/);
   assert.equal(RECOMMENDATION_SCOPE_NOTE.includes('不计入'), false);
   assert.equal(overrideBody.includes('不计入'), false);
+});
+
+test('R5 P1-1 + P2-1 + P2-5: MCP single/batch tools/list integrity, no double-redaction JSON break on token=, expectedClearGeneration end-to-end, and full call-chain secret test preserving valid fields', async (t) => {
+  const SECRET_SK = 'sk-test-secret-1234567890';
+  const SECRET_BEARER = 'Bearer super-secret-token-xyz';
+  const SECRET_YAML = "'access_token': 'plain-secret-yaml-r5'";
+  const SECRET_URL = 'https://example.com/post?token=abc#frag';
+  const CLEAN_URL = 'https://example.com/post';
+  const capturedCalls = [];
+  const storage = makeMemoryStorage();
+
+  const disp = createSessionDispatcher({
+    storage,
+    now: () => BASE_NOW,
+    getConfig: () => ({ mainBotName: 'leader', mainChatId: 'chat-1', auxBotName: 'aux', auxChatId: 'chat-a', pushEnabled: true, auxAutoWake: true }),
+    execOrca: async (args, opts) => {
+      capturedCalls.push({ args: [...args], stdin: opts?.stdin ?? '' });
+      return { delivered: true };
+    },
+  });
+  const intel = createResetIntel({ storage, now: () => BASE_NOW, fetchFn: denyNetwork() });
+  const mon = createPoolMonitor({
+    storage,
+    codex: { read: async () => makeState([makeAccount('c1', 60, 80, { planType: 'plus' })]) },
+    antigravity: { read: async () => makeState([makeAccount('g1', 70, 80, { planType: 'Google AI Pro' })]) },
+    usageReader: {
+      read: async () => ({
+        codex: { available: true, todayTotalTokens: 1000, todayInputTokens: 1000, todayCachedTokens: 900, todayCacheHitRate: 0.9, weekTotalTokens: 1000 },
+        antigravity: { available: true, todayTotalTokens: 500, todayInputTokens: 500, todayCacheReadTokens: 400, todayCacheHitRate: 0.8, weekTotalTokens: 500 },
+      }),
+    },
+    intel,
+    dispatcher: disp,
+    snapshotPath: null,
+    now: () => BASE_NOW,
+  });
+  await mon.evaluate({ allowDispatch: false });
+  const stubCtrl = { read: async () => ({ platform: 'codex', accounts: [], poolSummary: {} }) };
+  const srv = createControlServer({ antigravity: stubCtrl, codex: stubCtrl, policyEngine: mon, preferredPort: 0 });
+  const started = await srv.start();
+  t.after(() => srv.stop());
+  const base = `http://127.0.0.1:${started.port}`;
+
+  // 1) R5-P1-1: Single vs Batch tools/list must match 100% with ZERO [TRUNCATED]
+  const singleListText = await (await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+  })).text();
+  const batchListText = await (await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify([{ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }]),
+  })).text();
+  assert.equal(singleListText.includes('[TRUNCATED]'), false);
+  assert.equal(batchListText.includes('[TRUNCATED]'), false);
+  const singleTools = JSON.parse(singleListText).result.tools;
+  const batchTools = JSON.parse(batchListText)[0].result.tools;
+  assert.deepEqual(batchTools, singleTools);
+  assert.deepEqual(batchTools.find((x) => x.name === 'rotator_status').inputSchema.properties.platform.enum, ['codex', 'antigravity']);
+  assert.deepEqual(batchTools.find((x) => x.name === 'rotator_set_recommendation').inputSchema.properties.astra.type, ['integer', 'null']);
+  assert.ok(batchTools.find((x) => x.name === 'rotator_intel_report').inputSchema.properties.expectedClearGeneration);
+
+  // R5-P1-1: tools/call with reason ending in "token=" must NOT break JSON.parse(content[0].text)!
+  const tokenEqMcp = await (await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 2, method: 'tools/call',
+      params: { name: 'rotator_set_recommendation', arguments: { astra: 3, reason: 'note ends with token=' } },
+    }),
+  })).json();
+  const tokenEqParsed = JSON.parse(tokenEqMcp.result.content[0].text);
+  assert.equal(tokenEqParsed.success, true);
+  assert.equal(tokenEqParsed.version, 1);
+  assert.equal(tokenEqParsed.recommendation.astra, 3);
+  assert.equal(tokenEqParsed.recommendation.reason, 'note ends with token=');
+
+  // redactValue depth 12 does not truncate
+  let deep = { leaf: 'ok' };
+  for (let i = 0; i < 12; i += 1) deep = { child: deep };
+  const deepRedacted = redactValue(deep);
+  let cur = deepRedacted;
+  for (let i = 0; i < 12; i += 1) cur = cur.child;
+  assert.equal(cur.leaf, 'ok');
+
+  // 2) R5-P2-1: expectedClearGeneration wired across HTTP, MCP, and formatAuxWakeBody / wakeAuxNow
+  assert.equal((await fetch(`${base}/intel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider: 'codex', level: 'L2', summary: 'bad gen', expectedClearGeneration: 'abc' }),
+  })).status, 400);
+  assert.equal((await fetch(`${base}/intel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider: 'codex', level: 'L2', summary: 'bad gen float', expectedClearGeneration: 1.5 }),
+  })).status, 400);
+  assert.equal((await fetch(`${base}/intel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider: 'codex', level: 'L2', summary: 'bad gen neg', expectedClearGeneration: -1 }),
+  })).status, 400);
+  const mcpBadGen = await (await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 3, method: 'tools/call',
+      params: { name: 'rotator_intel_report', arguments: { provider: 'codex', level: 'L2', summary: 'bad gen', expectedClearGeneration: '0' } },
+    }),
+  })).json();
+  assert.equal(mcpBadGen.result.isError, true);
+
+  await intel.clearAuxReport('codex');
+  assert.equal((await fetch(`${base}/intel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      provider: 'codex', level: 'L2',
+      basedOnEventAt: new Date(BASE_NOW + 1000).toISOString(),
+      summary: 'stale gen',
+      expectedClearGeneration: 0,
+    }),
+  })).status, 409);
+
+  await mon.setConfig({ auxBotName: 'aux', auxChatId: 'chat-a', auxAutoWake: true });
+  await mon.wakeAuxNow();
+  const wakeCall = capturedCalls[capturedCalls.length - 1];
+  assert.match(wakeCall.stdin, /codex=1, antigravity=0/);
+  assert.match(wakeCall.stdin, /expectedClearGeneration/);
+
+  // 3) R5-P2-5: Real full call-chain secret test (manual push stdin + reportIntel + wakeAux + HTTP + MCP) preserving valid fields
+  const recRes = await mon.setRecommendation(
+    { astra: 4, updatedBy: `op ${SECRET_SK}`, reason: `ctx ${SECRET_BEARER} ${SECRET_YAML} ${SECRET_URL}`, source: 'manual', notifyMain: true },
+    { allowManualOverride: true },
+  );
+  assert.equal(recRes.success, true);
+  assert.equal(recRes.version, 2);
+  assert.equal(recRes.recommendation.astra, 4);
+
+  const repRes = await mon.reportIntel({
+    provider: 'antigravity', level: 'L2',
+    summary: `intel ${SECRET_SK} ${SECRET_BEARER} ${SECRET_YAML} ${SECRET_URL}`,
+    sourceUrl: SECRET_URL,
+  });
+  assert.equal(repRes.success, true);
+
+  await disp.wakeAuxSession({
+    events: [{ eventId: 'ev-r5', provider: 'antigravity', kind: 'note', at: BASE_NOW, title: `Leak ${SECRET_SK}`, summary: `${SECRET_BEARER} ${SECRET_YAML}`, url: SECRET_URL }],
+    reason: `check ${SECRET_SK}`,
+    clearGeneration: intel.snapshot().clearGeneration,
+    manual: true,
+  });
+
+  const httpMonText = await (await fetch(`${base}/monitor`)).text();
+  const httpRecRes = await (await fetch(`${base}/recommendation`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ astra: 5, reason: `http ${SECRET_SK} ${SECRET_YAML} ${SECRET_URL}` }),
+  })).json();
+  const mcpMonResp = await (await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'rotator_monitor', arguments: {} } }),
+  })).json();
+  const mcpRecResp = await (await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'rotator_set_recommendation', arguments: { astra: 6, reason: `mcp ${SECRET_BEARER} ${SECRET_YAML} ${SECRET_URL} token=` } } }),
+  })).json();
+
+  const mcpMonParsed = JSON.parse(mcpMonResp.result.content[0].text);
+  const mcpRecParsed = JSON.parse(mcpRecResp.result.content[0].text);
+
+  const allExits = JSON.stringify({
+    capturedCalls,
+    httpMonText,
+    httpRecRes,
+    mcpMonParsed,
+    mcpRecParsed,
+    snap: mon.snapshot(),
+  });
+  assert.equal(allExits.includes(SECRET_SK), false);
+  assert.equal(allExits.includes('super-secret-token-xyz'), false);
+  assert.equal(allExits.includes('plain-secret-yaml-r5'), false);
+  assert.equal(allExits.includes('?token=abc'), false);
+  assert.equal(allExits.includes('#frag'), false);
+  // Valid safe fields remain untouched!
+  assert.equal(httpRecRes.version, 3);
+  assert.equal(httpRecRes.recommendation.astra, 5);
+  assert.equal(mcpRecParsed.version, 4);
+  assert.equal(mcpRecParsed.recommendation.astra, 6);
+  assert.equal(mcpMonParsed.platforms.codex.usage.todayCacheHitRate, 0.9);
+  assert.equal(mcpMonParsed.platforms.antigravity.usage.todayCacheHitRate, 0.8);
+  assert.equal(mcpMonParsed.platforms.antigravity.resetIntel.sourceUrl, CLEAN_URL);
+});
+
+test('R5 P1-2 + P1-3: rulesVersion=3 offline migration (resetType/ID remap/old activeReports revalidation) and bound source window expiry on report/refresh/hydrate/read', async () => {
+  const t10 = Date.parse('2026-12-30T10:00:00Z');
+  const t1004 = Date.parse('2026-12-30T10:04:00Z');
+  const t1005 = Date.parse('2026-12-30T10:05:00Z');
+  const t1006 = Date.parse('2026-12-30T10:06:00Z');
+  const t1020 = Date.parse('2026-12-30T10:20:00Z');
+  const t1030 = Date.parse('2026-12-30T10:30:00Z');
+  const t1035 = Date.parse('2026-12-30T10:35:00Z');
+  const t1400 = Date.parse('2026-12-30T14:00:00Z');
+
+  // 1) R5-P1-2: Offline migration from R3 rulesVersion=2 archive
+  const oldSecretRawId = 'token=legacySecret888';
+  const oldSecretEvId = `codex-reset-cn:${oldSecretRawId}`;
+  const r3Archive = makeMemoryStorage({
+    'rotator-policy-intel-state': {
+      rulesVersion: 2,
+      lastFetchedAt: t10,
+      events: [
+        {
+          eventId: oldSecretEvId, id: oldSecretRawId, source: 'codex-reset-cn', provider: 'codex',
+          kind: 'reset', at: t10 - HOUR, publishedAt: t10 - HOUR, title: 'Diff url A', url: 'https://x.com/a/status/1',
+          level: 'L3', mode: 'sprint', confidence: 90, crossChecked: true, rulesVersion: 2,
+        },
+        {
+          eventId: `si-reset:codex:${t10 - HOUR}`, id: `codex:${t10 - HOUR}`, source: 'si-reset', provider: 'codex',
+          kind: 'reset', resetType: 'note', at: t10 - HOUR, publishedAt: t10 - HOUR, title: 'SI note', url: 'https://x.com/b/status/2',
+          level: 'L3', mode: 'sprint', confidence: 90, crossChecked: true, rulesVersion: 2,
+        },
+        {
+          eventId: 'geminireset:exp-g1', id: 'exp-g1', source: 'geminireset', provider: 'antigravity',
+          kind: 'reset', at: t10 - 2 * HOUR, publishedAt: t10 - 2 * HOUR, windowEndAt: t10 - 5 * MINUTE,
+          title: 'Expired gemini', url: 'https://x.com/g/status/1', level: 'L3', mode: 'sprint', confidence: 90, rulesVersion: 2,
+        },
+      ],
+      activeReports: {
+        codex: {
+          eventId: oldSecretEvId, provider: 'codex', level: 'L3', mode: 'sprint', confidence: 90,
+          summary: 'Too old L3', basedOnEventAt: t10 - 5 * DAY, reportedAt: t10 - MINUTE, expiresAt: t10 + 12 * HOUR, judgedBy: 'aux',
+        },
+        antigravity: {
+          eventId: 'geminireset:exp-g1', provider: 'antigravity', level: 'L3', mode: 'sprint', confidence: 90,
+          summary: 'Expired source window', basedOnEventAt: t10 - 2 * HOUR, reportedAt: t10 - 10 * MINUTE, expiresAt: t10 + 12 * HOUR, judgedBy: 'aux',
+        },
+      },
+      reviewedEventIds: [oldSecretEvId],
+      dispatchedAuxEvents: { [oldSecretEvId]: t10 - 10 * MINUTE },
+    },
+  });
+  const migrated = createResetIntel({ storage: r3Archive, now: () => t10, fetchFn: denyNetwork() });
+  await migrated.ready;
+  const migSnap = migrated.snapshot();
+  assert.equal(JSON.stringify(migSnap).includes('legacySecret888'), false);
+  const migSi = migSnap.events.find((e) => e.source === 'si-reset');
+  assert.equal(migSi.kind, 'note');
+  assert.equal(migSi.crossChecked, false);
+  assert.notEqual(migSi.level, 'L3');
+  const migCodex = migSnap.events.find((e) => e.source === 'codex-reset-cn');
+  assert.match(migCodex.id, /^codex_[0-9a-f]{16}$/);
+  assert.equal(migCodex.crossChecked, false);
+  assert.notEqual(migCodex.level, 'L3');
+  assert.equal(migSnap.activeReports.codex, null);
+  assert.equal(migSnap.activeReports.antigravity, null);
+
+  // 2) R5-P1-3: 10:04 report on 10:05-expiring source (both with eventId and omitting eventId) -> invalid at 10:06!
+  for (const passId of [true, false]) {
+    let clk = t1004;
+    const store = makeMemoryStorage();
+    const intel = createResetIntel({
+      storage: store,
+      now: () => clk,
+      fetchFn: async (url) => (url.includes('codex-reset.com.cn')
+        ? { ok: true, json: async () => [{ id: 'w-exp', type: 'reset', createdAt: new Date(t10).toISOString(), windowEndAt: new Date(t1005).toISOString(), title: 'Short window' }] }
+        : { ok: true, json: async () => ({ events: [], providers: {} }) }),
+    });
+    await intel.refresh();
+    const payload = passId
+      ? { provider: 'codex', eventId: 'codex-reset-cn:w-exp', level: 'L3', summary: 'bound w/ id' }
+      : { provider: 'codex', basedOnEventAt: new Date(t10).toISOString(), level: 'L3', summary: 'bound w/o id' };
+    const r = await intel.reportIntel(payload);
+    assert.equal(r.accepted, true);
+    assert.equal(r.report.expiresAt, t1005);
+    assert.equal(intel.getEffectiveIntelForPlatform('codex', t1004)?.expiresAt, t1005);
+    clk = t1006;
+    assert.equal(intel.getEffectiveIntelForPlatform('codex', t1006), null);
+    assert.equal(intel.snapshot().activeReports.codex, null);
+    // Restarting from storage at 10:06 also sees null!
+    const reloaded = createResetIntel({ storage: store, now: () => t1006, fetchFn: denyNetwork() });
+    await reloaded.ready;
+    assert.equal(reloaded.snapshot().activeReports.codex, null);
+  }
+
+  // 3) Upstream refresh shrinks windowEndAt from 14:00 to 10:30 -> tightened at 10:20, expired at 10:35!
+  let sClk = t1004;
+  let winEnd = t1400;
+  const shrinkIntel = createResetIntel({
+    storage: makeMemoryStorage(),
+    now: () => sClk,
+    fetchFn: async (url) => (url.includes('codex-reset.com.cn')
+      ? { ok: true, json: async () => [{ id: 'w-shrink', type: 'reset', createdAt: new Date(t10).toISOString(), windowEndAt: new Date(winEnd).toISOString(), title: 'Shrinkable window' }] }
+      : { ok: true, json: async () => ({ events: [], providers: {} }) }),
+  });
+  await shrinkIntel.refresh();
+  assert.equal((await shrinkIntel.reportIntel({ provider: 'codex', eventId: 'codex-reset-cn:w-shrink', level: 'L3', summary: 'will shrink' })).report.expiresAt, t1400);
+  sClk = t1020;
+  winEnd = t1030;
+  await shrinkIntel.refresh();
+  assert.equal(shrinkIntel.getEffectiveIntelForPlatform('codex', t1020)?.expiresAt, t1030);
+  sClk = t1035;
+  assert.equal(shrinkIntel.getEffectiveIntelForPlatform('codex', t1035), null);
+});
+
+test('R5 P2-2 + P2-3 + P2-4 + P2-6: AGY partial overview hitRate null, weekly-constrained headline, dispatcher persistQueue serialization, and dispose aborts fetch with zero post-dispose writes', async (t) => {
+  // 1) R5-P2-2: AGY overview missing inputTokens or cacheReadTokens -> null (no fake 0% / 100%)
+  const dir = mkdtempSync(join(tmpdir(), 'rotator-r5-agy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const aDir = join(dir, 'antigravity_token_usage');
+  mkdirSync(aDir, { recursive: true });
+  writeFileSync(join(aDir, 'account-overview-v1-today.json'), JSON.stringify({ day: localDateKey(BASE_NOW), kpi: { exact: { totalTokens: 5_000, cacheReadTokens: 500 } } }));
+  const missInput = await readLocalTokenUsage({ cockpitDir: dir, now: () => BASE_NOW });
+  assert.equal(missInput.antigravity.todayInputTokens, null);
+  assert.equal(missInput.antigravity.todayCacheReadTokens, null);
+  assert.equal(missInput.antigravity.todayCacheHitRate, null);
+
+  writeFileSync(join(aDir, 'account-overview-v1-today.json'), JSON.stringify({ day: localDateKey(BASE_NOW), kpi: { exact: { totalTokens: 5_000, inputTokens: 500 } } }));
+  const missCacheRead = await readLocalTokenUsage({ cockpitDir: dir, now: () => BASE_NOW });
+  assert.equal(missCacheRead.antigravity.todayInputTokens, null);
+  assert.equal(missCacheRead.antigravity.todayCacheReadTokens, null);
+  assert.equal(missCacheRead.antigravity.todayCacheHitRate, null);
+
+  // 2) R5-P2-3: Plus 5h=100%, weekly=9% exhaustion headline MUST report 周均余降至 9% (NOT 5h 均余降至 100%)
+  const wkSends = [];
+  let wkRem = 80;
+  let wkMon = null;
+  wkMon = createPoolMonitor({
+    storage: makeMemoryStorage(),
+    codex: { read: async () => makeState([makeAccount('c1', 100, wkRem, { planType: 'plus' })]) },
+    antigravity: { read: async () => makeState([makeAccount('g1', 70, 80, { planType: 'Google AI Pro' })]) },
+    dispatcher: createSessionDispatcher({
+      storage: makeMemoryStorage(),
+      now: () => BASE_NOW,
+      getConfig: () => wkMon?.getConfig?.() ?? {},
+      execOrca: async (args) => { wkSends.push(args[args.indexOf('--subject') + 1]); return { delivered: true }; },
+    }),
+    snapshotPath: null,
+    now: () => BASE_NOW,
+  });
+  await wkMon.setConfig({ mainBotName: 'leader', mainChatId: 'c1', pushEnabled: true, maxDailyPushes: 10, pushCooldownMinutes: 1 });
+  await wkMon.evaluate({ allowDispatch: true }); // baseline
+  wkRem = 9;
+  await wkMon.evaluate({ allowDispatch: true });
+  assert.equal(wkSends.length, 1);
+  assert.equal(wkSends[0].includes('5h 均余降至 100%'), false);
+  assert.match(wkSends[0], /周均余降至 9%/);
+
+  // 3) R5-P2-4: Slow storage write #1 cannot overwrite push #2; reloaded dispatcher enforces daily_cap
+  let releaseSet1;
+  const set1Started = new Promise((res) => { releaseSet1 = res; });
+  let set1Gate;
+  const gate1 = new Promise((res) => { set1Gate = res; });
+  let setCallCount = 0;
+  const dispStorage = makeMemoryStorage({}, {
+    onSet: async (k) => {
+      if (k === 'rotator-policy-dispatch-state') {
+        setCallCount += 1;
+        if (setCallCount === 1) {
+          releaseSet1();
+          await gate1;
+        }
+      }
+    },
+  });
+  const d1 = createSessionDispatcher({
+    storage: dispStorage,
+    now: () => BASE_NOW,
+    getConfig: () => ({ mainBotName: 'leader', mainChatId: 'c1', pushEnabled: true, maxDailyPushes: 2, pushCooldownMinutes: 45 }),
+    execOrca: async () => ({ delivered: true }),
+  });
+  const pEv1 = d1.pushAlertToMainSession({ eventKey: 'ev1', severity: 'info', headline: 'h1', factsLine: 'f1' });
+  await set1Started;
+  const pEv2 = d1.pushAlertToMainSession({ eventKey: 'ev2', severity: 'info', headline: 'h2', factsLine: 'f2' });
+  set1Gate();
+  assert.equal((await pEv1).sent, true);
+  assert.equal((await pEv2).sent, true);
+  const dReload = createSessionDispatcher({
+    storage: dispStorage,
+    now: () => BASE_NOW,
+    getConfig: () => ({ mainBotName: 'leader', mainChatId: 'c1', pushEnabled: true, maxDailyPushes: 2, pushCooldownMinutes: 45 }),
+    execOrca: async () => ({ delivered: true }),
+  });
+  assert.equal((await dReload.pushAlertToMainSession({ eventKey: 'ev3', severity: 'info', headline: 'h3', factsLine: 'f3' })).skipped, 'daily_cap');
+
+  // 4) R5-P2-6: dispose() aborts in-flight refresh and guarantees 0 storage writes after dispose
+  let storageWrites = 0;
+  let abortedCount = 0;
+  let fetchStartedRes;
+  const fetchStarted = new Promise((res) => { fetchStartedRes = res; });
+  let releaseFetch;
+  const fetchGate = new Promise((res) => { releaseFetch = res; });
+  const dispStore = makeMemoryStorage({}, { onSet: async () => { storageWrites += 1; } });
+  const slowIntel = createResetIntel({
+    storage: dispStore,
+    now: () => BASE_NOW,
+    fetchFn: async (_url, opts) => {
+      opts?.signal?.addEventListener('abort', () => { abortedCount += 1; });
+      fetchStartedRes();
+      await fetchGate;
+      // Intentionally return valid payload even after abort to verify hard disposed write guard!
+      return { ok: true, json: async () => [{ id: 'after-disp', type: 'note', createdAt: new Date(BASE_NOW).toISOString(), title: 'late' }] };
+    },
+  });
+  const slowMon = createPoolMonitor({
+    storage: dispStore,
+    codex: { read: async () => makeState([makeAccount('c1', 50, 80, { planType: 'plus' })]) },
+    antigravity: { read: async () => makeState([]) },
+    intel: slowIntel,
+    snapshotPath: null,
+    now: () => BASE_NOW,
+  });
+  const refP = slowMon.refreshIntel();
+  await fetchStarted;
+  const writesAtDispose = storageWrites;
+  slowMon.dispose();
+  assert.ok(abortedCount >= 1, 'dispose() MUST abort active fetch controllers');
+  releaseFetch();
+  await refP;
+  assert.equal((await slowMon.setConfig({ intelPollMinutes: 30 })).code, 'disposed');
+  assert.equal((await slowMon.setRecommendation({ astra: 2, reason: 'after' })).code, 'disposed');
+  assert.equal(storageWrites, writesAtDispose, '0 storage writes permitted after dispose()');
 });
