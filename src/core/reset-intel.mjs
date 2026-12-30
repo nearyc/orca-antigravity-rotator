@@ -1170,7 +1170,7 @@ export function createResetIntel({
           try {
             outcome = await fetchAndParse(meta.url);
           } catch (primaryErr) {
-            if (!meta.fallbackUrl) throw primaryErr;
+            if (disposed || !meta.fallbackUrl) throw primaryErr;
             try {
               outcome = await fetchAndParse(meta.fallbackUrl);
             } catch {

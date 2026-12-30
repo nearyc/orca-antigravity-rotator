@@ -1986,17 +1986,43 @@ test('R5 P1-1 + P2-1 + P2-5: MCP single/batch tools/list integrity, no double-re
   })).json();
   assert.equal(mcpBadGen.result.isError, true);
 
-  await intel.clearAuxReport('codex');
-  assert.equal((await fetch(`${base}/intel`, {
+  const clearedInfo = await intel.clearAuxReport('codex');
+  const genAfter = clearedInfo.clearGeneration.codex;
+  const genBefore = genAfter - 1;
+  // Advance clock +10m and supply a valid post-clear basedOnEventAt so ONLY expectedClearGeneration distinguishes 409 vs 200!
+  let genClock = BASE_NOW;
+  const genIntel = createResetIntel({ storage: makeMemoryStorage(), now: () => genClock, fetchFn: denyNetwork() });
+  const genMon = createPoolMonitor({
+    storage: makeMemoryStorage(),
+    codex: { read: async () => makeState([makeAccount('c1', 60, 80, { planType: 'plus' })], { at: genClock }) },
+    antigravity: { read: async () => makeState([], { at: genClock }) },
+    intel: genIntel,
+    snapshotPath: null,
+    now: () => genClock,
+  });
+  const genSrv = createControlServer({ antigravity: stubCtrl, codex: stubCtrl, policyEngine: genMon, preferredPort: 0 });
+  const genStarted = await genSrv.start();
+  t.after(() => genSrv.stop());
+  const genCleared = await genIntel.clearAuxReport('codex');
+  assert.equal(genCleared.clearGeneration.codex, 1);
+  genClock = BASE_NOW + 10 * MINUTE;
+  const validPostClearTs = new Date(BASE_NOW + 5 * MINUTE).toISOString();
+  assert.equal((await fetch(`http://127.0.0.1:${genStarted.port}/intel`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      provider: 'codex', level: 'L2',
-      basedOnEventAt: new Date(BASE_NOW + 1000).toISOString(),
-      summary: 'stale gen',
-      expectedClearGeneration: 0,
+      provider: 'codex', level: 'L2', basedOnEventAt: validPostClearTs,
+      summary: 'stale gen control', expectedClearGeneration: genBefore,
     }),
   })).status, 409);
+  assert.equal((await fetch(`http://127.0.0.1:${genStarted.port}/intel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      provider: 'codex', level: 'L2', basedOnEventAt: validPostClearTs,
+      summary: 'fresh gen control', expectedClearGeneration: genCleared.clearGeneration.codex,
+    }),
+  })).status, 200);
 
   await mon.setConfig({ auxBotName: 'aux', auxChatId: 'chat-a', auxAutoWake: true });
   await mon.wakeAuxNow();
@@ -2006,7 +2032,7 @@ test('R5 P1-1 + P2-1 + P2-5: MCP single/batch tools/list integrity, no double-re
 
   // 3) R5-P2-5: Real full call-chain secret test (manual push stdin + reportIntel + wakeAux + HTTP + MCP) preserving valid fields
   const recRes = await mon.setRecommendation(
-    { astra: 4, updatedBy: `op ${SECRET_SK}`, reason: `ctx ${SECRET_BEARER} ${SECRET_YAML} ${SECRET_URL}`, source: 'manual', notifyMain: true },
+    { astra: 4, updatedBy: `op ${SECRET_SK}`, reason: `SAFE_MARKER_MAIN ctx ${SECRET_BEARER} ${SECRET_YAML} ${SECRET_URL}`, source: 'manual', notifyMain: true },
     { allowManualOverride: true },
   );
   assert.equal(recRes.success, true);
@@ -2021,11 +2047,15 @@ test('R5 P1-1 + P2-1 + P2-5: MCP single/batch tools/list integrity, no double-re
   assert.equal(repRes.success, true);
 
   await disp.wakeAuxSession({
-    events: [{ eventId: 'ev-r5', provider: 'antigravity', kind: 'note', at: BASE_NOW, title: `Leak ${SECRET_SK}`, summary: `${SECRET_BEARER} ${SECRET_YAML}`, url: SECRET_URL }],
+    events: [{ eventId: 'ev-r5', provider: 'antigravity', kind: 'note', at: BASE_NOW, title: `SAFE_MARKER_AUX Leak ${SECRET_SK}`, summary: `${SECRET_BEARER} ${SECRET_YAML}`, url: SECRET_URL }],
     reason: `check ${SECRET_SK}`,
     clearGeneration: intel.snapshot().clearGeneration,
     manual: true,
   });
+
+  // Positive delivery control: confirm both main override and aux wake actually sent with safe markers!
+  assert.ok(capturedCalls.some((c) => c.args.includes('bot:leader') && c.stdin.includes('SAFE_MARKER_MAIN')), 'main override push must actually be sent');
+  assert.ok(capturedCalls.some((c) => c.args.includes('bot:aux') && c.stdin.includes('SAFE_MARKER_AUX')), 'aux wake message must actually be sent');
 
   const httpMonText = await (await fetch(`${base}/monitor`)).text();
   const httpRecRes = await (await fetch(`${base}/recommendation`, {
@@ -2224,19 +2254,30 @@ test('R5 P2-2 + P2-3 + P2-4 + P2-6: AGY partial overview hitRate null, weekly-co
   assert.equal(wkSends[0].includes('5h 均余降至 100%'), false);
   assert.match(wkSends[0], /周均余降至 9%/);
 
-  // 3) R5-P2-4: Slow storage write #1 cannot overwrite push #2; reloaded dispatcher enforces daily_cap
+  // 3) R5-P2-4: Slow storage write #1 cannot overwrite push #2; maxConcurrentWrites === 1 and reloaded dispatcher enforces daily_cap
   let releaseSet1;
   const set1Started = new Promise((res) => { releaseSet1 = res; });
   let set1Gate;
   const gate1 = new Promise((res) => { set1Gate = res; });
   let setCallCount = 0;
+  let inFlightWrites = 0;
+  let maxConcurrentWrites = 0;
+  let sendCountR5 = 0;
+  let releaseEv2Send;
+  const ev2Sent = new Promise((res) => { releaseEv2Send = res; });
   const dispStorage = makeMemoryStorage({}, {
     onSet: async (k) => {
       if (k === 'rotator-policy-dispatch-state') {
-        setCallCount += 1;
-        if (setCallCount === 1) {
-          releaseSet1();
-          await gate1;
+        inFlightWrites += 1;
+        if (inFlightWrites > maxConcurrentWrites) maxConcurrentWrites = inFlightWrites;
+        try {
+          setCallCount += 1;
+          if (setCallCount === 1) {
+            releaseSet1();
+            await gate1;
+          }
+        } finally {
+          inFlightWrites -= 1;
         }
       }
     },
@@ -2245,14 +2286,21 @@ test('R5 P2-2 + P2-3 + P2-4 + P2-6: AGY partial overview hitRate null, weekly-co
     storage: dispStorage,
     now: () => BASE_NOW,
     getConfig: () => ({ mainBotName: 'leader', mainChatId: 'c1', pushEnabled: true, maxDailyPushes: 2, pushCooldownMinutes: 45 }),
-    execOrca: async () => ({ delivered: true }),
+    execOrca: async () => {
+      sendCountR5 += 1;
+      if (sendCountR5 === 2) releaseEv2Send();
+      return { delivered: true };
+    },
   });
   const pEv1 = d1.pushAlertToMainSession({ eventKey: 'ev1', severity: 'info', headline: 'h1', factsLine: 'f1' });
   await set1Started;
   const pEv2 = d1.pushAlertToMainSession({ eventKey: 'ev2', severity: 'info', headline: 'h2', factsLine: 'f2' });
+  await ev2Sent;
   set1Gate();
   assert.equal((await pEv1).sent, true);
   assert.equal((await pEv2).sent, true);
+  assert.equal(maxConcurrentWrites, 1, 'dispatcher persistQueue must serialize storage writes');
+  assert.equal(dispStorage.raw.get('rotator-policy-dispatch-state')?.todayPushCount, 2);
   const dReload = createSessionDispatcher({
     storage: dispStorage,
     now: () => BASE_NOW,
@@ -2298,4 +2346,269 @@ test('R5 P2-2 + P2-3 + P2-4 + P2-6: AGY partial overview hitRate null, weekly-co
   assert.equal((await slowMon.setConfig({ intelPollMinutes: 30 })).code, 'disposed');
   assert.equal((await slowMon.setRecommendation({ astra: 2, reason: 'after' })).code, 'disposed');
   assert.equal(storageWrites, writesAtDispose, '0 storage writes permitted after dispose()');
+});
+
+test('R6 P1-1 + P1-2 + P2-1 + P2-2: truncated quote redaction, live expired-intel projection & dispatch guard, strict non-nullish overview numbers, and dispose stop-loss (no fallback, zero post-dispose writes)', async (t) => {
+  // 1) R6-P1-1: Truncated unclosed double/single quotes redacted across real stdin push, HTTP, and MCP while keeping "note ends with token=" valid JSON
+  const TRUNC_DBL = 'access_token="DEMO_CANARY';
+  const TRUNC_SGL = "'access_token': 'DEMO_SINGLE";
+  const TAIL_EQ = 'note ends with token=';
+  assert.equal(redactSensitiveText(TRUNC_DBL).includes('DEMO_CANARY'), false);
+  assert.equal(redactSensitiveText(TRUNC_SGL).includes('DEMO_SINGLE'), false);
+  assert.equal(redactSensitiveText('access_token="DEMO_CANARY\nSAFE_LINE').includes('DEMO_CANARY'), false);
+  assert.equal(redactSensitiveText('access_token="DEMO_CANARY\nSAFE_LINE').includes('SAFE_LINE'), true);
+  assert.equal(redactSensitiveText(TAIL_EQ), TAIL_EQ);
+
+  const sentR6 = [];
+  const r6Storage = makeMemoryStorage();
+  const r6Disp = createSessionDispatcher({
+    storage: r6Storage,
+    now: () => BASE_NOW,
+    getConfig: () => ({ mainBotName: 'leader', mainChatId: 'c1', pushEnabled: false }),
+    execOrca: async (args, opts) => {
+      sentR6.push({ to: args[args.indexOf('--to') + 1], stdin: opts?.stdin ?? '' });
+      return { delivered: true };
+    },
+  });
+  const r6Mon = createPoolMonitor({
+    storage: r6Storage,
+    codex: { read: async () => makeState([makeAccount('c1', 60, 80, { planType: 'plus' })]) },
+    antigravity: { read: async () => makeState([makeAccount('g1', 70, 80, { planType: 'Google AI Pro' })]) },
+    dispatcher: r6Disp,
+    snapshotPath: null,
+    now: () => BASE_NOW,
+  });
+  await r6Mon.evaluate({ allowDispatch: false });
+  const stubCtrl = { read: async () => ({ platform: 'codex', accounts: [], poolSummary: {} }) };
+  const r6Srv = createControlServer({ antigravity: stubCtrl, codex: stubCtrl, policyEngine: r6Mon, preferredPort: 0 });
+  const r6Started = await r6Srv.start();
+  t.after(() => r6Srv.stop());
+  const r6Base = `http://127.0.0.1:${r6Started.port}`;
+
+  await r6Mon.setRecommendation(
+    { astra: 2, reason: `R6_MAIN ${TRUNC_DBL} ${TRUNC_SGL}`, source: 'manual', notifyMain: true },
+    { allowManualOverride: true },
+  );
+  assert.ok(sentR6.some((s) => s.to === 'bot:leader' && s.stdin.includes('R6_MAIN')));
+  const httpRecR6 = await (await fetch(`${r6Base}/recommendation`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ astra: 3, reason: `R6_HTTP ${TRUNC_DBL}` }),
+  })).json();
+  const httpMonR6Text = await (await fetch(`${r6Base}/monitor`)).text();
+  const mcpRecR6 = await (await fetch(`${r6Base}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'rotator_set_recommendation', arguments: { astra: 4, reason: TAIL_EQ } },
+    }),
+  })).json();
+  const mcpRecR6Parsed = JSON.parse(mcpRecR6.result.content[0].text);
+  assert.equal(mcpRecR6Parsed.recommendation.reason, TAIL_EQ);
+  assert.equal(mcpRecR6Parsed.recommendation.astra, 4);
+
+  const combinedR6 = JSON.stringify({ sentR6, httpRecR6, httpMonR6Text, mcpRecR6Parsed, snap: r6Mon.snapshot() });
+  assert.equal(combinedR6.includes('DEMO_CANARY'), false);
+  assert.equal(combinedR6.includes('DEMO_SINGLE'), false);
+
+  // 2) R6-P1-2: Live expired-intel projection across GET /monitor, MCP, snapshot(), slow scan, and mid-loop dispatch guard
+  const t10 = Date.parse('2026-12-30T10:00:00Z');
+  const t100459 = Date.parse('2026-12-30T10:04:59Z');
+  const t100500 = Date.parse('2026-12-30T10:05:00Z');
+  const t100501 = Date.parse('2026-12-30T10:05:01Z');
+  let liveClk = t100459;
+  const expIntel = createResetIntel({
+    storage: makeMemoryStorage(),
+    now: () => liveClk,
+    fetchFn: async (url) => (url.includes('codex-reset.com.cn')
+      ? { ok: true, json: async () => [{ id: 'e-1005', type: 'reset', createdAt: new Date(t10).toISOString(), windowEndAt: new Date(t100500).toISOString(), title: 'Reset at 10:05' }] }
+      : { ok: true, json: async () => ({ events: [], providers: {} }) }),
+  });
+  await expIntel.refresh();
+  const expMon = createPoolMonitor({
+    storage: makeMemoryStorage(),
+    codex: { read: async () => makeState([makeAccount('c1', 60, 80, { planType: 'plus' })], { at: liveClk }) },
+    antigravity: { read: async () => makeState([makeAccount('g1', 70, 80, { planType: 'Google AI Pro' })], { at: liveClk }) },
+    intel: expIntel,
+    snapshotPath: null,
+    now: () => liveClk,
+  });
+  const expSrv = createControlServer({ antigravity: stubCtrl, codex: stubCtrl, policyEngine: expMon, preferredPort: 0 });
+  const expStarted = await expSrv.start();
+  t.after(() => expSrv.stop());
+
+  await expMon.evaluate({ allowDispatch: false });
+  assert.equal(expMon.snapshot().platforms.codex.resetIntel?.level, 'L3');
+  assert.ok(expMon.snapshot().highlights.some((h) => h.includes('L3')));
+
+  // Advance 2s past 10:05:00 without polling -> snapshot(), GET /monitor, and MCP all drop expired L3 immediately!
+  liveClk = t100501;
+  assert.equal(expMon.snapshot().platforms.codex.resetIntel, null);
+  assert.equal(expMon.snapshot().highlights.some((h) => h.includes('L3')), false);
+  const httpAfterExp = await (await fetch(`http://127.0.0.1:${expStarted.port}/monitor`)).json();
+  assert.equal(httpAfterExp.platforms.codex.resetIntel, null);
+  assert.equal(httpAfterExp.highlights.some((h) => h.includes('L3')), false);
+  const mcpAfterExp = await (await fetch(`http://127.0.0.1:${expStarted.port}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'rotator_monitor', arguments: {} } }),
+  })).json();
+  assert.equal(JSON.parse(mcpAfterExp.result.content[0].text).platforms.codex.resetIntel, null);
+
+  // Slow evaluate() scan crossing 10:05:00 must NOT record expired L3
+  let slowClk = t100459;
+  const slowExpIntel = createResetIntel({
+    storage: makeMemoryStorage(),
+    now: () => slowClk,
+    fetchFn: async (url) => (url.includes('codex-reset.com.cn')
+      ? { ok: true, json: async () => [{ id: 'slow-1005', type: 'reset', createdAt: new Date(t10).toISOString(), windowEndAt: new Date(t100500).toISOString(), title: 'Slow reset' }] }
+      : { ok: true, json: async () => ({ events: [], providers: {} }) }),
+  });
+  await slowExpIntel.refresh();
+  const slowEvalMon = createPoolMonitor({
+    storage: makeMemoryStorage(),
+    codex: { read: async () => { slowClk = t100501; return makeState([makeAccount('c1', 60, 80, { planType: 'plus' })], { at: t100459 }); } },
+    antigravity: { read: async () => makeState([makeAccount('g1', 70, 80, { planType: 'Google AI Pro' })], { at: t100459 }) },
+    intel: slowExpIntel,
+    snapshotPath: null,
+    now: () => slowClk,
+  });
+  await slowEvalMon.evaluate({ allowDispatch: false });
+  assert.equal(slowEvalMon.snapshot().platforms.codex.resetIntel, null);
+
+  // Mid-loop alert expiry: alert #1 (codex_exhausted) slow push crosses 10:05:00 -> alert #2 (reset_signal_codex) skipped with 0 sends!
+  let mlClk = t100459;
+  let ml5h = 60;
+  let mlHasEvent = false;
+  const mlSends = [];
+  const mlIntel = createResetIntel({
+    storage: makeMemoryStorage(),
+    now: () => mlClk,
+    fetchFn: async (url) => (url.includes('codex-reset.com.cn')
+      ? { ok: true, json: async () => (mlHasEvent ? [{ id: 'ml-exp', type: 'reset', createdAt: new Date(t10).toISOString(), windowEndAt: new Date(t100500).toISOString(), title: 'Mid-loop L3' }] : []) }
+      : { ok: true, json: async () => ({ events: [], providers: {} }) }),
+  });
+  let mlMon = null;
+  mlMon = createPoolMonitor({
+    storage: makeMemoryStorage(),
+    codex: { read: async () => makeState([makeAccount('c1', ml5h, 80, { planType: 'plus' })], { at: mlClk }) },
+    antigravity: { read: async () => makeState([makeAccount('g1', 70, 80, { planType: 'Google AI Pro' })], { at: mlClk }) },
+    intel: mlIntel,
+    dispatcher: createSessionDispatcher({
+      storage: makeMemoryStorage(),
+      now: () => mlClk,
+      getConfig: () => mlMon?.getConfig?.() ?? {},
+      execOrca: async (args) => {
+        mlSends.push(args[args.indexOf('--subject') + 1]);
+        if (mlSends.length === 1) mlClk = t100501; // crosses L3 windowEndAt before alert #2!
+        return { delivered: true };
+      },
+    }),
+    snapshotPath: null,
+    now: () => mlClk,
+  });
+  await mlMon.setConfig({ mainBotName: 'leader', mainChatId: 'c1', pushEnabled: true, maxDailyPushes: 10, pushCooldownMinutes: 1 });
+  await mlMon.evaluate({ allowDispatch: true }); // baseline
+  mlHasEvent = true;
+  await mlIntel.refresh();
+  ml5h = 5;
+  await mlMon.evaluate({ allowDispatch: true });
+  assert.equal(mlSends.length, 1, 'expired L3 alert #2 MUST be skipped after alert #1 crosses 10:05:00');
+  assert.match(mlSends[0], /降至 5%/);
+
+  // 3) R6-P2-1: readFiniteNonNeg rejects null / "" / boolean while preserving real numeric 0
+  const nullDir = mkdtempSync(join(tmpdir(), 'rotator-r6-null-'));
+  t.after(() => rmSync(nullDir, { recursive: true, force: true }));
+  const nullAgyDir = join(nullDir, 'antigravity_token_usage');
+  mkdirSync(nullAgyDir, { recursive: true });
+  writeFileSync(join(nullAgyDir, 'account-overview-v1-today.json'), JSON.stringify({ day: localDateKey(BASE_NOW), kpi: { exact: { totalTokens: 5_000, inputTokens: 500, cacheReadTokens: null } } }));
+  assert.equal((await readLocalTokenUsage({ cockpitDir: nullDir, now: () => BASE_NOW })).antigravity.todayCacheHitRate, null);
+  writeFileSync(join(nullAgyDir, 'account-overview-v1-today.json'), JSON.stringify({ day: localDateKey(BASE_NOW), kpi: { exact: { totalTokens: 5_000, inputTokens: 500, cacheReadTokens: '' } } }));
+  assert.equal((await readLocalTokenUsage({ cockpitDir: nullDir, now: () => BASE_NOW })).antigravity.todayCacheHitRate, null);
+  writeFileSync(join(nullAgyDir, 'account-overview-v1-today.json'), JSON.stringify({ day: localDateKey(BASE_NOW), kpi: { exact: { totalTokens: 5_000, inputTokens: 500, cacheReadTokens: 0 } } }));
+  assert.equal((await readLocalTokenUsage({ cockpitDir: nullDir, now: () => BASE_NOW })).antigravity.todayCacheHitRate, 0);
+
+  // 4) R6-P2-2: Gemini fallback never fires after dispose() aborts primary fetch; slow CLI send returning after dispose performs 0 storage writes
+  let geminiFallbackCalls = 0;
+  let primaryStartedRes;
+  const primaryStarted = new Promise((res) => { primaryStartedRes = res; });
+  let releasePrimary;
+  const primaryGate = new Promise((res) => { releasePrimary = res; });
+  const fbIntel = createResetIntel({
+    storage: makeMemoryStorage(),
+    now: () => BASE_NOW,
+    fetchFn: async (url) => {
+      if (url.includes('gemini-resets.com')) {
+        geminiFallbackCalls += 1;
+        return { ok: true, json: async () => ({ events: [] }) };
+      }
+      if (url.includes('geminireset.net')) {
+        primaryStartedRes();
+        await primaryGate;
+        throw new Error('aborted');
+      }
+      return { ok: true, json: async () => ({ events: [], providers: {} }) };
+    },
+  });
+  const fbRefreshP = fbIntel.refresh();
+  await primaryStarted;
+  fbIntel.dispose();
+  releasePrimary();
+  await fbRefreshP;
+  assert.equal(geminiFallbackCalls, 0, 'fallbackUrl MUST NOT be called after dispose()');
+
+  let dispWrites = 0;
+  let sendInFlightRes;
+  const sendInFlight = new Promise((res) => { sendInFlightRes = res; });
+  let releaseSendCli;
+  const sendCliGate = new Promise((res) => { releaseSendCli = res; });
+  const stopStore = makeMemoryStorage({}, { onSet: async () => { dispWrites += 1; } });
+  const stopDisp = createSessionDispatcher({
+    storage: stopStore,
+    now: () => BASE_NOW,
+    getConfig: () => ({ mainBotName: 'leader', mainChatId: 'c1', pushEnabled: true, maxDailyPushes: 10, pushCooldownMinutes: 1 }),
+    execOrca: async () => {
+      sendInFlightRes();
+      await sendCliGate;
+      return { delivered: true };
+    },
+  });
+  const stopMon = createPoolMonitor({
+    storage: stopStore,
+    codex: { read: async () => makeState([makeAccount('c1', 60, 80, { planType: 'plus' })]) },
+    antigravity: { read: async () => makeState([]) },
+    dispatcher: stopDisp,
+    snapshotPath: null,
+    now: () => BASE_NOW,
+  });
+  const manualSendP = stopMon.setRecommendation({ astra: 2, reason: 'mid-cli dispose', source: 'manual', notifyMain: true }, { allowManualOverride: true });
+  await sendInFlight;
+  const writesBeforeDispose = dispWrites;
+  stopMon.dispose();
+  releaseSendCli();
+  await manualSendP;
+  assert.equal(dispWrites, writesBeforeDispose, '0 dispatcher/recommendation/log writes permitted after dispose() during in-flight CLI');
+
+  let alertWrites = 0;
+  let alertInFlightRes;
+  const alertInFlight = new Promise((res) => { alertInFlightRes = res; });
+  let releaseAlertCli;
+  const alertCliGate = new Promise((res) => { releaseAlertCli = res; });
+  const stopAlertDisp = createSessionDispatcher({
+    storage: makeMemoryStorage({}, { onSet: async () => { alertWrites += 1; } }),
+    now: () => BASE_NOW,
+    getConfig: () => ({ mainBotName: 'leader', mainChatId: 'c1', pushEnabled: true, maxDailyPushes: 10, pushCooldownMinutes: 1 }),
+    execOrca: async () => {
+      alertInFlightRes();
+      await alertCliGate;
+      return { delivered: true };
+    },
+  });
+  const alertP = stopAlertDisp.pushAlertToMainSession({ eventKey: 'ev-stop', severity: 'info', headline: 'h', factsLine: 'f' });
+  await alertInFlight;
+  stopAlertDisp.dispose();
+  releaseAlertCli();
+  assert.equal((await alertP).skipped, 'disposed');
+  assert.equal(alertWrites, 0, '0 dispatcher writes permitted after pushAlertToMainSession returns post-dispose');
 });

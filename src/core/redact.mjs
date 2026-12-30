@@ -10,7 +10,7 @@ const GOOGLE_KEY_RE = /\bAIza[0-9A-Za-z_-]{16,}/g;
 const GITHUB_TOKEN_RE = /\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{16,})/g;
 const SLACK_TOKEN_RE = /\bxox[baprs]-[A-Za-z0-9-]{8,}/g;
 const SENSITIVE_KEY_NAME_RE = /^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|session[_-]?token|auth[_-]?token|cookie|token|secret|password|passwd|authorization)$/i;
-const KV_SECRET_RE = /(?<![A-Za-z0-9_])(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|session[_-]?token|auth[_-]?token|cookie|token|secret|password|passwd|authorization)["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;<>\]})"']+)/gi;
+const KV_SECRET_RE = /(?<![A-Za-z0-9_])(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|session[_-]?token|auth[_-]?token|cookie|token|secret|password|passwd|authorization)["']?\s*[:=]\s*)("[^"\r\n]*(?:"|(?=\r|\n|$))|'[^'\r\n]*(?:'|(?=\r|\n|$))|[^\s,;<>\]})"']+)/gi;
 const SENSITIVE_PATH_RE = /\/(?:token|tokens|secret|secrets|apikey|api[_-]?key|auth|oauth|credentials?|password|passwd|session|cookie)(?:\/|$)/i;
 const LONG_TOKEN_SEG_RE = /(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9._~-]{24,}/;
 const SAFE_EXTERNAL_ID_RE = /^[A-Za-z0-9:._-]{1,64}$/;
@@ -87,8 +87,16 @@ export function redactSensitiveText(value) {
     .replace(SLACK_TOKEN_RE, '[REDACTED]')
     .replace(BEARER_RE, '$1 [REDACTED]')
     .replace(KV_SECRET_RE, (_, prefix, rawVal) => {
-      if (rawVal.startsWith('"') && rawVal.endsWith('"')) return `${prefix}"[REDACTED]"`;
-      if (rawVal.startsWith("'") && rawVal.endsWith("'")) return `${prefix}'[REDACTED]'`;
+      if (rawVal.startsWith('"')) {
+        return rawVal.length >= 2 && rawVal.endsWith('"')
+          ? `${prefix}"[REDACTED]"`
+          : `${prefix}"[REDACTED]`;
+      }
+      if (rawVal.startsWith("'")) {
+        return rawVal.length >= 2 && rawVal.endsWith("'")
+          ? `${prefix}'[REDACTED]'`
+          : `${prefix}'[REDACTED]`;
+      }
       return `${prefix}[REDACTED]`;
     });
 

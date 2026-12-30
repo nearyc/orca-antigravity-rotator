@@ -219,7 +219,9 @@ export function createSessionDispatcher({
 
   let persistQueue = Promise.resolve();
   function persist() {
+    if (disposed) return Promise.resolve();
     const task = persistQueue.then(async () => {
+      if (disposed) return;
       pruneDispatchedEventMap();
       const snapshotPayload = {
         ...state,
@@ -432,6 +434,7 @@ export function createSessionDispatcher({
       const subject = `[号池监控] ${singleLine(headline || normalizedKey, 48)}`;
       if (disposed) return { sent: false, skipped: 'disposed' };
       const res = await sendToMain({ subject, body });
+      if (disposed) return { sent: false, skipped: 'disposed' };
       if (!res.sent) {
         if (res.error) onLog(`推送主会话失败：${res.error}`);
         return res;
@@ -455,7 +458,7 @@ export function createSessionDispatcher({
       state.lastPushEvent = normalizedKey;
       state.lastPushSummary = body.split('\n')[0];
       await persist();
-      onLog(`已推送主会话：${res.subject}`);
+      if (!disposed) onLog(`已推送主会话：${res.subject}`);
       return { sent: true, subject: res.subject, body, eventKey: normalizedKey, manual };
     } finally {
       if (reservedMain) {
@@ -479,6 +482,7 @@ export function createSessionDispatcher({
     const body = formatManualOverridePushBody({ prev, next, reason, updatedBy });
     // Bypass pushEnabled, cooldown, and daily cap unconditionally for trusted manual owner overrides.
     const res = await sendToMain({ subject, body });
+    if (disposed) return { sent: false, skipped: 'disposed' };
     if (!res.sent) {
       if (res.error) onLog(`手动推荐覆盖直推失败：${res.error}`);
       return res;
@@ -487,7 +491,7 @@ export function createSessionDispatcher({
     state.lastPushEvent = 'manual_recommendation_override';
     state.lastPushSummary = res.subject;
     await persist();
-    onLog(`已直推手动推荐覆盖至主会话：${res.subject}`);
+    if (!disposed) onLog(`已直推手动推荐覆盖至主会话：${res.subject}`);
     return { sent: true, subject: res.subject, body };
   }
 
@@ -535,12 +539,13 @@ export function createSessionDispatcher({
       const body = formatAuxWakeBody({ events: includedEvents, baselineEvents, reason, controlPort, clearGeneration, nowMs: at });
       const subject = `[号池情报研判] ${singleLine(reason || '例行核验', 40)}`;
       const sendRes = await sendWithStdin({ to: `bot:${auxBotName}`, chatId: auxChatId, subject, body });
+      if (disposed) return { sent: false, skipped: 'disposed' };
       if (!sendRes.sent) {
         if (sendRes.skipped === 'disposed') return sendRes;
         const error = sendRes.error || '唤醒辅会话失败';
         state.lastAuxStatus = `失败: ${singleLine(error, 36)}`;
         await persist();
-        onLog(`唤醒辅会话失败：${error}`);
+        if (!disposed) onLog(`唤醒辅会话失败：${error}`);
         return { sent: false, error };
       }
 
@@ -555,7 +560,7 @@ export function createSessionDispatcher({
       state.lastAuxWakeAt = at;
       state.lastAuxStatus = manual ? '已手动派发' : '已自动派发';
       await persist();
-      onLog(`已唤醒辅会话研判：${sendRes.subject}`);
+      if (!disposed) onLog(`已唤醒辅会话研判：${sendRes.subject}`);
       return { sent: true, subject: sendRes.subject, eventIds: includedIds, manual };
     } finally {
       for (const id of includedIds) inFlightAuxEventIds.delete(id);
@@ -590,7 +595,7 @@ export function createSessionDispatcher({
         clearGeneration,
         manual: false,
       });
-      if (res.sent) {
+      if (res.sent && !disposed) {
         state.completedSweepSlots = [...new Set([...state.completedSweepSlots, slotKey])].slice(-10);
         await persist();
       }

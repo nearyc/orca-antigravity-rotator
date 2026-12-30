@@ -208,6 +208,12 @@ function localDateKey(ms) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
+function readFiniteNonNeg(val) {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') return null;
+  const num = Number(val);
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
 function safeNonNeg(value) {
   const num = Number(value);
   return Number.isFinite(num) && num > 0 ? num : 0;
@@ -530,22 +536,12 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at
   let partial = Boolean(todayFile.error || weekFile.error);
 
   const exactToday = todayJson?.day === todayKey ? todayJson?.kpi?.exact : null;
-  const overviewToday = exactToday && Number.isFinite(Number(exactToday.totalTokens))
-    ? safeNonNeg(exactToday.totalTokens)
-    : null;
-  const overviewTodayInput = exactToday && Number.isFinite(Number(exactToday.inputTokens))
-    ? safeNonNeg(exactToday.inputTokens)
-    : null;
-  const overviewTodayCacheRead = exactToday && Number.isFinite(Number(exactToday.cacheReadTokens))
-    ? safeNonNeg(exactToday.cacheReadTokens)
-    : null;
-  const overviewTodayCacheWrite = exactToday && Number.isFinite(Number(exactToday.cacheWriteTokens))
-    ? safeNonNeg(exactToday.cacheWriteTokens)
-    : null;
+  const overviewToday = exactToday ? readFiniteNonNeg(exactToday.totalTokens) : null;
+  const overviewTodayInput = exactToday ? readFiniteNonNeg(exactToday.inputTokens) : null;
+  const overviewTodayCacheRead = exactToday ? readFiniteNonNeg(exactToday.cacheReadTokens) : null;
+  const overviewTodayCacheWrite = exactToday ? readFiniteNonNeg(exactToday.cacheWriteTokens) : null;
   // Require day === todayKey on 7d overview as well so stale overviews never inflate totals via Math.max.
-  const overviewWeek = weekJson?.day === todayKey && Number.isFinite(Number(weekJson?.kpi?.exact?.totalTokens))
-    ? safeNonNeg(weekJson.kpi.exact.totalTokens)
-    : null;
+  const overviewWeek = weekJson?.day === todayKey ? readFiniteNonNeg(weekJson?.kpi?.exact?.totalTokens) : null;
 
   const scanFiles = DatabaseSync ? collectScanCacheFiles(cockpitDir, usageDir, start7dMs) : [];
   const dedupMap = new Map();
