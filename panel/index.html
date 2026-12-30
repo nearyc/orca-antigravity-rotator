@@ -288,31 +288,64 @@
   .snapshot-info { display: grid; gap: 2px; min-width: 0; flex: 1; }
   .rules { margin: 0; padding-inline-start: 16px; display: grid; gap: 4px; font-size: 11px; color: var(--quiet); }
 
-  /* Policy scheduler tab */
-  .policy-slot-value { font-size: 20px; font-weight: 700; line-height: 1.2; font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, monospace); color: var(--fg); }
-  .policy-mcp-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 8px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border); font-size: 11px; flex-wrap: wrap; min-width: 0; }
-  .policy-mcp-info { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
-  .policy-pools { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; }
-  .policy-pool-card { display: grid; gap: 6px; padding: 8px 9px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); min-width: 0; }
-  .policy-pool-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; min-width: 0; }
-  .policy-pool-name { font-size: 12px; font-weight: 650; color: var(--fg); }
-  .policy-pool-meta { font-size: 11px; color: var(--quiet); overflow-wrap: anywhere; }
-  .policy-reasons { margin: 0; padding: 6px 10px 6px 22px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border); display: grid; gap: 3px; font-size: 11.5px; color: var(--fg); overflow-wrap: anywhere; }
-  .policy-override-box { display: grid; gap: 6px; padding-top: 2px; min-width: 0; }
-  .seg-sm.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .policy-override-controls { display: grid; grid-template-columns: minmax(0, 1fr) 92px; gap: 6px; align-items: center; }
-  .policy-override-active { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 9px; border-radius: 7px; border: 1px solid color-mix(in srgb, var(--info) 38%, var(--border)); background: color-mix(in srgb, var(--info) 7%, var(--card)); font-size: 11.5px; flex-wrap: wrap; }
+  /* Recommendation card (tier-free soft counts) */
+  .rec-card { padding: 10px 12px; gap: 8px; }
+  .rec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .rec-head-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+  .rec-title { font-size: 12.5px; font-weight: 700; color: var(--fg); }
+  .rec-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; min-width: 0; }
+  .rec-item { display: grid; gap: 1px; padding: 6px 8px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border); min-width: 0; }
+  .rec-item-label { font-size: 10.5px; color: var(--quiet); white-space: nowrap; }
+  .rec-item-val { font-size: 18px; font-weight: 700; line-height: 1.2; font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, monospace); font-variant-numeric: tabular-nums; color: var(--fg); }
+  .rec-note { font-size: 10.5px; color: var(--quiet); line-height: 1.35; }
+  .rec-reason { font-size: 11px; color: var(--fg); line-height: 1.35; overflow-wrap: anywhere; }
+  .rec-editor { display: grid; gap: 7px; padding: 9px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); min-width: 0; }
+  .rec-input-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; min-width: 0; }
+  .rec-confirm { display: grid; gap: 6px; padding: 9px 10px; }
+  .rec-diff-line { font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, monospace); font-size: 11.5px; font-weight: 600; color: var(--fg); overflow-wrap: anywhere; }
+  .rec-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+  .rec-hist-diff { font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, monospace); font-size: 11px; color: var(--fg); overflow-wrap: anywhere; }
+
+  /* Monitor tab (objective pool monitoring) */
+  .monitor-top-card { padding: 9px 12px; gap: 7px; }
+  .monitor-top-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .monitor-top-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+  .monitor-top-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+  .monitor-mcp-btn { font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, monospace); font-size: 11px; min-height: 24px; padding: 2px 8px; }
+  .monitor-highlights { font-size: 11px; color: var(--quiet); line-height: 1.35; overflow-wrap: anywhere; }
+  .monitor-pools { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; min-width: 0; align-items: stretch; }
+  .monitor-card { padding: 11px 12px; gap: 9px; align-content: start; }
+  .monitor-card.codex { box-shadow: inset 3px 0 0 color-mix(in srgb, var(--info) 65%, transparent), var(--shadow-xs); }
+  .monitor-card.agy { box-shadow: inset 3px 0 0 color-mix(in srgb, var(--healthy) 65%, transparent), var(--shadow-xs); }
+  .monitor-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .monitor-card-title-group { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; min-width: 0; }
+  .monitor-card-title { font-size: 13.5px; font-weight: 700; color: var(--fg); letter-spacing: -.01em; }
+  .monitor-card-model { font-size: 11px; color: var(--quiet); white-space: nowrap; }
+  .monitor-pool-meta { font-size: 11px; color: var(--quiet); overflow-wrap: anywhere; }
+  .monitor-kpi-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; min-width: 0; }
+  .monitor-kpi { display: grid; gap: 2px; align-content: start; padding: 8px 9px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); min-width: 0; }
+  .monitor-kpi-label { font-size: 10.5px; color: var(--quiet); white-space: nowrap; }
+  .monitor-kpi-val { font-size: 17px; font-weight: 700; line-height: 1.25; font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, monospace); font-variant-numeric: tabular-nums; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .monitor-kpi-unit { font-size: 11px; font-weight: 550; color: var(--quiet); margin-left: 3px; font-family: var(--orca-font-sans, "Geist", system-ui, sans-serif); }
+  .monitor-kpi-sub { font-size: 10.5px; color: var(--quiet); line-height: 1.35; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .monitor-intel-strip { display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border); min-width: 0; font-size: 11px; }
+  .monitor-intel-strip-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
+  .monitor-cal-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px 9px; min-width: 0; }
+  .monitor-summary-right { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
   .policy-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
-  .policy-card-title { font-size: 12.5px; font-weight: 700; color: var(--fg); }
   .policy-head-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-  .policy-sources { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; min-width: 0; }
-  .policy-source-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg); font-size: 10.5px; color: var(--quiet); white-space: nowrap; }
+  .policy-sources { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; min-width: 0; }
+  .policy-source-pill { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg); font-size: 10px; font-weight: 500; color: var(--quiet); white-space: nowrap; }
   .policy-source-pill.ok { color: var(--fg); }
   .policy-source-pill.fail { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); color: var(--danger); }
-  .message.jump-good { border-color: color-mix(in srgb, var(--healthy) 42%, var(--border)); background: color-mix(in srgb, var(--healthy) 8%, var(--card)); color: var(--fg); }
+  .message.jump-good { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-color: color-mix(in srgb, var(--healthy) 48%, var(--border)); background: color-mix(in srgb, var(--healthy) 10%, var(--card)); color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .message.jump-good strong { color: var(--healthy); flex-shrink: 0; }
+  .jump-good-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
   .policy-event-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; min-width: 0; }
-  .policy-event { display: grid; gap: 4px; padding: 8px 9px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); min-width: 0; overflow-wrap: anywhere; }
+  .policy-event { display: grid; gap: 4px; padding: 7px 9px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); min-width: 0; overflow-wrap: anywhere; }
   .policy-event-title { font-size: 12px; font-weight: 600; color: var(--fg); line-height: 1.35; }
+  .policy-event-summary { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; cursor: pointer; line-height: 1.38; }
+  .policy-event-summary.expanded { display: block; overflow: visible; }
   .policy-event-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10.5px; color: var(--quiet); flex-wrap: wrap; }
   .policy-event-link { color: var(--info); text-decoration: none; font-weight: 550; white-space: nowrap; }
   .policy-event-link:hover { text-decoration: underline; }
@@ -325,18 +358,26 @@
   .policy-field { display: grid; gap: 3px; font-size: 11px; color: var(--quiet); min-width: 0; }
   .policy-params-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 8px; min-width: 0; }
   .policy-save-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+  .policy-icon-btn { min-height: 22px; width: 24px; padding: 0; font-size: 12.5px; line-height: 1; }
+  .dsh-provider-url { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   [hidden] { display: none !important; }
+
+  @media (max-width: 640px) {
+    .monitor-pools { grid-template-columns: 1fr; }
+  }
 
   @media (max-width: 560px) {
     .tabs { gap: 2px; padding: 2px; }
     .tab { flex-direction: column; gap: 2px; padding: 4px 2px; min-height: 40px; font-size: 10.5px; line-height: 1.15; }
     .tab-pill { font-size: 9.5px; padding: 0 5px; line-height: 1.45; }
     .policy-route-grid { grid-template-columns: 1fr; }
+    .dsh-provider-url { display: none; }
   }
 
   @media (max-width: 499px) {
-    .policy-pools { grid-template-columns: 1fr; }
     .policy-params-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .monitor-cal-grid { grid-template-columns: 1fr; }
+    .rec-grid, .rec-input-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
 
   @media (max-width: 479px) {
@@ -347,11 +388,11 @@
 
   @media (max-width: 419px) {
     .list { grid-template-columns: 1fr; }
-    .seg-sm.four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   @media (max-width: 340px) {
     main { padding: 8px 8px 14px; }
     .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .monitor-kpi-grid { grid-template-columns: 1fr; }
     .meters { grid-template-columns: 1fr; }
     .action-bar { grid-template-columns: 1fr 1fr; }
     .action-bar button.primary { grid-column: 1 / -1; }
@@ -377,8 +418,8 @@
       <span>代理监控</span>
       <span id="tab-pill-proxy" class="tab-pill">—</span>
     </button>
-    <button id="tab-btn-policy" class="tab" type="button" role="tab" aria-selected="false" aria-controls="tab-policy" title="策略调度">
-      <span>策略调度</span>
+    <button id="tab-btn-policy" class="tab" type="button" role="tab" aria-selected="false" aria-controls="tab-policy" title="号池监控">
+      <span>号池监控</span>
       <span id="policy-tab-pill" class="tab-pill">—</span>
     </button>
   </nav>
@@ -982,172 +1023,270 @@
     </details>
   </div>
 
-  <!-- ==================== Policy Scheduler Tab ==================== -->
+  <!-- ==================== Pool Monitor Tab ==================== -->
   <div id="tab-policy" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-policy" hidden>
     <div id="policy-notice" class="message" role="status" aria-atomic="true" hidden></div>
     <div id="policy-error" class="message error" role="alert" hidden></div>
 
-    <section class="card hero-card" aria-label="动态并发策略概览">
-      <div class="hero-top">
-        <div class="badges">
-          <span id="policy-tier-badge" class="badge">—</span>
+    <section class="card hero-card monitor-top-card" aria-label="号池监控概览">
+      <div class="monitor-top-bar">
+        <div class="monitor-top-left">
+          <span id="policy-health-badge" class="badge">—</span>
           <span id="policy-stale-badge" class="badge warn" hidden>数据偏旧</span>
-          <span id="policy-override-badge" class="badge info" hidden>手动覆写中</span>
+          <span id="policy-updated" class="sync-pill" role="status">连接中…</span>
         </div>
-        <span id="policy-updated" class="sync-pill" role="status">连接中…</span>
-      </div>
-      <p id="policy-title" class="hero-title">等待读取策略…</p>
-
-      <div class="stat-grid" aria-label="推荐并发槽位">
-        <div class="stat">
-          <span class="stat-label">Astra 推荐</span>
-          <span id="policy-slot-astra" class="policy-slot-value number">—</span>
-        </div>
-        <div class="stat">
-          <span class="stat-label">Helium 推荐</span>
-          <span id="policy-slot-helium" class="policy-slot-value number">—</span>
-        </div>
-        <div class="stat">
-          <span class="stat-label">Web Neon 推荐</span>
-          <span id="policy-slot-webneon" class="policy-slot-value number">—</span>
+        <div class="monitor-top-actions">
+          <button id="policy-refresh-all" class="compact" type="button" disabled>刷新</button>
+          <button id="policy-copy-mcp" class="compact monitor-mcp-btn" type="button" title="复制 http://127.0.0.1:18472/monitor (rotator_monitor)">MCP :18472</button>
         </div>
       </div>
+      <p id="policy-highlights" class="monitor-highlights" hidden></p>
+    </section>
 
-      <div class="policy-mcp-row">
-        <div class="policy-mcp-info">
-          <code id="policy-mcp-url">MCP: 127.0.0.1:18472</code>
-          <span class="quiet">GET /policy · rotator_policy</span>
+    <div id="policy-local-jumps" class="message jump-good" role="status" hidden></div>
+
+    <section id="policy-rec-card" class="card rec-card" aria-label="当前并发推荐">
+      <div class="rec-head">
+        <div class="rec-head-left">
+          <span class="rec-title">当前并发推荐</span>
+          <span id="policy-rec-source-badge" class="badge">未设定</span>
+          <span id="policy-rec-updated" class="sync-pill" hidden></span>
         </div>
-        <button id="policy-copy-mcp" class="ghost compact" type="button">复制地址</button>
+        <button id="policy-rec-edit-btn" class="compact" type="button" disabled>手动覆盖</button>
       </div>
 
-      <div class="policy-pools" aria-label="双池水位速览">
-        <div id="policy-pool-codex" class="policy-pool-card">
-          <div class="policy-pool-head">
-            <span class="policy-pool-name">Codex</span>
-            <div id="policy-codex-badges" class="badges"></div>
-          </div>
-          <span id="policy-codex-meta" class="policy-pool-meta number">—</span>
-          <div class="quota-sum-bars">
-            <div id="policy-codex-5h-wrap" class="quota-sum-bar">
-              <div class="quota-sum-bar-head"><span class="quiet">5h均</span><strong id="policy-codex-5h" class="number">—</strong></div>
-              <div class="track"><div id="policy-codex-5h-fill" class="fill old" style="width:0%"></div></div>
-            </div>
-            <div id="policy-codex-weekly-wrap" class="quota-sum-bar">
-              <div class="quota-sum-bar-head"><span class="quiet">周均</span><strong id="policy-codex-weekly" class="number">—</strong></div>
-              <div class="track"><div id="policy-codex-weekly-fill" class="fill old" style="width:0%"></div></div>
-            </div>
-          </div>
-          <span id="policy-codex-intel" class="quiet" hidden></span>
+      <div class="rec-grid">
+        <div class="rec-item">
+          <span class="rec-item-label">Astra 推荐</span>
+          <span id="policy-rec-val-astra" class="rec-item-val">—</span>
         </div>
-
-        <div id="policy-pool-agy" class="policy-pool-card">
-          <div class="policy-pool-head">
-            <span class="policy-pool-name">Antigravity</span>
-            <div id="policy-agy-badges" class="badges"></div>
-          </div>
-          <span id="policy-agy-meta" class="policy-pool-meta number">—</span>
-          <div class="quota-sum-bars">
-            <div id="policy-agy-5h-wrap" class="quota-sum-bar">
-              <div class="quota-sum-bar-head"><span class="quiet">5h均</span><strong id="policy-agy-5h" class="number">—</strong></div>
-              <div class="track"><div id="policy-agy-5h-fill" class="fill old" style="width:0%"></div></div>
-            </div>
-            <div id="policy-agy-weekly-wrap" class="quota-sum-bar">
-              <div class="quota-sum-bar-head"><span class="quiet">周均</span><strong id="policy-agy-weekly" class="number">—</strong></div>
-              <div class="track"><div id="policy-agy-weekly-fill" class="fill old" style="width:0%"></div></div>
-            </div>
-          </div>
-          <span id="policy-agy-intel" class="quiet" hidden></span>
+        <div class="rec-item">
+          <span class="rec-item-label">Helium 推荐</span>
+          <span id="policy-rec-val-helium" class="rec-item-val">—</span>
+        </div>
+        <div class="rec-item">
+          <span class="rec-item-label">Neon 推荐</span>
+          <span id="policy-rec-val-neon" class="rec-item-val">—</span>
+        </div>
+        <div class="rec-item">
+          <span class="rec-item-label">Web Neon 推荐</span>
+          <span id="policy-rec-val-webneon" class="rec-item-val">—</span>
         </div>
       </div>
 
-      <ul id="policy-reasons" class="policy-reasons" hidden></ul>
+      <p id="policy-rec-note" class="quiet rec-note">含 Bot 与 worker（子代理不计入，按需自调）· 仅软推荐，非卡死上限</p>
+      <p id="policy-rec-reason" class="rec-reason" hidden></p>
 
-      <div class="divider"></div>
-      <div class="policy-override-box" aria-label="手动策略覆写">
-        <div class="field-head">
-          <span>手动策略覆写</span>
-          <span id="policy-override-hint" class="quiet">点击档位立即生效</span>
+      <div id="policy-rec-editor" class="rec-editor" hidden>
+        <div class="rec-input-grid">
+          <label class="policy-field" for="policy-rec-in-astra">
+            <span>Astra</span>
+            <input id="policy-rec-in-astra" type="number" min="0" max="20" step="1" placeholder="不设">
+          </label>
+          <label class="policy-field" for="policy-rec-in-helium">
+            <span>Helium</span>
+            <input id="policy-rec-in-helium" type="number" min="0" max="20" step="1" placeholder="不设">
+          </label>
+          <label class="policy-field" for="policy-rec-in-neon">
+            <span>Neon</span>
+            <input id="policy-rec-in-neon" type="number" min="0" max="20" step="1" placeholder="不设">
+          </label>
+          <label class="policy-field" for="policy-rec-in-webneon">
+            <span>Web Neon</span>
+            <input id="policy-rec-in-webneon" type="number" min="0" max="20" step="1" placeholder="不设">
+          </label>
         </div>
-        <div class="seg-sm four" role="group" aria-label="选择覆写模式">
-          <button id="policy-ovr-auto" type="button" aria-pressed="true" disabled>自动</button>
-          <button id="policy-ovr-sprint" type="button" aria-pressed="false" disabled>全速冲刺</button>
-          <button id="policy-ovr-soft" type="button" aria-pressed="false" disabled>温和冲刺</button>
-          <button id="policy-ovr-cooldown" type="button" aria-pressed="false" disabled>降温保守</button>
+        <label class="policy-field" for="policy-rec-in-reason">
+          <span>覆盖原因（可选）</span>
+          <input id="policy-rec-in-reason" type="text" maxlength="200" placeholder="可选：覆盖原因，如「元旦冲刺多开 Helium」">
+        </label>
+        <div class="rec-actions">
+          <button id="policy-rec-cancel" class="compact" type="button">取消</button>
+          <button id="policy-rec-next" class="primary compact" type="button">下一步：确认覆盖</button>
         </div>
-        <div class="policy-override-controls">
-          <select id="policy-override-platform" aria-label="覆写作用平台" disabled>
-            <option value="all">作用范围：双平台</option>
-            <option value="codex">作用范围：仅 Codex</option>
-            <option value="antigravity">作用范围：仅 Antigravity</option>
-          </select>
-          <select id="policy-override-ttl" aria-label="覆写有效时长" disabled>
-            <option value="1">TTL 1h</option>
-            <option value="2">TTL 2h</option>
-            <option value="4">TTL 4h</option>
-            <option value="6" selected>TTL 6h</option>
-            <option value="12">TTL 12h</option>
-            <option value="24">TTL 24h</option>
-          </select>
-        </div>
-        <div id="policy-override-active" class="policy-override-active" hidden>
-          <span id="policy-override-active-text">—</span>
-          <button id="policy-override-reset" class="compact" type="button" disabled>恢复自动</button>
+      </div>
+
+      <div id="policy-rec-confirm-box" class="message warn rec-confirm" role="alert" hidden>
+        <p class="alert-title">请确认手动覆盖并发推荐</p>
+        <p id="policy-rec-diff" class="rec-diff-line">—</p>
+        <p id="policy-rec-confirm-reason" class="quiet" hidden></p>
+        <p id="policy-rec-confirm-target" class="quiet">—</p>
+        <div class="rec-actions">
+          <button id="policy-rec-back" class="compact" type="button">返回修改</button>
+          <button id="policy-rec-submit" class="primary compact" type="button">确认覆盖并通知主会话</button>
         </div>
       </div>
     </section>
 
-    <section class="card" aria-label="三源重置情报与谣言可信度">
-      <div class="policy-card-head">
-        <div class="badges" style="gap:6px;">
-          <h2 class="policy-card-title">三源重置情报</h2>
-          <div id="policy-intel-sources" class="policy-sources"></div>
+    <div class="monitor-pools" aria-label="双池客观现状">
+      <section id="policy-pool-codex" class="card monitor-card codex" aria-label="Codex 号池现状">
+        <div class="monitor-card-head">
+          <div class="monitor-card-title-group">
+            <span class="monitor-card-title">Codex</span>
+            <span id="policy-codex-model" class="monitor-card-model">GPT-6.3 Astra</span>
+          </div>
+          <div id="policy-codex-badges" class="badges"></div>
         </div>
-        <div class="policy-head-actions">
-          <button id="policy-refresh-intel" class="compact" type="button" disabled>刷新情报</button>
-          <button id="policy-wake-aux" class="compact" type="button" disabled>派辅会话研判</button>
+        <span id="policy-codex-meta" class="monitor-pool-meta number">—</span>
+        <div class="quota-sum-bars">
+          <div id="policy-codex-5h-wrap" class="quota-sum-bar">
+            <div class="quota-sum-bar-head"><span class="quiet">5h 均余</span><strong id="policy-codex-5h" class="number">—</strong></div>
+            <div class="track"><div id="policy-codex-5h-fill" class="fill old" style="width:0%"></div></div>
+          </div>
+          <div id="policy-codex-weekly-wrap" class="quota-sum-bar">
+            <div class="quota-sum-bar-head"><span class="quiet">周均余</span><strong id="policy-codex-weekly" class="number">—</strong></div>
+            <div class="track"><div id="policy-codex-weekly-fill" class="fill old" style="width:0%"></div></div>
+          </div>
         </div>
-      </div>
-
-      <div id="policy-local-jumps" class="message jump-good" role="status" hidden></div>
-
-      <div class="policy-card-head">
-        <div class="filter-pills" role="group" aria-label="情报平台筛选">
-          <button id="policy-intel-filter-all" class="filter-pill" type="button" aria-pressed="true">全部</button>
-          <button id="policy-intel-filter-codex" class="filter-pill" type="button" aria-pressed="false">Codex</button>
-          <button id="policy-intel-filter-agy" class="filter-pill" type="button" aria-pressed="false">AGY</button>
+        <div class="monitor-kpi-grid">
+          <div class="monitor-kpi">
+            <span class="monitor-kpi-label">预计剩余</span>
+            <span id="policy-codex-rem-main" class="monitor-kpi-val">—</span>
+            <span id="policy-codex-rem-sub" class="monitor-kpi-sub">—</span>
+          </div>
+          <div class="monitor-kpi">
+            <span class="monitor-kpi-label">今日已用（总 Token）</span>
+            <span id="policy-codex-used-main" class="monitor-kpi-val">—</span>
+            <span id="policy-codex-used-sub" class="monitor-kpi-sub">—</span>
+          </div>
         </div>
-        <span id="policy-intel-fetched" class="quiet number">—</span>
-      </div>
+        <div id="policy-codex-intel" class="monitor-intel-strip" hidden></div>
+      </section>
 
-      <p id="policy-intel-empty" class="quiet">暂无重置情报事件。</p>
-      <ul id="policy-intel-events" class="policy-event-list" hidden></ul>
-      <div class="policy-save-bar" style="justify-content:center;">
-        <button id="policy-intel-more" class="ghost compact" type="button" hidden>展开全部</button>
-      </div>
-    </section>
+      <section id="policy-pool-agy" class="card monitor-card agy" aria-label="Antigravity 号池现状">
+        <div class="monitor-card-head">
+          <div class="monitor-card-title-group">
+            <span class="monitor-card-title">Antigravity</span>
+            <span id="policy-agy-model" class="monitor-card-model">Gemini 4 Neon / Helium</span>
+          </div>
+          <div id="policy-agy-badges" class="badges"></div>
+        </div>
+        <span id="policy-agy-meta" class="monitor-pool-meta number">—</span>
+        <div class="quota-sum-bars">
+          <div id="policy-agy-5h-wrap" class="quota-sum-bar">
+            <div class="quota-sum-bar-head"><span class="quiet">5h 均余</span><strong id="policy-agy-5h" class="number">—</strong></div>
+            <div class="track"><div id="policy-agy-5h-fill" class="fill old" style="width:0%"></div></div>
+          </div>
+          <div id="policy-agy-weekly-wrap" class="quota-sum-bar">
+            <div class="quota-sum-bar-head"><span class="quiet">周均余</span><strong id="policy-agy-weekly" class="number">—</strong></div>
+            <div class="track"><div id="policy-agy-weekly-fill" class="fill old" style="width:0%"></div></div>
+          </div>
+        </div>
+        <div class="monitor-kpi-grid">
+          <div class="monitor-kpi">
+            <span class="monitor-kpi-label">预计剩余</span>
+            <span id="policy-agy-rem-main" class="monitor-kpi-val">—</span>
+            <span id="policy-agy-rem-sub" class="monitor-kpi-sub">—</span>
+          </div>
+          <div class="monitor-kpi">
+            <span class="monitor-kpi-label">今日已用（总 Token）</span>
+            <span id="policy-agy-used-main" class="monitor-kpi-val">—</span>
+            <span id="policy-agy-used-sub" class="monitor-kpi-sub">—</span>
+          </div>
+        </div>
+        <div id="policy-agy-intel" class="monitor-intel-strip" hidden></div>
+      </section>
+    </div>
 
-    <details id="policy-routing-details" class="card" open>
+    <details id="policy-intel-details" class="card">
       <summary>
-        <span class="summary-left"><span class="chev">▸</span><span>Orca 主/辅会话绑定与防打扰</span></span>
+        <span class="summary-left"><span class="chev">▸</span><span>三源重置情报</span></span>
+        <span class="monitor-summary-right">
+          <span id="policy-intel-sources" class="policy-sources"></span>
+          <span id="policy-intel-summary" class="quiet number">—</span>
+        </span>
+      </summary>
+      <div class="details-body">
+        <div class="policy-card-head">
+          <div class="filter-pills" role="group" aria-label="情报平台筛选">
+            <button id="policy-intel-filter-all" class="filter-pill" type="button" aria-pressed="true">全部</button>
+            <button id="policy-intel-filter-codex" class="filter-pill" type="button" aria-pressed="false">Codex</button>
+            <button id="policy-intel-filter-agy" class="filter-pill" type="button" aria-pressed="false">AGY</button>
+          </div>
+          <div class="policy-head-actions">
+            <span id="policy-intel-fetched" class="quiet number">—</span>
+            <button id="policy-refresh-intel" class="compact" type="button" disabled>刷新情报</button>
+            <button id="policy-wake-aux" class="compact" type="button" disabled>派辅会话研判</button>
+          </div>
+        </div>
+
+        <p id="policy-intel-empty" class="quiet">暂无重置情报事件。</p>
+        <ul id="policy-intel-events" class="policy-event-list" hidden></ul>
+        <div class="policy-save-bar" style="justify-content:center;">
+          <button id="policy-intel-more" class="ghost compact" type="button" hidden>展开全部</button>
+        </div>
+      </div>
+    </details>
+
+    <details id="policy-rec-history-details" class="card">
+      <summary>
+        <span class="summary-left"><span class="chev">▸</span><span>策略变更记录</span><span id="policy-rec-history-count" class="badge number">0</span></span>
+        <span id="policy-rec-history-summary" class="summary-meta number">暂无记录</span>
+      </summary>
+      <div class="details-body">
+        <p id="policy-rec-history-empty" class="quiet">暂无策略变更记录（主会话回写与手动覆盖均会记录在此）。</p>
+        <ul id="policy-rec-history-list" class="history-list" hidden></ul>
+      </div>
+    </details>
+
+    <details id="policy-quota-cfg-details" class="card">
+      <summary>
+        <span class="summary-left"><span class="chev">▸</span><span>每周额度基线（手动校准）</span></span>
+        <span id="policy-quota-summary" class="summary-meta number">Plus 1.4亿 · AGY 2.6亿 Neon (2×)</span>
+      </summary>
+      <div class="details-body">
+        <div class="monitor-cal-grid">
+          <label class="policy-field" for="policy-cal-codex-weekly">
+            <span>Codex Plus 周额度 (亿 Astra)</span>
+            <input id="policy-cal-codex-weekly" type="number" min="0.1" max="100" step="0.1" value="1.4" disabled>
+          </label>
+          <label class="policy-field" for="policy-cal-codex-5h">
+            <span>Codex 5h 占周比 (%)</span>
+            <input id="policy-cal-codex-5h" type="number" min="1" max="100" step="1" value="16" disabled>
+          </label>
+          <label class="policy-field" for="policy-cal-agy-weekly">
+            <span>AGY Pro 周额度 (亿 Neon)</span>
+            <input id="policy-cal-agy-weekly" type="number" min="0.1" max="100" step="0.1" value="2.6" disabled>
+          </label>
+          <label class="policy-field" for="policy-cal-agy-mult">
+            <span>Helium / Neon 倍率 (×)</span>
+            <input id="policy-cal-agy-mult" type="number" min="0.1" max="20" step="0.1" value="2.0" disabled>
+          </label>
+          <label class="policy-field" for="policy-cal-agy-5h">
+            <span>AGY 5h 占周比 (%)</span>
+            <input id="policy-cal-agy-5h" type="number" min="1" max="100" step="1" value="34" disabled>
+          </label>
+        </div>
+        <div class="policy-save-bar">
+          <span class="quiet" style="margin-right:auto;">保存后立即重算上方预计剩余 Token</span>
+          <span id="policy-quota-dirty-hint" class="quiet" hidden>有未保存修改</span>
+          <button id="policy-cal-reset" class="compact" type="button" disabled>恢复默认</button>
+          <button id="policy-cal-save" class="primary compact" type="button" disabled>保存基线</button>
+        </div>
+      </div>
+    </details>
+
+    <details id="policy-routing-details" class="card">
+      <summary>
+        <span class="summary-left"><span class="chev">▸</span><span>Orca 主/辅会话绑定与波动提醒</span></span>
         <span id="policy-routing-summary" class="summary-meta">—</span>
       </summary>
       <div class="details-body">
         <div class="policy-card-head">
-          <button id="policy-refresh-sessions" class="compact" type="button" disabled>刷新 Orca 会话列表</button>
-          <span id="policy-sessions-status" class="quiet">未加载会话列表</span>
+          <span id="policy-sessions-status" class="quiet">打开监控页或本栏时自动加载 Orca 会话</span>
+          <button id="policy-refresh-sessions" class="ghost compact policy-icon-btn" type="button" title="强制刷新 Orca 会话列表" aria-label="强制刷新 Orca 会话列表" disabled>↻</button>
         </div>
 
         <div class="switch-strip">
-          <label class="toggle"><input id="policy-cfg-enabled" type="checkbox" disabled><span>启用策略引擎</span></label>
-          <label class="toggle"><input id="policy-cfg-push-enabled" type="checkbox" disabled><span>允许关键跃迁推送主会话</span></label>
+          <label class="toggle"><input id="policy-cfg-enabled" type="checkbox" disabled><span>启用后台监控</span></label>
+          <label class="toggle"><input id="policy-cfg-push-enabled" type="checkbox" disabled><span>允许重大波动推送主会话</span></label>
           <label class="toggle"><input id="policy-cfg-aux-auto" type="checkbox" disabled><span>允许自动唤醒辅会话研判</span></label>
         </div>
 
         <div class="policy-route-grid">
           <div class="policy-route-card main">
             <div class="policy-route-head">
-              <span class="policy-route-title">主会话（总控推送）</span>
+              <span class="policy-route-title">主会话（波动提醒）</span>
               <span id="policy-push-count" class="badge number">今日 0 / 3</span>
             </div>
             <label class="policy-field" for="policy-main-bot">
@@ -1191,7 +1330,7 @@
         <div class="policy-params-grid">
           <label class="policy-field" for="policy-cfg-poll-min">
             <span>情报轮询 (m)</span>
-            <input id="policy-cfg-poll-min" type="number" min="5" max="120" step="1" value="20" disabled>
+            <input id="policy-cfg-poll-min" type="number" min="5" max="120" step="1" value="15" disabled>
           </label>
           <label class="policy-field" for="policy-cfg-cooldown-min">
             <span>推送冷却 (m)</span>
@@ -1212,15 +1351,15 @@
 
     <details id="policy-logs-details" class="card">
       <summary>
-        <span class="summary-left"><span class="chev">▸</span><span>调度与推送审计日志</span></span>
+        <span class="summary-left"><span class="chev">▸</span><span>监控与推送审计日志</span></span>
         <span id="policy-logs-count" class="badge number">0</span>
       </summary>
       <div class="details-body">
         <div class="section-head">
-          <span class="quiet">最近档位跃迁、情报刷新、推送与研判记录</span>
+          <span class="quiet">最近监控刷新、情报抓取、推送与研判记录</span>
           <button id="policy-clear-logs" class="ghost" type="button" disabled>清空日志</button>
         </div>
-        <p id="policy-logs-empty" class="quiet">暂无调度或推送日志。</p>
+        <p id="policy-logs-empty" class="quiet">暂无监控或推送日志。</p>
         <ul id="policy-logs-list" class="history-list" hidden></ul>
       </div>
     </details>
@@ -1251,7 +1390,7 @@
     </div>
     <p id="pm-message" class="message" hidden></p>
   </section>
-  <details class="card collapsible" style="margin-top:8px;" open>
+  <details id="pm-pool-details" class="card collapsible" style="margin-top:8px;">
     <summary><span class="summary-left"><span class="chev">▸</span><strong>自定义出口池 &amp; 默认出口</strong></span><span id="pm-pool-summary" class="quiet">—</span></summary>
     <div class="collapse-body">
       <div class="field">
@@ -1266,7 +1405,7 @@
       </div>
     </div>
   </details>
-  <details class="card collapsible" style="margin-top:8px;" open>
+  <details id="pm-mihomo-details" class="card collapsible" style="margin-top:8px;">
     <summary><span class="summary-left"><span class="chev">▸</span><strong>Mihomo 节点检测 &amp; 换节点</strong><span class="info-dot" title="默认出口保留 TNTCloud 7892 不改动；此处仅检测 Google 真实定位（防送中）并切换 Mihomo 独立端口。">?</span></span><span id="pm-mihomo-badge" class="badge">未检测</span></summary>
     <div class="collapse-body">
       <div class="action-bar" style="grid-template-columns: 1fr 1fr 1fr; margin-top:2px;">
@@ -1289,7 +1428,7 @@
       </div>
     </div>
   </details>
-  <details class="card collapsible" style="margin-top:8px;">
+  <details id="pm-pb-details" class="card collapsible" style="margin-top:8px;">
     <summary><span class="summary-left"><span class="chev">▸</span><strong>进程级代理 (ProxyBridge / Skydive)</strong></span><span id="pm-pb-badge" class="badge">未配置</span></summary>
     <div class="collapse-body">
       <div class="modal-grid">
@@ -1311,7 +1450,7 @@
       <div class="quiet" style="font-size:10.5px;">提示：切回 TUN 模式前请先点「停止」。</div>
     </div>
   </details>
-  <details class="card collapsible" style="margin-top:8px;">
+  <details id="pm-shim-details" class="card collapsible" style="margin-top:8px;">
     <summary><span class="summary-left"><span class="chev">▸</span><strong>agy 透明代理包装器状态</strong></span><span id="pm-shim-badge" class="badge">—</span></summary>
     <div class="collapse-body">
       <div class="modal-grid">
@@ -1321,7 +1460,7 @@
       </div>
     </div>
   </details>
-  <details class="card collapsible" style="margin-top:8px;">
+  <details id="pm-paths-details" class="card collapsible" style="margin-top:8px;">
     <summary><span class="summary-left"><span class="chev">▸</span><strong>本地脚本与地址配置</strong></span><span class="quiet">均可选</span></summary>
     <div class="collapse-body">
       <div class="field">
@@ -1498,8 +1637,12 @@
   let policyIntelFilter = 'all';
   let policyShowAllEvents = false;
   let policySessions = null;
+  let policySessionsLoaded = false;
+  let policySessionsLoading = false;
   let policyConfigDirty = false;
-  let lastSyncedPolicyOvrKey = null;
+  let policyQuotaDirty = false;
+  let policyRecStep = 'idle';
+  let policyRecDraft = null;
   let agyBusy = false;
   let agyPending = null;
   let agyNoticeId = 0;
@@ -1523,14 +1666,25 @@
     } catch {
       el.open = defaultOpen;
     }
+    let lastOpen = el.open;
     el.addEventListener('toggle', () => {
+      if (el.open === lastOpen) return;
+      lastOpen = el.open;
       try { globalThis.localStorage?.setItem(storageKey, el.open ? '1' : '0'); } catch { /* ignore */ }
     });
   }
   bindPersistedDetails('agy-accounts-card', 'orca-rotator-agy-accounts-open', true);
   bindPersistedDetails('codex-accounts-card', 'orca-rotator-codex-accounts-open', true);
-  bindPersistedDetails('policy-routing-details', 'orca-rotator-policy-routing-open', true);
+  bindPersistedDetails('policy-intel-details', 'orca-rotator-policy-intel-open', false);
+  bindPersistedDetails('policy-rec-history-details', 'orca-rotator-policy-rec-history-open', false);
+  bindPersistedDetails('policy-quota-cfg-details', 'orca-rotator-policy-quota-cfg-open', false);
+  bindPersistedDetails('policy-routing-details', 'orca-rotator-policy-routing-open', false);
   bindPersistedDetails('policy-logs-details', 'orca-rotator-policy-logs-open', false);
+  bindPersistedDetails('pm-pool-details', 'orca-rotator-pm-pool-open', false);
+  bindPersistedDetails('pm-mihomo-details', 'orca-rotator-pm-mihomo-open', false);
+  bindPersistedDetails('pm-pb-details', 'orca-rotator-pm-pb-open', false);
+  bindPersistedDetails('pm-shim-details', 'orca-rotator-pm-shim-open', false);
+  bindPersistedDetails('pm-paths-details', 'orca-rotator-pm-paths-open', false);
 
   function updateQuotaSumBar(valId, fillId, wrapId, total, sumCount) {
     const valEl = $(valId);
@@ -1575,7 +1729,10 @@
     $('tab-proxy').hidden = activeTab !== 'proxy';
     $('tab-policy').hidden = activeTab !== 'policy';
     if (activeTab === 'proxy' && host) void pmRefresh();
-    if (activeTab === 'policy' && host) void policyReadSilent();
+    if (activeTab === 'policy' && host) {
+      void policyReadSilent();
+      void ensurePolicySessionsLoaded();
+    }
   }
 
   function resetCountdown(resetsAt, now) {
@@ -1792,12 +1949,19 @@
     return out;
   }
 
-  /* ==================== Policy Scheduler ==================== */
+  /* ==================== Pool Monitor ==================== */
   const POLICY_DEFAULT_SOURCES = [
     { id: 'codex-reset-cn', name: 'codex-reset.com.cn' },
     { id: 'geminireset', name: 'geminireset.net' },
     { id: 'si-reset', name: 'si-reset.com' },
   ];
+  const DEFAULT_QUOTA_CALIBRATION = {
+    codexPlusWeeklyTokens: 140_000_000,
+    codexFiveHourRatio: 0.16,
+    agyProWeeklyNeonTokens: 260_000_000,
+    agyHeliumMultiplier: 2.0,
+    agyFiveHourRatio: 0.34,
+  };
 
   function safeHttpUrl(raw) {
     if (typeof raw !== 'string') return null;
@@ -1811,32 +1975,80 @@
     }
   }
 
-  function policyTierMeta(tier, fallbackLabel = '') {
-    switch (tier) {
-      case 'SPRINT': return { pill: '冲刺', label: fallbackLabel || '全速冲刺', tone: 'good' };
-      case 'SOFT_SPRINT': return { pill: '温冲', label: fallbackLabel || '温和冲刺', tone: 'info' };
-      case 'FULL': return { pill: '全速', label: fallbackLabel || '全速推进', tone: 'good' };
-      case 'BALANCED': return { pill: '均衡', label: fallbackLabel || '均衡并发', tone: '' };
-      case 'CONSERVATIVE': return { pill: '保守', label: fallbackLabel || '保守收紧', tone: 'warn' };
-      case 'EMERGENCY': return { pill: '熔断', label: fallbackLabel || '紧急熔断', tone: 'danger' };
-      default: return { pill: '—', label: fallbackLabel || '未知', tone: '' };
-    }
+  function formatTokensCn(n) {
+    if (!Number.isFinite(n) || n < 0) return '—';
+    if (n === 0) return '0';
+    if (n >= 1e9) return `${(n / 1e8).toFixed(1).replace(/\.0$/, '')} 亿`;
+    if (n >= 1e8) return `${(n / 1e8).toFixed(2).replace(/\.?0+$/, '')} 亿`;
+    if (n >= 1e7) return `${Math.round(n / 1e4)} 万`;
+    if (n >= 1e4) return `${(n / 1e4).toFixed(1).replace(/\.0$/, '')} 万`;
+    return String(Math.round(n));
   }
 
-  function policyOverrideModeLabel(mode) {
-    switch (mode) {
-      case 'sprint': return '全速冲刺';
-      case 'soft_sprint': return '温和冲刺';
-      case 'cooldown': return '降温保守';
-      default: return '自动';
-    }
+  function formatYiInput(tokens, fallbackTokens) {
+    const val = Number.isFinite(tokens) && tokens > 0 ? tokens : fallbackTokens;
+    return String(Number((val / 1e8).toFixed(2)));
   }
 
-  function policyPlatformLabel(platform) {
-    switch (platform) {
-      case 'codex': return '仅 Codex';
-      case 'antigravity': return '仅 Antigravity';
-      default: return '双平台';
+  function formatPctInput(ratio, fallbackRatio) {
+    const val = Number.isFinite(ratio) && ratio > 0 ? ratio : fallbackRatio;
+    return String(Math.round(val * 100));
+  }
+
+  function formatMultiplierText(mult, fallback = 2.0) {
+    const val = Number.isFinite(mult) && mult > 0 ? mult : fallback;
+    return String(Number(val.toFixed(2)));
+  }
+
+  function formatDaysLeft(days) {
+    if (!Number.isFinite(days) || days < 0) return '';
+    if (days >= 10) return `约 ${Math.round(days)} 天`;
+    if (days >= 0.1) return `约 ${Number(days.toFixed(1))} 天`;
+    if (days === 0) return '已耗尽';
+    return '不足 0.1 天';
+  }
+
+  function formatPlanBreakdown(breakdown, isAgy, fallbackCount) {
+    if (breakdown && typeof breakdown === 'object') {
+      const labelMap = isAgy
+        ? { pro: 'AI Pro', ultra: 'AI Ultra', plus: 'Plus', free: 'Free', standard: 'Standard' }
+        : { plus: 'Plus', pro: 'Pro', team: 'Team', free: 'Free', business: 'Business', enterprise: 'Enterprise' };
+      const parts = Object.entries(breakdown)
+        .filter(([, count]) => Number.isFinite(count) && count > 0)
+        .map(([plan, count]) => {
+          const key = String(plan).toLowerCase();
+          const name = labelMap[key] || String(plan).replace(/^[a-z]/, (c) => c.toUpperCase());
+          return `${count} ${name}`;
+        });
+      if (parts.length) return parts.join(' · ');
+    }
+    return Number.isFinite(fallbackCount) ? `${fallbackCount} 账号` : '';
+  }
+
+  function shortSourceName(raw) {
+    return String(raw || '源')
+      .replace(/^https?:\/\//i, '')
+      .replace(/\.com\.cn$/i, '')
+      .replace(/\.(net|com|cn|org|io)$/i, '') || '源';
+  }
+
+  function sessionAgeLabel(at, now) {
+    if (!Number.isFinite(at)) return '';
+    const sec = Math.max(0, Math.floor((now - at) / 1000));
+    if (sec < 120) return '刚刚';
+    if (sec < 3600) return `${Math.floor(sec / 60)}m前`;
+    if (sec < 86400) return `${Math.floor(sec / 3600)}h前`;
+    if (sec < 7 * 86400) return `${Math.floor(sec / 86400)}d前`;
+    return stamp.format(at);
+  }
+
+  function policyHealthMeta(health, fallbackLabel = '') {
+    switch (health) {
+      case 'healthy': return { pill: '正常', label: fallbackLabel || '双池正常', tone: 'good' };
+      case 'attention': return { pill: '信号', label: fallbackLabel || '有重置信号', tone: 'info' };
+      case 'degraded': return { pill: '低水位', label: fallbackLabel || '低水位/受限', tone: 'warn' };
+      case 'critical': return { pill: '告警', label: fallbackLabel || '严重告警', tone: 'danger' };
+      default: return { pill: '—', label: fallbackLabel || '读取中', tone: '' };
     }
   }
 
@@ -1875,11 +2087,14 @@
 
   function policyLogBadge(kind) {
     switch (kind) {
-      case 'tier': return ['档位', 'info'];
+      case 'tier':
+      case 'health':
+      case 'monitor': return ['状态', 'info'];
       case 'intel': return ['情报', ''];
       case 'push': return ['推送', 'good'];
       case 'aux': return ['辅会话', 'info'];
       case 'jump': return ['回血', 'good'];
+      case 'config': return ['配置', ''];
       case 'error': return ['异常', 'danger'];
       default: return ['记录', ''];
     }
@@ -1902,13 +2117,13 @@
   }
 
   function receivePolicy(next) {
-    if (!next || typeof next !== 'object' || !('tier' in next)) return;
+    if (!next || typeof next !== 'object' || !('platforms' in next || 'health' in next)) return;
     policyState = next;
-    const meta = policyTierMeta(next.tier, next.tierLabel);
+    const meta = policyHealthMeta(next.health, next.healthLabel);
     const pill = $('policy-tab-pill');
     pill.textContent = meta.pill;
     pill.className = `tab-pill${meta.tone ? ` ${meta.tone}` : ''}`;
-    pill.title = `${meta.label} · ${next.tier}${next.stale ? '（数据偏旧）' : ''}`;
+    pill.title = `${meta.label}${next.stale ? '（数据偏旧）' : ''}`;
     renderPolicy();
   }
 
@@ -1930,60 +2145,244 @@
     wrapEl.title = `平均剩余 ${clamped}%`;
   }
 
-  function renderPolicyPool(prefix, pool, isCodex, now) {
-    const badgesEl = $(`policy-${prefix}-badges`);
-    const metaEl = $(`policy-${prefix}-meta`);
-    const intelEl = $(`policy-${prefix}-intel`);
+  function renderMonitorIntelStrip(el, intel, now) {
+    const hasIntel = intel && typeof intel === 'object' && (
+      intel.summary || intel.level || intel.localJumpConfirmed || (intel.signal && intel.signal !== 'none')
+    );
+    el.hidden = !hasIntel;
+    if (!hasIntel) {
+      el.replaceChildren();
+      el.title = '';
+      return;
+    }
+    const lvl = intel.level ? String(intel.level).toUpperCase() : '';
+    const conf = Number.isFinite(intel.confidence) && intel.confidence > 0 ? ` ${Math.round(intel.confidence)}分` : '';
+    let badgeText = '';
+    let badgeTone = '';
+    if (lvl === 'L0') {
+      badgeText = `L0 收口${conf}`;
+      badgeTone = 'danger';
+    } else if (lvl === 'L3') {
+      badgeText = `${intel.localJumpConfirmed ? 'L3 实锤' : 'L3 预告'}${conf}`;
+      badgeTone = intel.signal === 'cooldown' ? 'warn' : 'good';
+    } else if (lvl === 'L2') {
+      badgeText = `L2 风声${conf}`;
+      badgeTone = 'warn';
+    } else if (lvl === 'L1') {
+      badgeText = `L1 静默${conf}`;
+    } else if (intel.localJumpConfirmed) {
+      badgeText = '本机实锤';
+      badgeTone = 'good';
+    } else {
+      badgeText = policyIntelModeLabel(intel.signal) || '情报';
+      badgeTone = intel.signal === 'cooldown' ? 'warn' : 'info';
+    }
+    const summaryText = intel.summary || (intel.localJumpConfirmed ? '本机号池已确认异常回血' : '有重置相关信号');
+    const tipParts = [summaryText];
+    const byText = policyJudgedByLabel(intel.judgedBy);
+    if (byText) tipParts.push(byText);
+    if (Number.isFinite(intel.expiresAt) && intel.expiresAt > now) tipParts.push(`剩 ${resetCountdown(intel.expiresAt, now)}`);
+    const tip = tipParts.join(' · ');
+    el.title = tip;
+
+    const kids = [
+      node('span', badgeText, `badge${badgeTone ? ` ${badgeTone}` : ''}`),
+      node('span', summaryText, 'monitor-intel-strip-text'),
+    ];
+    const safeUrl = safeHttpUrl(intel.sourceUrl);
+    if (safeUrl) {
+      const a = document.createElement('a');
+      a.href = safeUrl;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.className = 'policy-event-link';
+      a.textContent = '↗';
+      a.title = '查看情报来源';
+      kids.push(a);
+    }
+    el.replaceChildren(...kids);
+  }
+
+  function renderCodexMonitorCard(pool, now) {
+    const badgesEl = $('policy-codex-badges');
+    const metaEl = $('policy-codex-meta');
+    const remMain = $('policy-codex-rem-main');
+    const remSub = $('policy-codex-rem-sub');
+    const usedMain = $('policy-codex-used-main');
+    const usedSub = $('policy-codex-used-sub');
+    const intelEl = $('policy-codex-intel');
     if (!pool || typeof pool !== 'object') {
       badgesEl.replaceChildren();
       metaEl.textContent = '—';
-      setPolicyAvgBar(`policy-${prefix}-5h`, `policy-${prefix}-5h-fill`, `policy-${prefix}-5h-wrap`, null);
-      setPolicyAvgBar(`policy-${prefix}-weekly`, `policy-${prefix}-weekly-fill`, `policy-${prefix}-weekly-wrap`, null);
-      intelEl.hidden = true;
-      intelEl.textContent = '';
+      setPolicyAvgBar('policy-codex-5h', 'policy-codex-5h-fill', 'policy-codex-5h-wrap', null);
+      setPolicyAvgBar('policy-codex-weekly', 'policy-codex-weekly-fill', 'policy-codex-weekly-wrap', null);
+      remMain.textContent = usedMain.textContent = '—';
+      remSub.textContent = usedSub.textContent = '—';
+      renderMonitorIntelStrip(intelEl, null, now);
       return;
     }
 
-    const tierMeta = policyTierMeta(pool.tier);
-    const badgeNodes = [];
-    if (pool.tier) badgeNodes.push(node('span', tierMeta.label, `badge${tierMeta.tone ? ` ${tierMeta.tone}` : ''}`));
-    if (isCodex && pool.managedMode) badgeNodes.push(node('span', '托管', 'badge outline'));
-    if (isCodex && pool.q1Blocked) badgeNodes.push(node('span', 'q1 熔断', 'badge danger'));
-    if (pool.intelMode && pool.intelMode !== 'none') {
-      const mText = policyIntelModeLabel(pool.intelMode);
-      const lvl = pool.intelLevel ? `${pool.intelLevel} ` : '';
-      const iTone = pool.intelMode === 'cooldown' ? 'warn' : pool.intelMode === 'sprint' ? 'good' : 'info';
-      const ib = node('span', `${lvl}${mText}`, `badge ${iTone}`);
-      const tipParts = [];
-      if (Number.isFinite(pool.intelConfidence) && pool.intelConfidence > 0) tipParts.push(`可信度 ${pool.intelConfidence}分`);
-      if (Number.isFinite(pool.intelExpiresAt) && pool.intelExpiresAt > now) tipParts.push(`剩 ${resetCountdown(pool.intelExpiresAt, now)}`);
-      if (pool.intelSummary) tipParts.push(pool.intelSummary);
-      if (tipParts.length) ib.title = tipParts.join(' · ');
-      badgeNodes.push(ib);
+    const cap = pool.capacity || {};
+    const usage = pool.usage || {};
+    const q1 = pool.q1 || {};
+    if (cap.model) {
+      $('policy-codex-model').textContent = cap.model === 'gpt-6.3-astra' ? 'GPT-6.3 Astra' : String(cap.model);
     }
-    badgesEl.replaceChildren(...badgeNodes);
+    const badges = [];
+    const planText = formatPlanBreakdown(cap.planBreakdown, false, cap.accountCount ?? pool.usableCount);
+    const planParts = [planText];
+    if ((pool.quarantinedCount ?? 0) > 0) planParts.push(`隔离 ${pool.quarantinedCount}`);
+    const planBadge = node('span', planParts.filter(Boolean).join(' · ') || '—', 'badge outline number');
+    if (pool.managedMode === true) planBadge.title = 'Cockpit 托管池';
+    else if (pool.managedMode === false) planBadge.title = '直连账号池';
+    badges.push(planBadge);
 
-    const parts = [`可用 ${pool.usableCount ?? 0} / ${pool.eligibleCount ?? 0}`];
-    if (isCodex || (pool.quarantinedCount ?? 0) > 0) parts.push(`隔离 ${pool.quarantinedCount ?? 0}`);
+    const q1Status = q1.gptBlocked === true ? 'blocked' : (q1.status || 'unknown');
+    let q1Text = 'q1 未测';
+    let q1Tone = '';
+    if (q1Status === 'ok') { q1Text = 'q1 正常'; q1Tone = 'good'; }
+    else if (q1Status === 'near_miss') { q1Text = 'q1 惊险'; q1Tone = 'warn'; }
+    else if (q1Status === 'blocked') { q1Text = 'q1 降智熔断'; q1Tone = 'danger'; }
+    const q1Badge = node('span', q1Text, `badge${q1Tone ? ` ${q1Tone}` : ''}`);
+    const q1Tip = [];
+    if (q1.summary) q1Tip.push(q1.summary);
+    if (q1.linked === true) q1Tip.push('已接入熔断代理');
+    else if (q1.linked === false) q1Tip.push('未接入熔断代理');
+    if (Number.isFinite(q1.degradedRate)) q1Tip.push(`降智率 ${Math.round(q1.degradedRate * 100)}%`);
+    if (Number.isFinite(q1.lastCheckedAt)) q1Tip.push(`测于 ${ageText(q1.lastCheckedAt, now)}`);
+    if (q1Tip.length) q1Badge.title = q1Tip.join(' · ');
+    badges.push(q1Badge);
+    if (pool.stale) badges.push(node('span', '旧', 'badge warn'));
+    badgesEl.replaceChildren(...badges);
+
+    const metaParts = [`可用 ${pool.usableCount ?? 0}/${pool.eligibleCount ?? 0}`];
     if (Number.isFinite(pool.nextRecoveryAt) && pool.nextRecoveryAt > now) {
-      parts.push(`回血 ${resetCountdown(pool.nextRecoveryAt, now)}`);
+      metaParts.push(`最早回血 ${resetCountdown(pool.nextRecoveryAt, now)}`);
     }
-    metaEl.textContent = parts.join(' · ');
+    metaEl.textContent = metaParts.join(' · ');
 
-    setPolicyAvgBar(`policy-${prefix}-5h`, `policy-${prefix}-5h-fill`, `policy-${prefix}-5h-wrap`, pool.avgFiveHour);
-    setPolicyAvgBar(`policy-${prefix}-weekly`, `policy-${prefix}-weekly-fill`, `policy-${prefix}-weekly-wrap`, pool.avgWeekly);
+    setPolicyAvgBar('policy-codex-5h', 'policy-codex-5h-fill', 'policy-codex-5h-wrap', pool.avgFiveHour);
+    setPolicyAvgBar('policy-codex-weekly', 'policy-codex-weekly-fill', 'policy-codex-weekly-wrap', pool.avgWeekly);
 
-    const noteText = pool.intelSummary || '';
-    intelEl.hidden = !noteText;
-    intelEl.textContent = noteText;
-    intelEl.title = noteText;
+    const remW = formatTokensCn(cap.remainingWeeklyTokens);
+    const rem5 = formatTokensCn(cap.remainingFiveHourTokens);
+    remMain.textContent = remW;
+    remMain.title = [
+      Number.isFinite(cap.totalWeeklyCapTokens) ? `周总额度 ${formatTokensCn(cap.totalWeeklyCapTokens)}` : '',
+      Number.isFinite(cap.totalFiveHourCapTokens) ? `5h 总额度 ${formatTokensCn(cap.totalFiveHourCapTokens)}` : '',
+    ].filter(Boolean).join(' · ');
+    const daysText = formatDaysLeft(usage.estimatedDaysLeft);
+    remSub.textContent = [`5h 可用 ${rem5}`, daysText].filter(Boolean).join(' · ');
+
+    if (usage.available) {
+      usedMain.textContent = formatTokensCn(usage.todayTotalTokens);
+      usedMain.title = [
+        Number.isFinite(usage.todayRequests) ? `今日请求 ${usage.todayRequests} 次` : '',
+        Number.isFinite(usage.todayFailures) ? `失败 ${usage.todayFailures} 次` : '',
+        Number.isFinite(usage.avgDailyTokens) ? `日均 ${formatTokensCn(usage.avgDailyTokens)}` : '',
+      ].filter(Boolean).join(' · ');
+      const parts = [];
+      if (Number.isFinite(usage.todayOauthTokens)) parts.push(`池 ${formatTokensCn(usage.todayOauthTokens)}`);
+      if (Number.isFinite(usage.todayApiKeyTokens)) parts.push(`API ${formatTokensCn(usage.todayApiKeyTokens)}`);
+      if (Number.isFinite(usage.weekTotalTokens)) parts.push(`7日 ${formatTokensCn(usage.weekTotalTokens)}`);
+      usedSub.textContent = parts.join(' · ') || 'Cockpit 只读统计';
+    } else {
+      usedMain.textContent = '—';
+      usedMain.title = '';
+      usedSub.textContent = '仅 Cockpit 可统计';
+    }
+
+    renderMonitorIntelStrip(intelEl, pool.resetIntel, now);
+  }
+
+  function renderAgyMonitorCard(pool, now) {
+    const badgesEl = $('policy-agy-badges');
+    const metaEl = $('policy-agy-meta');
+    const remMain = $('policy-agy-rem-main');
+    const remSub = $('policy-agy-rem-sub');
+    const usedMain = $('policy-agy-used-main');
+    const usedSub = $('policy-agy-used-sub');
+    const intelEl = $('policy-agy-intel');
+    if (!pool || typeof pool !== 'object') {
+      badgesEl.replaceChildren();
+      metaEl.textContent = '—';
+      setPolicyAvgBar('policy-agy-5h', 'policy-agy-5h-fill', 'policy-agy-5h-wrap', null);
+      setPolicyAvgBar('policy-agy-weekly', 'policy-agy-weekly-fill', 'policy-agy-weekly-wrap', null);
+      remMain.replaceChildren('—');
+      usedMain.textContent = '—';
+      remSub.textContent = usedSub.textContent = '—';
+      renderMonitorIntelStrip(intelEl, null, now);
+      return;
+    }
+
+    const cap = pool.capacity || {};
+    const usage = pool.usage || {};
+    const multText = formatMultiplierText(cap.heliumMultiplier, 2.0);
+    const badges = [];
+    const planText = formatPlanBreakdown(cap.planBreakdown, true, cap.accountCount ?? pool.usableCount);
+    const planParts = [planText];
+    if ((pool.quarantinedCount ?? 0) > 0) planParts.push(`隔离 ${pool.quarantinedCount}`);
+    badges.push(node('span', planParts.filter(Boolean).join(' · ') || '—', 'badge outline number'));
+    const multBadge = node('span', `Helium ${multText}×`, 'badge info number');
+    multBadge.title = `1 Neon ≈ ${multText} Helium`;
+    badges.push(multBadge);
+    if (pool.stale) badges.push(node('span', '旧', 'badge warn'));
+    badgesEl.replaceChildren(...badges);
+
+    const metaParts = [`可用 ${pool.usableCount ?? 0}/${pool.eligibleCount ?? 0}`];
+    if (Number.isFinite(pool.nextRecoveryAt) && pool.nextRecoveryAt > now) {
+      metaParts.push(`最早回血 ${resetCountdown(pool.nextRecoveryAt, now)}`);
+    }
+    metaEl.textContent = metaParts.join(' · ');
+
+    setPolicyAvgBar('policy-agy-5h', 'policy-agy-5h-fill', 'policy-agy-5h-wrap', pool.avgFiveHour);
+    setPolicyAvgBar('policy-agy-weekly', 'policy-agy-weekly-fill', 'policy-agy-weekly-wrap', pool.avgWeekly);
+
+    const remNeon = formatTokensCn(cap.remainingWeeklyNeonTokens);
+    const remHelium = formatTokensCn(cap.remainingWeeklyHeliumTokens);
+    const rem5Neon = formatTokensCn(cap.remainingFiveHourNeonTokens);
+    if (Number.isFinite(cap.remainingWeeklyNeonTokens)) {
+      remMain.replaceChildren(document.createTextNode(remNeon), node('span', 'Neon', 'monitor-kpi-unit'));
+    } else {
+      remMain.replaceChildren('—');
+    }
+    remMain.title = [
+      Number.isFinite(cap.totalWeeklyNeonCapTokens) ? `周总额度 ${formatTokensCn(cap.totalWeeklyNeonCapTokens)} Neon` : '',
+      Number.isFinite(cap.totalFiveHourNeonCapTokens) ? `5h 总额度 ${formatTokensCn(cap.totalFiveHourNeonCapTokens)} Neon` : '',
+      Number.isFinite(cap.remainingFiveHourHeliumTokens) ? `5h 可用 ≈ ${formatTokensCn(cap.remainingFiveHourHeliumTokens)} Helium` : '',
+    ].filter(Boolean).join(' · ');
+    const daysText = formatDaysLeft(usage.estimatedDaysLeft);
+    remSub.textContent = [
+      Number.isFinite(cap.remainingWeeklyHeliumTokens) ? `≈ ${remHelium} Helium` : '',
+      `5h 可用 ${rem5Neon} Neon`,
+      daysText,
+    ].filter(Boolean).join(' · ');
+
+    if (usage.available) {
+      usedMain.textContent = formatTokensCn(usage.todayTotalTokens);
+      usedMain.title = [
+        Number.isFinite(usage.todayOtherTokens) && usage.todayOtherTokens > 0 ? `其他 ${formatTokensCn(usage.todayOtherTokens)}` : '',
+        Number.isFinite(usage.avgDailyTokens) ? `日均 ${formatTokensCn(usage.avgDailyTokens)}` : '',
+      ].filter(Boolean).join(' · ');
+      const parts = [];
+      if (Number.isFinite(usage.todayNeonTokens)) parts.push(`Neon ${formatTokensCn(usage.todayNeonTokens)}`);
+      if (Number.isFinite(usage.todayHeliumTokens)) parts.push(`Helium ${formatTokensCn(usage.todayHeliumTokens)}`);
+      if (Number.isFinite(usage.weekTotalTokens)) parts.push(`7日 ${formatTokensCn(usage.weekTotalTokens)}`);
+      usedSub.textContent = parts.join(' · ') || 'Cockpit 只读统计';
+    } else {
+      usedMain.textContent = '—';
+      usedMain.title = '';
+      usedSub.textContent = '仅 Cockpit 可统计';
+    }
+
+    renderMonitorIntelStrip(intelEl, pool.resetIntel, now);
   }
 
   function populatePolicyBotSelect(sel, preferredName) {
     const bots = Array.isArray(policySessions?.bots) ? policySessions.bots : [];
     const seen = new Set();
     const opts = [];
-    const emptyOpt = node('option', bots.length ? '请选择 Bot…' : '未加载（可先刷新会话）');
+    const emptyOpt = node('option', bots.length ? '请选择 Bot…' : '正在或等待加载会话…');
     emptyOpt.value = '';
     if (!preferredName) opts.push(emptyOpt);
     for (const bot of bots) {
@@ -2004,6 +2403,7 @@
   }
 
   function populatePolicyChatSelect(sel, botName, preferredChatId, isAux) {
+    const now = Date.now();
     const bots = Array.isArray(policySessions?.bots) ? policySessions.bots : [];
     const bot = bots.find((b) => b?.name === botName);
     const chats = Array.isArray(bot?.chats) ? bot.chats : [];
@@ -2023,8 +2423,14 @@
     for (const chat of chats) {
       if (!chat?.id || seen.has(chat.id)) continue;
       seen.add(chat.id);
-      const prefix = chat.home ? '[Home] ' : '';
-      const label = `${prefix}${chat.title || chat.id}`;
+      const title = chat.title || chat.id;
+      let label;
+      if (chat.home) {
+        label = `[Home] ${title}`;
+      } else {
+        const act = sessionAgeLabel(chat.lastActivityAt, now);
+        label = act ? `${title} · ${act}` : title;
+      }
       const opt = node('option', label);
       opt.value = chat.id;
       opts.push(opt);
@@ -2039,19 +2445,192 @@
     sel.value = targetVal;
   }
 
+  function syncPolicySessionSelects() {
+    const curMainBot = $('policy-main-bot').value || policyState?.config?.mainBotName || '';
+    const curMainChat = $('policy-main-chat').value || policyState?.config?.mainChatId || '';
+    const curAuxBot = $('policy-aux-bot').value || policyState?.config?.auxBotName || '';
+    const curAuxChat = $('policy-aux-chat').value || policyState?.config?.auxChatId || 'new';
+    populatePolicyBotSelect($('policy-main-bot'), curMainBot);
+    populatePolicyChatSelect($('policy-main-chat'), $('policy-main-bot').value, curMainChat, false);
+    populatePolicyBotSelect($('policy-aux-bot'), curAuxBot);
+    populatePolicyChatSelect($('policy-aux-chat'), $('policy-aux-bot').value, curAuxChat, true);
+  }
+
   function renderPolicySessionsStatus() {
     const el = $('policy-sessions-status');
+    if (policySessionsLoading || policyPending === 'policy.listOrcaSessions') {
+      el.textContent = '正在加载 Orca 会话…';
+      return;
+    }
     if (!policySessions) {
-      el.textContent = '点击左侧按钮拉取 Orca 会话';
+      el.textContent = '打开监控页或本栏时自动加载 Orca 会话';
       return;
     }
     if (!policySessions.ok) {
-      el.textContent = policySessions.error || '读取 Orca 会话失败';
+      el.textContent = policySessions.error || '读取 Orca 会话失败（点右侧 ↻ 重试）';
       return;
     }
     const botCount = Array.isArray(policySessions.bots) ? policySessions.bots.length : 0;
-    const age = policySessions.checkedAt ? ` · ${ageText(policySessions.checkedAt, Date.now())}` : '';
-    el.textContent = `已加载 ${botCount} 个 Bot${age}`;
+    const age = policySessions.checkedAt ? ` · ${sessionAgeLabel(policySessions.checkedAt, Date.now())}` : '';
+    el.textContent = `已加载 ${botCount} 个 Bot（按最近活跃排序）${age}`;
+  }
+
+  async function ensurePolicySessionsLoaded() {
+    if (!host || policySessionsLoaded || policySessionsLoading) return;
+    policySessionsLoading = true;
+    renderPolicySessionsStatus();
+    try {
+      const res = await host.request('policy.listOrcaSessions', { refresh: false }, { timeoutMs: 25_000 });
+      policySessions = res;
+      if (res?.ok) {
+        policySessionsLoaded = true;
+        syncPolicySessionSelects();
+      }
+    } catch (err) {
+      policySessions = { ok: false, error: err?.message || '自动加载会话失败' };
+    } finally {
+      policySessionsLoading = false;
+      renderPolicySessionsStatus();
+    }
+  }
+
+  function formatRecValue(val) {
+    return Number.isFinite(val) ? String(val) : '—';
+  }
+
+  function formatRecDiffLine(prev, next, sep = ' · ') {
+    const p = prev || {};
+    const n = next || {};
+    return [
+      `Astra: ${formatRecValue(p.astra)} → ${formatRecValue(n.astra)}`,
+      `Helium: ${formatRecValue(p.helium)} → ${formatRecValue(n.helium)}`,
+      `Neon: ${formatRecValue(p.neon)} → ${formatRecValue(n.neon)}`,
+      `Web: ${formatRecValue(p.webNeon)} → ${formatRecValue(n.webNeon)}`,
+    ].join(sep);
+  }
+
+  function recSourceMeta(source) {
+    switch (source) {
+      case 'main_session': return { badge: '主会话更新', short: '主会话', tone: 'info' };
+      case 'manual': return { badge: '手动覆盖', short: '手动', tone: 'warn' };
+      default: return { badge: '未设定', short: '未设定', tone: '' };
+    }
+  }
+
+  function parseOptionalRecInt(inputEl) {
+    const raw = String(inputEl.value ?? '').trim();
+    if (raw === '') return { ok: true, value: null };
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return { ok: false, value: null };
+    const clamped = Math.max(0, Math.min(20, Math.round(n)));
+    inputEl.value = String(clamped);
+    return { ok: true, value: clamped };
+  }
+
+  function renderRecommendationCard(state, blocked, now) {
+    const rec = state?.recommendation || { source: 'unset' };
+    const srcMeta = recSourceMeta(rec.source);
+    const badgeEl = $('policy-rec-source-badge');
+    badgeEl.textContent = srcMeta.badge;
+    badgeEl.className = `badge${srcMeta.tone ? ` ${srcMeta.tone}` : ''}`;
+    badgeEl.title = rec.updatedBy ? `来源：${rec.updatedBy}` : '';
+
+    const updEl = $('policy-rec-updated');
+    const hasUpdatedAt = Number.isFinite(rec.updatedAt) && rec.updatedAt > 0;
+    updEl.hidden = !hasUpdatedAt;
+    if (hasUpdatedAt) {
+      updEl.textContent = sessionAgeLabel(rec.updatedAt, now);
+      updEl.title = `更新于 ${stamp.format(rec.updatedAt)}${rec.updatedBy ? ` · ${rec.updatedBy}` : ''}`;
+    }
+
+    $('policy-rec-val-astra').textContent = formatRecValue(rec.astra);
+    $('policy-rec-val-helium').textContent = formatRecValue(rec.helium);
+    $('policy-rec-val-neon').textContent = formatRecValue(rec.neon);
+    $('policy-rec-val-webneon').textContent = formatRecValue(rec.webNeon);
+
+    const noteEl = $('policy-rec-note');
+    noteEl.textContent = '含 Bot 与 worker（子代理不计入，按需自调）· 仅软推荐，非卡死上限';
+    noteEl.title = rec.scopeNote || '';
+
+    const reasonEl = $('policy-rec-reason');
+    const reasonText = typeof rec.reason === 'string' ? rec.reason.trim() : '';
+    reasonEl.hidden = !reasonText;
+    reasonEl.textContent = reasonText ? `原因：${reasonText}` : '';
+
+    const editBtn = $('policy-rec-edit-btn');
+    editBtn.disabled = blocked || !state;
+    editBtn.textContent = policyRecStep === 'idle' ? '手动覆盖' : '收起';
+
+    $('policy-rec-editor').hidden = policyRecStep !== 'edit';
+    $('policy-rec-confirm-box').hidden = policyRecStep !== 'confirm';
+    for (const id of [
+      'policy-rec-in-astra', 'policy-rec-in-helium', 'policy-rec-in-neon', 'policy-rec-in-webneon',
+      'policy-rec-in-reason', 'policy-rec-cancel', 'policy-rec-next', 'policy-rec-back',
+    ]) {
+      $(id).disabled = blocked;
+    }
+    const submitBtn = $('policy-rec-submit');
+    submitBtn.disabled = blocked;
+    submitBtn.textContent = policyPending === 'policy.setRecommendation' ? '提交中…' : '确认覆盖并通知主会话';
+
+    if (policyRecStep === 'confirm' && policyRecDraft) {
+      $('policy-rec-diff').textContent = formatRecDiffLine(rec, policyRecDraft, ' ｜ ');
+      const cReason = $('policy-rec-confirm-reason');
+      cReason.hidden = !policyRecDraft.reason;
+      cReason.textContent = policyRecDraft.reason ? `覆盖原因：${policyRecDraft.reason}` : '';
+      const mainBot = String(state?.config?.mainBotName || '').trim();
+      $('policy-rec-confirm-target').textContent = mainBot
+        ? `确认后将写入策略变更记录，并立即向主会话（${mainBot}）发送通知。`
+        : '确认后将写入策略变更记录（尚未绑定主会话，仅落盘记录不发通知）。';
+    }
+  }
+
+  function renderRecommendationHistory(state, now) {
+    const raw = Array.isArray(state?.recommendationHistory) ? state.recommendationHistory : [];
+    const items = [...raw].sort((a, b) => (b?.at ?? 0) - (a?.at ?? 0));
+    $('policy-rec-history-count').textContent = String(items.length);
+    const sumEl = $('policy-rec-history-summary');
+    if (items.length > 0) {
+      const latest = items[0];
+      const meta = recSourceMeta(latest.source);
+      const when = Number.isFinite(latest.at) ? sessionAgeLabel(latest.at, now) : '';
+      sumEl.textContent = [meta.short, when].filter(Boolean).join(' · ') || '有记录';
+      sumEl.title = latest.reason || '';
+    } else {
+      sumEl.textContent = '暂无记录';
+      sumEl.title = '';
+    }
+    const emptyEl = $('policy-rec-history-empty');
+    const listEl = $('policy-rec-history-list');
+    emptyEl.hidden = items.length > 0;
+    listEl.hidden = items.length === 0;
+    if (!items.length) {
+      listEl.replaceChildren();
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const entry of items) {
+      const li = node('li', null, `history-item${entry.pushError ? ' failed' : ''}`);
+      const head = node('div', null, 'history-head');
+      const badges = node('div', null, 'badges');
+      const meta = recSourceMeta(entry.source);
+      const srcBadge = node('span', entry.source === 'manual' ? '手动覆盖' : meta.short, `badge${meta.tone ? ` ${meta.tone}` : ''}`);
+      if (entry.updatedBy) srcBadge.title = entry.updatedBy;
+      badges.append(srcBadge);
+      if (entry.pushedToMain === true) {
+        badges.append(node('span', '已通知主会话', 'badge good'));
+      } else if (entry.pushError) {
+        const errB = node('span', '通知失败', 'badge warn');
+        errB.title = String(entry.pushError);
+        badges.append(errB);
+      }
+      head.append(badges, node('span', Number.isFinite(entry.at) ? historyStamp.format(entry.at) : '—', 'quiet number'));
+      li.append(head);
+      li.append(node('p', formatRecDiffLine(entry.prev, entry.next, ' · '), 'rec-hist-diff'));
+      if (entry.reason) li.append(node('p', entry.reason, 'quiet'));
+      frag.append(li);
+    }
+    listEl.replaceChildren(frag);
   }
 
   function renderPolicy() {
@@ -2059,21 +2638,24 @@
     const blocked = policyBusy || !host;
     const now = Date.now();
 
+    $('policy-refresh-all').disabled = blocked;
+    $('policy-refresh-all').textContent = policyPending === 'policy.refreshAll' ? '刷新中…' : '刷新';
     $('policy-refresh-intel').disabled = blocked || !state || Boolean(state.intel?.fetching);
     $('policy-refresh-intel').textContent = (policyPending === 'policy.refreshIntel' || state?.intel?.fetching) ? '刷新中…' : '刷新情报';
     $('policy-wake-aux').disabled = blocked || !state;
     $('policy-wake-aux').textContent = policyPending === 'policy.wakeAuxNow' ? '唤醒中…' : '派辅会话研判';
-    $('policy-refresh-sessions').disabled = blocked;
-    $('policy-refresh-sessions').textContent = policyPending === 'policy.listOrcaSessions' ? '拉取中…' : '刷新 Orca 会话列表';
+    $('policy-refresh-sessions').disabled = blocked || policySessionsLoading;
     $('policy-test-push').disabled = blocked || !state;
     $('policy-test-push').textContent = policyPending === 'policy.testMainPush' ? '发送中…' : '发测试 3 行卡';
     $('policy-save-config').disabled = blocked || !state;
-    $('policy-save-config').textContent = policyPending === 'policy.setConfig' ? '保存中…' : '保存配置';
+    $('policy-save-config').textContent = policyPending === 'policy.setConfig:routing' ? '保存中…' : '保存配置';
+    $('policy-cal-save').disabled = blocked || !state;
+    $('policy-cal-save').textContent = policyPending === 'policy.setConfig:quota' ? '保存中…' : '保存基线';
+    $('policy-cal-reset').disabled = blocked || !state;
     $('policy-clear-logs').disabled = blocked || !state || !(state.logs?.length > 0);
 
     for (const id of [
-      'policy-ovr-auto', 'policy-ovr-sprint', 'policy-ovr-soft', 'policy-ovr-cooldown',
-      'policy-override-platform', 'policy-override-ttl', 'policy-override-reset',
+      'policy-cal-codex-weekly', 'policy-cal-codex-5h', 'policy-cal-agy-weekly', 'policy-cal-agy-mult', 'policy-cal-agy-5h',
       'policy-cfg-enabled', 'policy-cfg-push-enabled', 'policy-cfg-aux-auto',
       'policy-main-bot', 'policy-main-chat', 'policy-aux-bot', 'policy-aux-chat',
       'policy-cfg-aux-sweeps', 'policy-cfg-poll-min', 'policy-cfg-cooldown-min', 'policy-cfg-max-pushes',
@@ -2084,12 +2666,11 @@
     renderPolicySessionsStatus();
     if (!state) return;
 
-    const meta = policyTierMeta(state.tier, state.tierLabel);
-    const tierBadge = $('policy-tier-badge');
-    tierBadge.textContent = meta.label;
-    tierBadge.className = `badge${meta.tone ? ` ${meta.tone}` : ''}`;
+    const meta = policyHealthMeta(state.health, state.healthLabel);
+    const healthBadge = $('policy-health-badge');
+    healthBadge.textContent = meta.label;
+    healthBadge.className = `badge${meta.tone ? ` ${meta.tone}` : ''}`;
     $('policy-stale-badge').hidden = !state.stale;
-    $('policy-title').textContent = `${meta.label} · ${state.tier || '—'}`;
 
     const updatedEl = $('policy-updated');
     updatedEl.textContent = state.updatedAt ? ageText(state.updatedAt, now) : '—';
@@ -2098,60 +2679,52 @@
       : '';
     updatedEl.title = state.updatedAt ? `更新于 ${stamp.format(state.updatedAt)}${nextHint}` : '';
 
-    const slots = state.slots || {};
-    $('policy-slot-astra').textContent = Number.isFinite(slots.astra) ? String(slots.astra) : '—';
-    $('policy-slot-helium').textContent = Number.isFinite(slots.helium) ? String(slots.helium) : '—';
-    $('policy-slot-webneon').textContent = Number.isFinite(slots.webNeon) ? String(slots.webNeon) : '—';
-
     const port = Number.isFinite(state.controlPort) && state.controlPort > 0 ? state.controlPort : 18472;
-    $('policy-mcp-url').textContent = `MCP: 127.0.0.1:${port}`;
+    const mcpBtn = $('policy-copy-mcp');
+    mcpBtn.textContent = `MCP :${port}`;
+    mcpBtn.title = `点击复制 http://127.0.0.1:${port}/monitor（MCP 工具 rotator_monitor）`;
 
-    renderPolicyPool('codex', state.platforms?.codex, true, now);
-    renderPolicyPool('agy', state.platforms?.antigravity, false, now);
+    const highlights = Array.isArray(state.highlights) ? state.highlights.filter(Boolean) : [];
+    const hiEl = $('policy-highlights');
+    hiEl.hidden = highlights.length === 0;
+    hiEl.textContent = highlights.join(' · ');
 
-    const reasons = Array.isArray(state.reasons) ? state.reasons.filter(Boolean) : [];
-    const reasonsEl = $('policy-reasons');
-    reasonsEl.hidden = reasons.length === 0;
-    if (reasons.length) {
-      reasonsEl.replaceChildren(...reasons.map((r) => node('li', String(r))));
+    // Local jumps (1-line bright green strip)
+    const jumps = Array.isArray(state.intel?.localJumps) ? state.intel.localJumps : [];
+    const jumpEl = $('policy-local-jumps');
+    jumpEl.hidden = jumps.length === 0;
+    if (jumps.length) {
+      const latest = jumps[0];
+      const when = typeof latest === 'object' && Number.isFinite(latest?.at) ? ` (${ageText(latest.at, now)})` : '';
+      const countText = typeof latest === 'object' && Number.isFinite(latest?.count) && latest.count > 0 ? ` +${latest.count} 号` : '';
+      const prov = typeof latest === 'object'
+        ? (latest.provider === 'antigravity' ? 'Antigravity' : latest.provider === 'codex' ? 'Codex' : (latest.provider || '号池'))
+        : '号池';
+      const detail = typeof latest === 'string' ? latest : (latest?.summary || '检测到多个账号额度异常同步回满');
+      jumpEl.title = `本机回血实锤 · ${prov}${countText}${when}：${detail}`;
+      jumpEl.replaceChildren(
+        node('strong', `本机回血实锤 · ${prov}${countText}${when}`),
+        node('span', detail, 'jump-good-text'),
+      );
     } else {
-      reasonsEl.replaceChildren();
+      jumpEl.title = '';
+      jumpEl.replaceChildren();
     }
 
-    // Override section
-    const ovr = state.override || { platform: 'all', mode: 'auto', expiresAt: null, note: '' };
-    const ovrActive = ovr.mode && ovr.mode !== 'auto' && (!Number.isFinite(ovr.expiresAt) || ovr.expiresAt > now);
-    $('policy-override-badge').hidden = !ovrActive;
-    if (ovrActive) $('policy-override-badge').textContent = `手动 · ${policyOverrideModeLabel(ovr.mode)}`;
-    const curOvrMode = ovrActive ? ovr.mode : 'auto';
-    $('policy-ovr-auto').setAttribute('aria-pressed', String(curOvrMode === 'auto'));
-    $('policy-ovr-sprint').setAttribute('aria-pressed', String(curOvrMode === 'sprint'));
-    $('policy-ovr-soft').setAttribute('aria-pressed', String(curOvrMode === 'soft_sprint'));
-    $('policy-ovr-cooldown').setAttribute('aria-pressed', String(curOvrMode === 'cooldown'));
-    const ovrSyncKey = `${ovrActive ? ovr.mode : 'auto'}:${ovr.platform || 'all'}:${ovr.expiresAt ?? ''}`;
-    if (!policyBusy && lastSyncedPolicyOvrKey !== ovrSyncKey) {
-      lastSyncedPolicyOvrKey = ovrSyncKey;
-      if (document.activeElement !== $('policy-override-platform')) {
-        $('policy-override-platform').value = ovr.platform || 'all';
-      }
-    }
-    const ovrBox = $('policy-override-active');
-    ovrBox.hidden = !ovrActive;
-    if (ovrActive) {
-      const ttlLeft = Number.isFinite(ovr.expiresAt) ? ` · 剩 ${resetCountdown(ovr.expiresAt, now)}` : '';
-      const noteText = ovr.note ? `（${ovr.note}）` : '';
-      $('policy-override-active-text').textContent = `覆写生效：${policyPlatformLabel(ovr.platform)} · ${policyOverrideModeLabel(ovr.mode)}${ttlLeft}${noteText}`;
-    }
+    renderRecommendationCard(state, blocked, now);
+    renderCodexMonitorCard(state.platforms?.codex, now);
+    renderAgyMonitorCard(state.platforms?.antigravity, now);
+    renderRecommendationHistory(state, now);
 
-    // Intel sources
+    // Intel sources (shown inside collapsed <summary>)
     const sources = Array.isArray(state.intel?.sources) && state.intel.sources.length
       ? state.intel.sources
       : POLICY_DEFAULT_SOURCES.map((s) => ({ ...s, ok: null, itemCount: 0, error: null, fetchedAt: null }));
     $('policy-intel-sources').replaceChildren(...sources.map((src) => {
       const pill = node('span', null, `policy-source-pill${src.ok === true ? ' ok' : src.ok === false ? ' fail' : ''}`);
       const dotCls = src.ok === true ? 'dot good' : src.ok === false ? 'dot danger' : 'dot';
-      pill.append(node('span', null, dotCls), node('span', src.name || src.id || '源'));
-      const tipParts = [];
+      pill.append(node('span', null, dotCls), node('span', shortSourceName(src.name || src.id)));
+      const tipParts = [src.name || src.id || '情报源'];
       if (src.ok === true) tipParts.push(`正常 · ${src.itemCount ?? 0} 条`);
       else if (src.ok === false) tipParts.push(`异常${src.error ? `：${src.error}` : ''}`);
       else tipParts.push('等待拉取');
@@ -2160,36 +2733,26 @@
       return pill;
     }));
 
-    $('policy-intel-fetched').textContent = Number.isFinite(state.intel?.lastFetchedAt)
-      ? `更新于 ${ageText(state.intel.lastFetchedAt, now)}`
-      : '尚未抓取情报';
+    const allEvents = Array.isArray(state.intel?.events) ? state.intel.events : [];
+    const fetchedAge = Number.isFinite(state.intel?.lastFetchedAt) ? ageText(state.intel.lastFetchedAt, now) : '';
+    const intelSummaryParts = [];
+    if (allEvents.length) intelSummaryParts.push(`${allEvents.length} 条`);
+    else intelSummaryParts.push('无动态');
+    if (fetchedAge) intelSummaryParts.push(fetchedAge);
+    const intelSummaryEl = $('policy-intel-summary');
+    intelSummaryEl.textContent = intelSummaryParts.join(' · ');
+    intelSummaryEl.title = allEvents[0]?.title || allEvents[0]?.summary || '';
 
-    // Local jumps
-    const jumps = Array.isArray(state.intel?.localJumps) ? state.intel.localJumps : [];
-    const jumpEl = $('policy-local-jumps');
-    jumpEl.hidden = jumps.length === 0;
-    if (jumps.length) {
-      const latest = jumps[0];
-      const when = Number.isFinite(latest.at) ? ` (${ageText(latest.at, now)})` : '';
-      const countText = Number.isFinite(latest.count) && latest.count > 0 ? ` · +${latest.count} 号` : '';
-      const prov = latest.provider === 'antigravity' ? 'Antigravity' : latest.provider === 'codex' ? 'Codex' : (latest.provider || '号池');
-      jumpEl.replaceChildren(
-        node('strong', `本机号池实锤回血：${prov}${countText}${when}`),
-        node('p', latest.summary || '检测到多个账号额度异常同步回满', 'quiet'),
-      );
-    } else {
-      jumpEl.replaceChildren();
-    }
+    $('policy-intel-fetched').textContent = fetchedAge ? `更新于 ${fetchedAge}` : '尚未抓取';
 
-    // Intel events list
+    // Intel events list (default 4 items, 2-line clamp, click to expand full text)
     $('policy-intel-filter-all').setAttribute('aria-pressed', String(policyIntelFilter === 'all'));
     $('policy-intel-filter-codex').setAttribute('aria-pressed', String(policyIntelFilter === 'codex'));
     $('policy-intel-filter-agy').setAttribute('aria-pressed', String(policyIntelFilter === 'antigravity'));
-    const allEvents = Array.isArray(state.intel?.events) ? state.intel.events : [];
     const filteredEvents = policyIntelFilter === 'all'
       ? allEvents
       : allEvents.filter((ev) => ev?.provider === policyIntelFilter);
-    const visibleEvents = policyShowAllEvents ? filteredEvents : filteredEvents.slice(0, 6);
+    const visibleEvents = policyShowAllEvents ? filteredEvents : filteredEvents.slice(0, 4);
     const eventsEl = $('policy-intel-events');
     const emptyEl = $('policy-intel-empty');
     emptyEl.hidden = visibleEvents.length > 0;
@@ -2221,7 +2784,12 @@
         head.append(badges, node('span', Number.isFinite(ev.at) ? historyStamp.format(ev.at) : '—', 'quiet number'));
         li.append(head);
         if (ev.title) li.append(node('p', ev.title, 'policy-event-title'));
-        if (ev.summary) li.append(node('p', ev.summary, 'quiet'));
+        if (ev.summary) {
+          const sumP = node('p', ev.summary, 'quiet policy-event-summary');
+          sumP.title = '点击展开/收起全文';
+          sumP.addEventListener('click', () => { sumP.classList.toggle('expanded'); });
+          li.append(sumP);
+        }
 
         const foot = node('div', null, 'policy-event-foot');
         const footMeta = [ev.source || '', policyJudgedByLabel(ev.judgedBy)].filter(Boolean).join(' · ');
@@ -2244,22 +2812,45 @@
       eventsEl.replaceChildren();
     }
     const moreBtn = $('policy-intel-more');
-    moreBtn.hidden = filteredEvents.length <= 6;
+    moreBtn.hidden = filteredEvents.length <= 4;
     if (!moreBtn.hidden) {
-      moreBtn.textContent = policyShowAllEvents ? '收起至最新 6 条' : `展开全部 (${filteredEvents.length})`;
+      moreBtn.textContent = policyShowAllEvents ? '收起至最新 4 条' : `展开全部 (${filteredEvents.length})`;
+    }
+
+    // Quota calibration
+    const cfg = state.config || {};
+    const cal = { ...DEFAULT_QUOTA_CALIBRATION, ...(cfg.quotaCalibration || {}) };
+    $('policy-quota-summary').textContent =
+      `Plus ${formatYiInput(cal.codexPlusWeeklyTokens, DEFAULT_QUOTA_CALIBRATION.codexPlusWeeklyTokens)}亿 · AGY ${formatYiInput(cal.agyProWeeklyNeonTokens, DEFAULT_QUOTA_CALIBRATION.agyProWeeklyNeonTokens)}亿 Neon (${formatMultiplierText(cal.agyHeliumMultiplier, DEFAULT_QUOTA_CALIBRATION.agyHeliumMultiplier)}×)`;
+    $('policy-quota-dirty-hint').hidden = !policyQuotaDirty;
+    if (!policyQuotaDirty) {
+      if (document.activeElement !== $('policy-cal-codex-weekly')) {
+        $('policy-cal-codex-weekly').value = formatYiInput(cal.codexPlusWeeklyTokens, DEFAULT_QUOTA_CALIBRATION.codexPlusWeeklyTokens);
+      }
+      if (document.activeElement !== $('policy-cal-codex-5h')) {
+        $('policy-cal-codex-5h').value = formatPctInput(cal.codexFiveHourRatio, DEFAULT_QUOTA_CALIBRATION.codexFiveHourRatio);
+      }
+      if (document.activeElement !== $('policy-cal-agy-weekly')) {
+        $('policy-cal-agy-weekly').value = formatYiInput(cal.agyProWeeklyNeonTokens, DEFAULT_QUOTA_CALIBRATION.agyProWeeklyNeonTokens);
+      }
+      if (document.activeElement !== $('policy-cal-agy-mult')) {
+        $('policy-cal-agy-mult').value = formatMultiplierText(cal.agyHeliumMultiplier, DEFAULT_QUOTA_CALIBRATION.agyHeliumMultiplier);
+      }
+      if (document.activeElement !== $('policy-cal-agy-5h')) {
+        $('policy-cal-agy-5h').value = formatPctInput(cal.agyFiveHourRatio, DEFAULT_QUOTA_CALIBRATION.agyFiveHourRatio);
+      }
     }
 
     // Config & routing
-    const cfg = state.config || {};
     const stats = state.dispatchStats || {};
     $('policy-routing-summary').textContent = [
-      cfg.enabled ? '引擎开' : '引擎关',
-      cfg.pushEnabled ? '主推送开' : '主推送关',
+      cfg.enabled ? '监控开' : '监控关',
+      cfg.pushEnabled ? '提醒开' : '提醒关',
       cfg.auxAutoWake ? '辅自动开' : '辅手动',
     ].join(' · ');
     $('policy-push-count').textContent = `今日 ${stats.todayPushCount ?? 0} / ${stats.maxDailyPushes ?? cfg.maxDailyPushes ?? 3}`;
     $('policy-last-push').textContent = Number.isFinite(stats.lastPushAt)
-      ? `上次 ${ageText(stats.lastPushAt, now)}${stats.lastPushTier ? ` · ${stats.lastPushTier}` : ''}`
+      ? `上次 ${ageText(stats.lastPushAt, now)}${stats.lastPushEvent ? ` · ${stats.lastPushEvent}` : (stats.lastPushTier ? ` · ${stats.lastPushTier}` : '')}`
       : '尚无推送';
     const auxBadge = $('policy-aux-status');
     if (stats.lastAuxStatus) {
@@ -2279,7 +2870,7 @@
       $('policy-cfg-push-enabled').checked = Boolean(cfg.pushEnabled);
       $('policy-cfg-aux-auto').checked = Boolean(cfg.auxAutoWake);
       $('policy-cfg-aux-sweeps').value = String(cfg.auxDailySweepCount ?? 1);
-      if (document.activeElement !== $('policy-cfg-poll-min')) $('policy-cfg-poll-min').value = String(cfg.intelPollMinutes ?? 20);
+      if (document.activeElement !== $('policy-cfg-poll-min')) $('policy-cfg-poll-min').value = String(cfg.intelPollMinutes ?? 15);
       if (document.activeElement !== $('policy-cfg-cooldown-min')) $('policy-cfg-cooldown-min').value = String(cfg.pushCooldownMinutes ?? 45);
       if (document.activeElement !== $('policy-cfg-max-pushes')) $('policy-cfg-max-pushes').value = String(cfg.maxDailyPushes ?? 3);
       populatePolicyBotSelect($('policy-main-bot'), cfg.mainBotName || '');
@@ -2320,16 +2911,16 @@
       receivePolicy(snap);
     } catch {
       if (!policyState) {
-        $('policy-title').textContent = '策略引擎暂不可用';
-        $('policy-updated').textContent = '未连接';
+        $('policy-health-badge').textContent = '未连接';
+        $('policy-updated').textContent = '暂不可用';
       }
     }
   }
 
-  async function policyAction(method, payload, successMsg = '', { timeoutMs = 45_000 } = {}) {
+  async function policyAction(method, payload, successMsg = '', { timeoutMs = 45_000, pendingTag = method, clearFlag = '' } = {}) {
     if (!host || policyBusy) return null;
     policyBusy = true;
-    policyPending = method;
+    policyPending = pendingTag;
     showPolicyMessage('');
     renderPolicy();
     try {
@@ -2337,41 +2928,55 @@
       if (method === 'policy.listOrcaSessions') {
         policySessions = res;
         if (res?.ok) {
-          const curMainBot = $('policy-main-bot').value || policyState?.config?.mainBotName || '';
-          const curMainChat = $('policy-main-chat').value || policyState?.config?.mainChatId || '';
-          const curAuxBot = $('policy-aux-bot').value || policyState?.config?.auxBotName || '';
-          const curAuxChat = $('policy-aux-chat').value || policyState?.config?.auxChatId || 'new';
-          populatePolicyBotSelect($('policy-main-bot'), curMainBot);
-          populatePolicyChatSelect($('policy-main-chat'), $('policy-main-bot').value, curMainChat, false);
-          populatePolicyBotSelect($('policy-aux-bot'), curAuxBot);
-          populatePolicyChatSelect($('policy-aux-chat'), $('policy-aux-bot').value, curAuxChat, true);
+          policySessionsLoaded = true;
+          syncPolicySessionSelects();
           showPolicyMessage(`已刷新 Orca 会话列表（${(res.bots || []).length} 个 Bot）。`);
         } else {
           showPolicyMessage(res?.error || '读取 Orca 会话列表失败。', true);
         }
         return res;
       }
-      if (res?.snapshot) receivePolicy(res.snapshot);
+      if (res?.snapshot) {
+        receivePolicy(res.snapshot);
+      } else if (method === 'policy.setRecommendation' && res?.recommendation && policyState) {
+        policyState = { ...policyState, recommendation: res.recommendation };
+        renderPolicy();
+      }
+      if (method === 'policy.setRecommendation' && res?.success !== false) {
+        policyRecStep = 'idle';
+        policyRecDraft = null;
+        if (res?.pushedToMain === true) {
+          showPolicyMessage('已覆盖推荐并发并通知主会话。');
+        } else if (res?.pushError) {
+          showPolicyMessage(`已落盘覆盖，但主会话推送失败：${res.pushError}`, true);
+        } else if (!policyState?.config?.mainBotName) {
+          showPolicyMessage('已覆盖推荐并发并写入变更记录（未绑定主会话，仅落盘不发通知）。');
+        } else {
+          showPolicyMessage(res?.message || successMsg || '已覆盖推荐并发并写入变更记录。');
+        }
+        return res;
+      }
       if (res?.success === false) {
         showPolicyMessage(res.error || res.reason || '操作未完成。', true);
-      } else if (method === 'policy.refreshIntel' && Array.isArray(res?.errors) && res.errors.length > 0) {
+      } else if ((method === 'policy.refreshIntel' || method === 'policy.refreshAll') && Array.isArray(res?.errors) && res.errors.length > 0) {
         const errText = res.errors.map((e) => (
           typeof e === 'string' ? e
             : e?.source ? `${e.source}: ${e.error || e.message || '异常'}`
             : (e?.error || e?.message || '未知异常')
         )).join('；');
-        showPolicyMessage(`部分情报源异常：${errText}`, true);
+        showPolicyMessage(`部分来源刷新异常：${errText}`, true);
       } else if (res?.message) {
         showPolicyMessage(res.message);
       } else if (successMsg) {
         showPolicyMessage(successMsg);
       }
       if (method === 'policy.setConfig' && res?.success !== false) {
-        policyConfigDirty = false;
+        if (clearFlag === 'quota') policyQuotaDirty = false;
+        else if (clearFlag === 'routing') policyConfigDirty = false;
       }
       return res;
     } catch (err) {
-      showPolicyMessage(err?.message || '无法与策略引擎通信，请重试。', true);
+      showPolicyMessage(err?.message || '无法与监控引擎通信，请重试。', true);
       return null;
     } finally {
       policyBusy = false;
@@ -2385,6 +2990,13 @@
     const n = Number(val);
     if (!Number.isFinite(n)) return fallback;
     return Math.max(min, Math.min(max, Math.round(n)));
+  }
+
+  function clampPolicyFloat(val, min, max, fallback, digits = 2) {
+    if (val === '' || val === null || val === undefined) return fallback;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Number(Math.max(min, Math.min(max, n)).toFixed(digits));
   }
 
   /* ==================== Antigravity ==================== */
@@ -3731,11 +4343,28 @@
 
     const probes = s.probeResults ?? {};
     providersEl.replaceChildren(...providers.map((p) => {
-      const card = node('div', null, 'card');
-      const head = node('div', null, 'dsh-provider-head');
-      const left = node('div', null, 'badges');
-      left.append(node('strong', p.id));
+      const models = Array.isArray(p.models) ? p.models : [];
+      const enabledModels = models.filter((m) => m.enabled).length;
+      const card = node('details', null, 'card');
+      const storageKey = `orca-rotator-dsh-provider-open:${p.id}`;
+      let initialOpen = models.length <= 3;
+      try {
+        const saved = globalThis.localStorage?.getItem(storageKey);
+        if (saved !== null) initialOpen = saved === '1';
+      } catch { /* ignore */ }
+      card.open = initialOpen;
+      let lastOpen = card.open;
+      card.addEventListener('toggle', () => {
+        if (card.open === lastOpen) return;
+        lastOpen = card.open;
+        try { globalThis.localStorage?.setItem(storageKey, card.open ? '1' : '0'); } catch { /* ignore */ }
+      });
+
+      const summary = node('summary');
+      const left = node('div', null, 'summary-left badges');
+      left.append(node('span', '▸', 'chev'), node('strong', p.id));
       if (p.api) left.append(node('span', p.api, 'badge outline'));
+      left.append(node('span', `${enabledModels}/${models.length}`, 'badge number'));
       if (p.apiKeyEnv) {
         const kb = node('span', p.apiKeyPresent ? `${p.apiKeyEnv} ✓` : `缺 ${p.apiKeyEnv}`, `badge ${p.apiKeyPresent ? 'good' : 'warn'}`);
         const srcText = p.apiKeySource === 'credentials.yaml'
@@ -3750,18 +4379,27 @@
           : `在环境变量、~/.dsh/.credentials.yaml 及 ~/.dsh/.env 中均未找到 ${p.apiKeyEnv}`;
         left.append(kb);
       }
-      const right = node('div', null, 'account-actions');
-      if (p.baseURL) right.append(node('span', p.baseURL, 'quiet'));
+      const right = node('div', null, 'summary-right');
+      if (p.baseURL) {
+        const urlEl = node('span', p.baseURL, 'quiet dsh-provider-url');
+        urlEl.title = p.baseURL;
+        right.append(urlEl);
+      }
       const addBtn = node('button', '+ 新增', 'compact');
       addBtn.type = 'button';
       addBtn.disabled = blocked;
-      addBtn.addEventListener('click', () => openDshModelModal({ providerId: p.id }));
+      addBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        openDshModelModal({ providerId: p.id });
+      });
       right.append(addBtn);
-      head.append(left, right);
-      card.append(head);
+      summary.append(left, right);
+      card.append(summary);
 
+      const body = node('div', null, 'details-body');
       const list = node('div', null, 'dsh-model-list');
-      for (const m of p.models || []) {
+      for (const m of models) {
         const row = node('div', null, `dsh-model-row${m.enabled ? '' : ' disabled'}`);
         const info = node('div', null, 'dsh-model-info');
         const title = node('div', null, 'dsh-model-title');
@@ -3835,7 +4473,8 @@
         row.append(info, actions);
         list.append(row);
       }
-      card.append(list);
+      body.append(list);
+      card.append(body);
       return card;
     }));
 
@@ -3869,31 +4508,80 @@
   $('tab-btn-proxy').addEventListener('click', () => setActiveTab('proxy'));
   $('tab-btn-policy').addEventListener('click', () => setActiveTab('policy'));
 
-  // Policy scheduler bindings
+  // Recommendation override & 2-step confirmation bindings
+  $('policy-rec-edit-btn').addEventListener('click', () => {
+    if (policyRecStep !== 'idle') {
+      policyRecStep = 'idle';
+      policyRecDraft = null;
+      renderPolicy();
+      return;
+    }
+    const rec = policyState?.recommendation || {};
+    $('policy-rec-in-astra').value = Number.isFinite(rec.astra) ? String(rec.astra) : '';
+    $('policy-rec-in-helium').value = Number.isFinite(rec.helium) ? String(rec.helium) : '';
+    $('policy-rec-in-neon').value = Number.isFinite(rec.neon) ? String(rec.neon) : '';
+    $('policy-rec-in-webneon').value = Number.isFinite(rec.webNeon) ? String(rec.webNeon) : '';
+    $('policy-rec-in-reason').value = '';
+    policyRecStep = 'edit';
+    renderPolicy();
+    $('policy-rec-in-astra').focus();
+  });
+  $('policy-rec-cancel').addEventListener('click', () => {
+    policyRecStep = 'idle';
+    policyRecDraft = null;
+    renderPolicy();
+  });
+  $('policy-rec-next').addEventListener('click', () => {
+    const astra = parseOptionalRecInt($('policy-rec-in-astra'));
+    const helium = parseOptionalRecInt($('policy-rec-in-helium'));
+    const neon = parseOptionalRecInt($('policy-rec-in-neon'));
+    const webNeon = parseOptionalRecInt($('policy-rec-in-webneon'));
+    if (!astra.ok || !helium.ok || !neon.ok || !webNeon.ok) {
+      showPolicyMessage('推荐并发请输入 0~20 的整数，或留空表示不设。', true);
+      return;
+    }
+    showPolicyMessage('');
+    policyRecDraft = {
+      astra: astra.value,
+      helium: helium.value,
+      neon: neon.value,
+      webNeon: webNeon.value,
+      reason: $('policy-rec-in-reason').value.trim(),
+    };
+    policyRecStep = 'confirm';
+    renderPolicy();
+  });
+  $('policy-rec-back').addEventListener('click', () => {
+    policyRecStep = 'edit';
+    renderPolicy();
+  });
+  $('policy-rec-submit').addEventListener('click', () => {
+    if (!policyRecDraft) return;
+    void policyAction('policy.setRecommendation', {
+      astra: policyRecDraft.astra,
+      helium: policyRecDraft.helium,
+      neon: policyRecDraft.neon,
+      webNeon: policyRecDraft.webNeon,
+      reason: policyRecDraft.reason,
+      source: 'manual',
+      updatedBy: '手动覆盖',
+      notifyMain: true,
+    }, '已覆盖推荐并发并写入变更记录。', { timeoutMs: 30_000 });
+  });
+
+  // Pool monitor bindings
+  $('policy-refresh-all').addEventListener('click', () => {
+    void policyAction('policy.refreshAll', undefined, '已刷新双池现状、用量与三源情报。', { timeoutMs: 60_000 });
+  });
   $('policy-copy-mcp').addEventListener('click', async (event) => {
     const port = Number.isFinite(policyState?.controlPort) && policyState.controlPort > 0 ? policyState.controlPort : 18472;
-    const url = `http://127.0.0.1:${port}/policy`;
+    const url = `http://127.0.0.1:${port}/monitor`;
     try {
       await navigator.clipboard.writeText(url);
       showCtxToast(event.currentTarget, `已复制 ${url}`, 'good');
     } catch {
       showCtxToast(event.currentTarget, `请手动复制：${url}`, 'warn');
     }
-  });
-  for (const [btnId, mode] of [
-    ['policy-ovr-auto', 'auto'],
-    ['policy-ovr-sprint', 'sprint'],
-    ['policy-ovr-soft', 'soft_sprint'],
-    ['policy-ovr-cooldown', 'cooldown'],
-  ]) {
-    $(btnId).addEventListener('click', () => {
-      const platform = $('policy-override-platform').value || 'all';
-      const ttlHours = clampPolicyInt($('policy-override-ttl').value, 1, 72, 6);
-      void policyAction('policy.setOverride', { platform, mode, ttlHours }, mode === 'auto' ? '已恢复自动策略调度。' : `已切换为${policyOverrideModeLabel(mode)}（${ttlHours}h）。`);
-    });
-  }
-  $('policy-override-reset').addEventListener('click', () => {
-    void policyAction('policy.setOverride', { platform: 'all', mode: 'auto' }, '已恢复自动策略调度。');
   });
   $('policy-refresh-intel').addEventListener('click', () => {
     void policyAction('policy.refreshIntel', undefined, '已刷新三源重置情报。', { timeoutMs: 60_000 });
@@ -3915,6 +4603,52 @@
   $('policy-intel-more').addEventListener('click', () => {
     policyShowAllEvents = !policyShowAllEvents;
     renderPolicy();
+  });
+  for (const id of [
+    'policy-cal-codex-weekly', 'policy-cal-codex-5h', 'policy-cal-agy-weekly', 'policy-cal-agy-mult', 'policy-cal-agy-5h',
+  ]) {
+    $(id).addEventListener('input', () => {
+      policyQuotaDirty = true;
+      $('policy-quota-dirty-hint').hidden = false;
+    });
+    $(id).addEventListener('change', () => {
+      policyQuotaDirty = true;
+      $('policy-quota-dirty-hint').hidden = false;
+    });
+  }
+  $('policy-cal-reset').addEventListener('click', () => {
+    $('policy-cal-codex-weekly').value = formatYiInput(DEFAULT_QUOTA_CALIBRATION.codexPlusWeeklyTokens, DEFAULT_QUOTA_CALIBRATION.codexPlusWeeklyTokens);
+    $('policy-cal-codex-5h').value = formatPctInput(DEFAULT_QUOTA_CALIBRATION.codexFiveHourRatio, DEFAULT_QUOTA_CALIBRATION.codexFiveHourRatio);
+    $('policy-cal-agy-weekly').value = formatYiInput(DEFAULT_QUOTA_CALIBRATION.agyProWeeklyNeonTokens, DEFAULT_QUOTA_CALIBRATION.agyProWeeklyNeonTokens);
+    $('policy-cal-agy-mult').value = formatMultiplierText(DEFAULT_QUOTA_CALIBRATION.agyHeliumMultiplier, DEFAULT_QUOTA_CALIBRATION.agyHeliumMultiplier);
+    $('policy-cal-agy-5h').value = formatPctInput(DEFAULT_QUOTA_CALIBRATION.agyFiveHourRatio, DEFAULT_QUOTA_CALIBRATION.agyFiveHourRatio);
+    void policyAction('policy.setConfig', {
+      quotaCalibration: { ...DEFAULT_QUOTA_CALIBRATION },
+    }, '已恢复默认每周额度基线。', { pendingTag: 'policy.setConfig:quota', clearFlag: 'quota' });
+  });
+  $('policy-cal-save').addEventListener('click', () => {
+    const codexPlusYi = clampPolicyFloat($('policy-cal-codex-weekly').value, 0.1, 100, 1.4, 2);
+    const codex5hPct = clampPolicyFloat($('policy-cal-codex-5h').value, 1, 100, 16, 1);
+    const agyProYi = clampPolicyFloat($('policy-cal-agy-weekly').value, 0.1, 100, 2.6, 2);
+    const agyMult = clampPolicyFloat($('policy-cal-agy-mult').value, 0.1, 20, 2.0, 2);
+    const agy5hPct = clampPolicyFloat($('policy-cal-agy-5h').value, 1, 100, 34, 1);
+    $('policy-cal-codex-weekly').value = String(codexPlusYi);
+    $('policy-cal-codex-5h').value = String(codex5hPct);
+    $('policy-cal-agy-weekly').value = String(agyProYi);
+    $('policy-cal-agy-mult').value = String(agyMult);
+    $('policy-cal-agy-5h').value = String(agy5hPct);
+    void policyAction('policy.setConfig', {
+      quotaCalibration: {
+        codexPlusWeeklyTokens: Math.round(codexPlusYi * 1e8),
+        codexFiveHourRatio: Number((codex5hPct / 100).toFixed(4)),
+        agyProWeeklyNeonTokens: Math.round(agyProYi * 1e8),
+        agyHeliumMultiplier: agyMult,
+        agyFiveHourRatio: Number((agy5hPct / 100).toFixed(4)),
+      },
+    }, '每周额度基线已保存并重算剩余额度。', { pendingTag: 'policy.setConfig:quota', clearFlag: 'quota' });
+  });
+  $('policy-routing-details').addEventListener('toggle', () => {
+    if ($('policy-routing-details').open) void ensurePolicySessionsLoaded();
   });
   $('policy-refresh-sessions').addEventListener('click', () => {
     void policyAction('policy.listOrcaSessions', { refresh: true }, '', { timeoutMs: 30_000 });
@@ -3947,7 +4681,7 @@
     void policyAction('policy.testMainPush', undefined, '已发送 3 行测试提醒到主会话。', { timeoutMs: 30_000 });
   });
   $('policy-save-config').addEventListener('click', () => {
-    const intelPollMinutes = clampPolicyInt($('policy-cfg-poll-min').value, 5, 120, 20);
+    const intelPollMinutes = clampPolicyInt($('policy-cfg-poll-min').value, 5, 120, 15);
     const pushCooldownMinutes = clampPolicyInt($('policy-cfg-cooldown-min').value, 10, 360, 45);
     const maxDailyPushes = clampPolicyInt($('policy-cfg-max-pushes').value, 1, 10, 3);
     const auxDailySweepCount = clampPolicyInt($('policy-cfg-aux-sweeps').value, 0, 2, 1);
@@ -3966,10 +4700,10 @@
       mainChatId: $('policy-main-chat').value.trim(),
       auxBotName: $('policy-aux-bot').value.trim(),
       auxChatId: $('policy-aux-chat').value.trim() || 'new',
-    }, '策略调度配置已保存。');
+    }, '监控与提醒配置已保存。', { pendingTag: 'policy.setConfig:routing', clearFlag: 'routing' });
   });
   $('policy-clear-logs').addEventListener('click', () => {
-    void policyAction('policy.clearLogs', undefined, '已清空调度与推送日志。');
+    void policyAction('policy.clearLogs', undefined, '已清空监控与推送日志。');
   });
 
   let pmActionBusy = false;
@@ -4921,6 +5655,7 @@
       }
     });
     if (activeTab === 'proxy') void pmRefresh();
+    if (activeTab === 'policy') void ensurePolicySessionsLoaded();
     await Promise.all([
       host.request('accounts.read').then(receiveAgy).catch(() => {
         if (agyState) return;
