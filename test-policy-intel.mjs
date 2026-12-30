@@ -2981,13 +2981,29 @@ test('R8 P1-1 + P2-3 + P2-4: fail-closed O(N) KV redactor (Cookie, unquoted base
   assert.equal(longOut.includes('SECRET_'), false);
   assert.ok(elapsedMs < 1000, `O(N) redactor took too long: ${elapsedMs.toFixed(1)}ms`);
 
-  // 2000 real quoted sensitive KV pairs on one line (verifies cached lineEnd stays strictly O(N))
+  // 2000-pair O(N) step-count proofs via dual monotonic candidate caches + cached lineEnd
+  const statsNoKv = { kvExecCalls: 0, quoteSearchCalls: 0, lineEndCalls: 0 };
+  const noKvLine = Array.from({ length: 2000 }, () => 'tag="a\\t"').join(' ');
+  const noKvOut = redactSensitiveText(noKvLine, { _stats: statsNoKv });
+  assert.strictEqual(noKvOut, noKvLine);
+  assert.ok(statsNoKv.kvExecCalls <= 2, `expected kvExecCalls <= 2, got ${statsNoKv.kvExecCalls}`);
+  assert.ok(statsNoKv.lineEndCalls <= 2, `expected lineEndCalls <= 2, got ${statsNoKv.lineEndCalls}`);
+
+  const statsNoQuote = { kvExecCalls: 0, quoteSearchCalls: 0, lineEndCalls: 0 };
+  const noQuoteLine = Array.from({ length: 2000 }, () => 'token=x').join(' ');
+  const noQuoteOut = redactSensitiveText(noQuoteLine, { _stats: statsNoQuote });
+  assert.equal((noQuoteOut.match(/token=\[REDACTED\]/g) || []).length, 2000);
+  assert.ok(statsNoQuote.quoteSearchCalls <= 2, `expected quoteSearchCalls <= 2, got ${statsNoQuote.quoteSearchCalls}`);
+  assert.ok(statsNoQuote.lineEndCalls <= 2, `expected lineEndCalls <= 2, got ${statsNoQuote.lineEndCalls}`);
+
+  const stats2000 = { kvExecCalls: 0, quoteSearchCalls: 0, lineEndCalls: 0 };
   const longLine2000 = Array.from({ length: 2000 }, (_, i) => `access_token="SECRET_${i}"`).join(' ');
   const tStart2000 = performance.now();
-  const longOut2000 = redactSensitiveText(longLine2000);
+  const longOut2000 = redactSensitiveText(longLine2000, { _stats: stats2000 });
   const elapsedMs2000 = performance.now() - tStart2000;
   assert.equal((longOut2000.match(/access_token="\[REDACTED\]"/g) || []).length, 2000);
   assert.equal(longOut2000.includes('SECRET_'), false);
+  assert.ok(stats2000.lineEndCalls <= 2, `expected lineEndCalls <= 2, got ${stats2000.lineEndCalls}`);
   assert.ok(elapsedMs2000 < 1000, `2000-pair O(N) redactor took too long: ${elapsedMs2000.toFixed(1)}ms`);
 
   // Multi-exit end-to-end check: main override stdin, history, HTTP /monitor, HTTP /recommendation, MCP rotator_set_recommendation, repeated cleanRedactedText
@@ -3273,6 +3289,11 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
     { name: 'cookie_container_semi_cross_line', input: '"Cookie":\n  [MASKED]; sid=DEMO_B\nS_CK_XSEM_OK', leaks: ['DEMO_B', 'sid='], mustKeep: ['S_CK_XSEM_OK'] },
     { name: 'unclosed_line1_then_3l', input: 'line1="unclosed\npayload=' + JSON.stringify(JSON.stringify(JSON.stringify({ access_token: ['dir\\', 'x]', 'DEMO_B'], safe: 'S_UL1_3L_OK' }))), leaks: ['DEMO_B'], mustKeep: ['S_UL1_3L_OK'] },
     { name: 'trunc_3l_encoded', input: ('T_3L_TR payload=' + JSON.stringify(JSON.stringify(JSON.stringify({ access_token: ['dir\\', 'x]', 'DEMO_B'], safe: 'DROP' })))).slice(0, -20), leaks: ['DEMO_B'], mustKeep: ['T_3L_TR'] },
+    { name: 'r14_whole_escaped_json_combo', input: JSON.stringify({ note: 'token=x', payload: JSON.stringify(JSON.stringify({ access_token: 'DEMO_B', safe: 'S_R14_P1A_OK' })) }), leaks: ['DEMO_B'], mustKeep: ['S_R14_P1A_OK'] },
+    { name: 'r14_prefixed_escaped_json_combo', input: 'ctx ' + JSON.stringify({ note: 'token=x', payload: JSON.stringify(JSON.stringify({ access_token: 'DEMO_B', safe: 'S_R14_P1B_OK' })) }), leaks: ['DEMO_B'], mustKeep: ['S_R14_P1B_OK'] },
+    { name: 'r14_trailing_pending_crossline', input: 'note="password=\\"a\\" token=\n  \\"DEMO_A\\"" S_R14_P1C_OK', leaks: ['DEMO_A'], mustKeep: ['S_R14_P1C_OK'] },
+    { name: 'r14_multilayer_head_trailing_pending', input: 'note="\\"{\\\\\\"secret\\\\\\":\\\\\\"DEMO_3L\\\\\\"}\\" token=\n  \\"DEMO_A\\"" S_R14_P1D_OK', leaks: ['DEMO_3L', 'DEMO_A'], mustKeep: ['S_R14_P1D_OK'] },
+    { name: 'r14_unquoted_esc_ws_scalar', input: 'password=\\n  DEMO_C S_R14_P1E_OK', leaks: ['DEMO_C'], mustKeep: ['S_R14_P1E_OK'] },
   ];
   assert.equal(redactSensitiveText('"Cookie": [MASKED]; sid=DEMO_B').includes('DEMO_B'), false);
   // Exact R13 regression output assertions

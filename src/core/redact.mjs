@@ -445,30 +445,63 @@ function resolveCrossLineScalarReplacement(text, valStart, { isCookie, keyIndent
   return { replacement: isCookie ? '"[REDACTED]"' : '[REDACTED]', endIdx: valStart + endRel };
 }
 
-function redactKvUnified(text, { jsonDepth = 0 } = {}) {
+function redactKvUnified(text, { jsonDepth = 0, _stats = null } = {}) {
   if (!text) return text;
   let out = '';
   let cursor = 0;
   let cachedLineEnd = -1;
+  let nextKvMatch = null;
+  let nextKvFrom = -1;
+  let nextQuoteIdx = -1;
+  let nextQuoteFrom = -1;
+
   const getLineEnd = (pos) => {
-    if (pos > cachedLineEnd) cachedLineEnd = findLineEnd(text, pos);
+    if (pos > cachedLineEnd) {
+      if (_stats) _stats.lineEndCalls += 1;
+      cachedLineEnd = findLineEnd(text, pos);
+    }
     return cachedLineEnd;
   };
+  const getNextKv = (pos) => {
+    if (nextKvFrom >= 0 && nextKvFrom <= pos && (nextKvMatch === null || nextKvMatch.index >= pos)) {
+      return nextKvMatch;
+    }
+    if (_stats) _stats.kvExecCalls += 1;
+    KV_PREFIX_RE.lastIndex = pos;
+    nextKvMatch = KV_PREFIX_RE.exec(text);
+    nextKvFrom = pos;
+    return nextKvMatch;
+  };
+  const getNextQuote = (pos) => {
+    if (nextQuoteFrom >= 0 && nextQuoteFrom <= pos && (nextQuoteIdx === -1 || nextQuoteIdx >= pos)) {
+      return nextQuoteIdx;
+    }
+    if (_stats) _stats.quoteSearchCalls += 1;
+    nextQuoteIdx = text.indexOf('"', pos);
+    nextQuoteFrom = pos;
+    return nextQuoteIdx;
+  };
+
   const scanState = { inDouble: false, inSingle: false, outerBraces: 0, outerBrackets: 0, outerParens: 0 };
-  KV_PREFIX_RE.lastIndex = 0;
   while (cursor < text.length) {
-    KV_PREFIX_RE.lastIndex = cursor;
-    const match = KV_PREFIX_RE.exec(text);
+    const match = getNextKv(cursor);
     const limit = match ? match.index : text.length;
 
-    // Layer 1: decode same-line escaped JSON string literals before scanning inner keys
-    if (jsonDepth < 4 && !scanState.inDouble && !scanState.inSingle && cursor < limit) {
+    // Layer 1: decode same-line escaped JSON string literals (including after closing outer quotes)
+    if (jsonDepth < 4 && cursor < limit) {
       let qSearch = cursor;
       const tempState = { ...scanState };
       let strippedLiteral = false;
       while (qSearch < limit) {
-        const qIdx = text.indexOf('"', qSearch);
+        const qIdx = getNextQuote(qSearch);
         if (qIdx === -1 || qIdx >= limit) break;
+        let preSlashes = 0;
+        for (let k = qIdx - 1; k >= qSearch && text[k] === '\\'; k -= 1) preSlashes += 1;
+        if (preSlashes % 2 === 1) {
+          advanceScanState(text, qSearch, qIdx + 1, tempState);
+          qSearch = qIdx + 1;
+          continue;
+        }
         advanceScanState(text, qSearch, qIdx, tempState);
         if (tempState.inSingle || tempState.inDouble) {
           advanceScanState(text, qIdx, qIdx + 1, tempState);
@@ -479,6 +512,31 @@ function redactKvUnified(text, { jsonDepth = 0 } = {}) {
         const closeIdx = findUnescapedQuoteOnLine(text, '"', qIdx + 1, qLineEnd);
         if (closeIdx === -1) {
           const rawTail = text.slice(qIdx, qLineEnd);
+          const trailingMatch = TRAILING_EMPTY_SENSITIVE_KV_RE.exec(rawTail.trimEnd());
+          const hasFollowingLine = trailingMatch ? findNextNonEmptyLineStart(text, qLineEnd) >= 0 : false;
+          if (trailingMatch && hasFollowingLine) {
+            const rawHead = rawTail.slice(0, trailingMatch.index);
+            if (rawHead.includes('\\"')) {
+              const safeHead = rawHead.replace(/\\+$/, (m) => (m.length % 2 === 1 ? m.slice(0, -1) : m));
+              try {
+                const decodedHead = JSON.parse(`${safeHead}"`);
+                if (typeof decodedHead === 'string') {
+                  const redactedHead = redactSensitiveText(decodedHead, { jsonDepth: jsonDepth + 1 });
+                  if (redactedHead !== decodedHead) {
+                    advanceScanState(text, cursor, qIdx, scanState);
+                    out += text.slice(cursor, qIdx);
+                    out += JSON.stringify(redactedHead).slice(0, -1);
+                    scanState.inDouble = true;
+                    scanState.inSingle = false;
+                    cursor = qIdx + trailingMatch.index;
+                    strippedLiteral = true;
+                    break;
+                  }
+                }
+              } catch { /* fall through without closing outer quote */ }
+            }
+            break;
+          }
           if (rawTail.includes('\\"')) {
             const safeTail = rawTail.replace(/\\+$/, (m) => (m.length % 2 === 1 ? m.slice(0, -1) : m));
             try {
@@ -552,18 +610,13 @@ function redactKvUnified(text, { jsonDepth = 0 } = {}) {
     const isJsonQuotedKey = JSON_QUOTED_KEY_PREFIX_RE.test(prefix);
     const isJsonColonKey = isJsonQuotedKey && prefix.trimEnd().endsWith(':');
 
-    // Allow serialized literal \r / \n / \t whitespace before an escaped quote, quote, container, or in-quote value
+    // Allow serialized literal \r / \n / \t whitespace before any scalar, escaped quote, quote, or container value
     let effKeyEnd = keyEnd;
     let restOfLine = rawRestOfLine;
     const escWsMatch = /^(?:\\[rnt]|[ \t])+/.exec(rawRestOfLine);
     if (escWsMatch && /\\[rnt]/.test(escWsMatch[0])) {
       const afterEsc = rawRestOfLine.slice(escWsMatch[0].length);
-      if (
-        afterEsc &&
-        (afterEsc.startsWith('\\"') || afterEsc.startsWith("\\'") ||
-          afterEsc[0] === '"' || afterEsc[0] === "'" ||
-          afterEsc[0] === '{' || afterEsc[0] === '[' || inQuote)
-      ) {
+      if (afterEsc && !KV_DELIM_SET.has(afterEsc[0]) && (isCookie || !SENSITIVE_ASSIGN_START_RE.test(afterEsc))) {
         out += escWsMatch[0];
         effKeyEnd = keyEnd + escWsMatch[0].length;
         restOfLine = afterEsc;
@@ -796,12 +849,13 @@ function redactValueInternal(value, depth = 0, maxDepth = 24, jsonDepth = 0) {
   return out;
 }
 
-export function redactSensitiveText(value, { jsonDepth = 0 } = {}) {
+export function redactSensitiveText(value, { jsonDepth = 0, _stats = null } = {}) {
   if (value === null || value === undefined) return '';
   let text = String(value).replace(CTRL_MULTILINE_RE, '');
   if (!text) return '';
 
-  // Layer 0: Valid whole JSON containers and encoded JSON string literals (up to 4 encoding layers)
+  // Layer 0: Valid whole JSON containers (multiline, containing any escape, or nested sensitive containers)
+  // and encoded JSON string literals (up to 4 encoding layers)
   if (jsonDepth < 4) {
     const trimmed = text.trim();
     const isJsonContainer =
@@ -813,7 +867,7 @@ export function redactSensitiveText(value, { jsonDepth = 0 } = {}) {
         if (
           parsed !== null &&
           typeof parsed === 'object' &&
-          (/[\r\n]|\\u[0-9a-fA-F]{4}/.test(trimmed) || hasSensitiveContainerValue(parsed))
+          (/[\r\n\\]/.test(trimmed) || hasSensitiveContainerValue(parsed))
         ) {
           const origJson = JSON.stringify(parsed);
           const redactedObj = redactValueInternal(parsed, 0, 24, jsonDepth + 1);
@@ -854,7 +908,7 @@ export function redactSensitiveText(value, { jsonDepth = 0 } = {}) {
   // Stage 2: unfold contiguous deeper-indented Cookie continuations
   text = unfoldCookieContinuations(text);
   // Stage 3: single-pass left-to-right unified Cookie/container/KV scanner (with Layer 1 escaped literal decode)
-  return redactKvUnified(text, { jsonDepth });
+  return redactKvUnified(text, { jsonDepth, _stats });
 }
 
 export function redactValue(value, depth = 0, maxDepth = 24) {
