@@ -3221,7 +3221,7 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
   assert.equal(cleanRedactedText('note ends with token='), 'note ends with token=');
   assert.equal(cleanRedactedText('note="Cookie: sid=DEMO_A; a=1" tail=ok'), 'note="Cookie: [REDACTED]" tail=ok');
 
-  // 3) R11/R12 unified table: multiline JSON, CRLF, embedded/truncated containers, folded Cookie, equal-indent primitive, empty & unclosed outer quote
+  // 3) R11/R12/R13 unified table: multiline JSON, CRLF, embedded/truncated containers, folded Cookie, outer-quote combos, equal-indent primitive, empty & unclosed outer quote
   const MULTILINE_STRUCTURED_CASES = [
     { name: 'lf_json', input: '{"access_token":\n  "DEMO_A",\n  "safe": "S_LF_OK"}', leaks: ['DEMO_A'], mustKeep: ['S_LF_OK'] },
     { name: 'crlf_cookie_json', input: '{"cookie":\r\n  "sid=DEMO_B",\r\n  "safe": "S_CRLF_OK"}', leaks: ['DEMO_B', 'sid='], mustKeep: ['S_CRLF_OK'] },
@@ -3233,13 +3233,26 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
     { name: 'cookie_folded_subkey', input: 'Cookie:\n  token=DEMO_SUB1; sid=DEMO_SUB2\nS_FOLD_SUB_OK', leaks: ['DEMO_SUB1', 'DEMO_SUB2', 'sid='], mustKeep: ['S_FOLD_SUB_OK'] },
     { name: 'embedded_arr_json', input: 'ctx {"access_token":\n  ["DEMO_NESTED", "a]b"], "safe":"S_ARR_OK"}', leaks: ['DEMO_NESTED', 'a]b'], mustKeep: ['S_ARR_OK'] },
     { name: 'embedded_obj_json', input: 'ctx {"access_token":\n  {"raw": "DEMO_OBJ", "arr": ["DEMO_OBJ2"]},\n  "safe":"S_OBJ_OK"}', leaks: ['DEMO_OBJ', 'DEMO_OBJ2'], mustKeep: ['S_OBJ_OK'] },
-    { name: 'embedded_arr_trunc', input: 'ctx {"access_token":\n  ["DEMO_ARR_TRUNC', leaks: ['DEMO_ARR_TRUNC'], mustKeep: ['access_token', '[REDACTED]'] },
-    { name: 'embedded_obj_trunc', input: 'ctx {"access_token":\n  {"raw": "DEMO_OBJ_TRUNC', leaks: ['DEMO_OBJ_TRUNC'], mustKeep: ['access_token', '[REDACTED]'] },
+    { name: 'embedded_arr_trunc', input: 'T_ARR_PRE ctx {"access_token":\n  ["DEMO_ARR_TRUNC', leaks: ['DEMO_ARR_TRUNC'], mustKeep: ['T_ARR_PRE'] },
+    { name: 'embedded_obj_trunc', input: 'T_OBJ_PRE ctx {"access_token":\n  {"raw": "DEMO_OBJ_TRUNC', leaks: ['DEMO_OBJ_TRUNC'], mustKeep: ['T_OBJ_PRE'] },
     { name: 'embedded_mismatch_bracket', input: 'ctx {"access_token": {"k": "DEMO_A"], "raw": "DEMO_B"}, "safe": "S_MISMATCH_OK"}', leaks: ['DEMO_A', 'DEMO_B'], mustKeep: ['S_MISMATCH_OK'] },
     { name: 'equal_indent_num', input: 'ctx {\n  "password":\n  123456,\n  "safe": "S_NUM_OK"\n}', leaks: ['123456'], mustKeep: ['S_NUM_OK'] },
     { name: 'empty_cookie', input: 'Cookie:\nS_EMPTY_OK', leaks: [], mustKeep: ['S_EMPTY_OK'] },
     { name: 'unclosed_outer_quote', input: 'note="Cookie: sid=DEMO_UNCLOSED\nS_UNCLOSED_OK', leaks: ['DEMO_UNCLOSED', 'sid='], mustKeep: ['S_UNCLOSED_OK'] },
+    { name: 'cookie_in_quote_bracket', input: 'note="Cookie: token=[MASKED]; sid=DEMO_B" S_CK_BRK_OK', leaks: ['DEMO_B', 'sid='], mustKeep: ['S_CK_BRK_OK'] },
+    { name: 'cookie_in_quote_nl', input: 'note="Cookie: sid=DEMO_A;\n  session=DEMO_B" S_CK_QNL_OK', leaks: ['DEMO_A', 'DEMO_B', 'sid=', 'session='], mustKeep: ['S_CK_QNL_OK'] },
+    { name: 'cookie_in_quote_unclosed', input: 'note="Cookie: sid=DEMO_A;\n  session=DEMO_B\nS_CK_QUNCL_OK', leaks: ['DEMO_A', 'DEMO_B', 'sid=', 'session='], mustKeep: ['S_CK_QUNCL_OK'] },
+    { name: 'token_in_quote_bracket', input: 'note="token=[MASKED] access_token=DEMO_C" S_INQ_BRK_OK', leaks: ['DEMO_C'], mustKeep: ['S_INQ_BRK_OK'] },
+    { name: 'token_in_quote_unclosed', input: 'note="token=[unclosed" access_token="DEMO_D" S_INQ_UNCL_OK', leaks: ['DEMO_D'], mustKeep: ['S_INQ_UNCL_OK'] },
   ];
+  // Exact R13 regression output assertions
+  assert.equal(cleanRedactedText('note="Cookie: token=[MASKED]; sid=DEMO_B"'), 'note="Cookie: [REDACTED]"');
+  assert.equal(cleanRedactedText('note="Cookie: sid=DEMO_A;\n  session=DEMO_B" S_CK_QNL_OK'), 'note="Cookie: [REDACTED]" S_CK_QNL_OK');
+  assert.equal(cleanRedactedText('note="Cookie: sid=DEMO_A;\n  session=DEMO_B\nS_CK_QUNCL_OK'), 'note="Cookie: [REDACTED]" S_CK_QUNCL_OK');
+  assert.equal(cleanRedactedText('note="token=[MASKED] access_token=DEMO_C" S_INQ_BRK_OK'), 'note="token=[REDACTED] access_token=[REDACTED]" S_INQ_BRK_OK');
+  assert.equal(cleanRedactedText('note="token=[unclosed" access_token="DEMO_D" S_INQ_UNCL_OK'), 'note="token=[REDACTED]" access_token="[REDACTED]" S_INQ_UNCL_OK');
+  assert.equal(cleanRedactedText('ctx {"access_token":\n  ["DEMO_NESTED"], "safe":"S_ARR_OK"}'), 'ctx {"access_token": "[REDACTED]", "safe":"S_ARR_OK"}');
+
   // Standalone negative/boundary checks: non-JSON bracket line, nested whole JSON array, next JSON key
   const nonContainerBracket = cleanRedactedText('token=\n[INFO] safe');
   assert.equal(nonContainerBracket.includes('[INFO]'), true);
@@ -3270,14 +3283,14 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
     }
   }
 
-  // 4) Full multi-exit + storage.set spy verification: 2 batches covering all 8/8 COOKIE_CONTINUATION_CASES (each <= 160 chars)
+  // 4) Full multi-exit + version-exact storage.set spy verification: 2 batches covering all 8/8 COOKIE_CONTINUATION_CASES (each <= 160 chars)
   const r10Sends = [];
   const storageWrites = [];
   const rawBaseStore = makeMemoryStorage();
   const r10Store = {
     get: (k) => rawBaseStore.get(k),
     set: async (k, v) => {
-      storageWrites.push({ key: k, json: JSON.stringify(v) });
+      storageWrites.push({ key: k, value: structuredClone(v), json: JSON.stringify(v) });
       return rawBaseStore.set(k, v);
     },
   };
@@ -3306,26 +3319,52 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
   const r10Base = `http://127.0.0.1:${r10Started.port}`;
   const REC_KEY = 'rotator-policy-recommendation-state';
 
+  const assertVersionedRecWrites = (writes, expectedVersion, mustKeep, leaks, ctx) => {
+    const recWrites = writes.filter((w) => w.key === REC_KEY && w.value?.recommendationVersion === expectedVersion);
+    assert.ok(recWrites.length >= 1, `${ctx} missing storage.set for version ${expectedVersion}`);
+    for (const w of recWrites) {
+      assert.strictEqual(w.value.recommendationVersion, expectedVersion, `${ctx} recommendationVersion mismatch`);
+      const recReason = w.value.recommendation?.reason ?? '';
+      const hist = (w.value.recommendationHistory || []).find((h) => h.version === expectedVersion);
+      assert.ok(hist, `${ctx} missing history entry for version ${expectedVersion}`);
+      for (const keep of mustKeep) {
+        assert.equal(recReason.includes(keep), true, `${ctx} v${expectedVersion} recommendation.reason missing ${keep}`);
+        assert.equal(hist.reason.includes(keep), true, `${ctx} v${expectedVersion} history.reason missing ${keep}`);
+      }
+      for (const needle of leaks) {
+        assert.equal(recReason.includes(needle), false, `${ctx} v${expectedVersion} recommendation.reason leaked ${needle}`);
+        assert.equal(hist.reason.includes(needle), false, `${ctx} v${expectedVersion} history.reason leaked ${needle}`);
+        assert.equal(w.json.includes(needle), false, `${ctx} v${expectedVersion} raw write leaked ${needle}`);
+      }
+    }
+  };
+
   const batches = [COOKIE_CONTINUATION_CASES.slice(0, 4), COOKIE_CONTINUATION_CASES.slice(4, 8)];
   for (let bIdx = 0; bIdx < batches.length; bIdx += 1) {
     const batch = batches[bIdx];
     const batchText = batch.map((c) => `${c.label} ${c.input}`).join('\n');
+    const batchLabels = batch.map((c) => c.label);
+    const cookieLeaks = ['DEMO_A', 'DEMO_B', 'session=', 'sid='];
     const mainTag = `R10B${bIdx}_M`;
     const httpTag = `R10B${bIdx}_H`;
     const mcpTag = `R10B${bIdx}_P`;
     const sendsBefore = r10Sends.length;
     const writesBefore = storageWrites.length;
 
-    await r10Mon.setRecommendation(
+    const mainRes = await r10Mon.setRecommendation(
       { astra: 2 + bIdx, reason: `${mainTag}\n${batchText}`, source: 'manual', notifyMain: true },
       { allowManualOverride: true },
     );
+    const mainWrites = storageWrites.slice(writesBefore);
+    const httpWritesStart = storageWrites.length;
     const httpRec = await (await fetch(`${r10Base}/recommendation`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ astra: 3 + bIdx, reason: `${httpTag}\n${batchText}` }),
     })).json();
+    const httpWrites = storageWrites.slice(httpWritesStart);
     const httpMon = await (await fetch(`${r10Base}/monitor`)).text();
+    const mcpWritesStart = storageWrites.length;
     const mcp = await (await fetch(`${r10Base}/mcp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -3334,15 +3373,18 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
         params: { name: 'rotator_set_recommendation', arguments: { astra: 4 + bIdx, reason: `${mcpTag}\n${batchText}` } },
       }),
     })).json();
+    const mcpWrites = storageWrites.slice(mcpWritesStart);
     const mcpParsed = JSON.parse(mcp.result.content[0].text);
     const recleaned = cleanRedactedText(mcpParsed.recommendation.reason);
     const batchWrites = storageWrites.slice(writesBefore);
-    const batchRecWrites = batchWrites.filter((w) => w.key === REC_KEY);
     const batchSends = r10Sends.slice(sendsBefore);
+
+    assertVersionedRecWrites(mainWrites, mainRes.recommendation.version, [mainTag, ...batchLabels], cookieLeaks, `batch${bIdx}-main`);
+    assertVersionedRecWrites(httpWrites, httpRec.recommendation.version, [httpTag, ...batchLabels], cookieLeaks, `batch${bIdx}-http`);
+    assertVersionedRecWrites(mcpWrites, mcpParsed.recommendation.version, [mcpTag, ...batchLabels], cookieLeaks, `batch${bIdx}-mcp`);
 
     assert.strictEqual(cleanRedactedText(recleaned), recleaned);
     assert.equal(recleaned.includes(']]'), false);
-    assert.ok(batchRecWrites.length >= 3);
     assert.equal(batchSends.some((s) => s.to === 'bot:leader' && s.stdin.includes(mainTag)), true);
     assert.equal(httpRec.recommendation.reason.includes(httpTag), true);
     assert.equal(mcpParsed.recommendation.reason.includes(mcpTag), true);
@@ -3352,16 +3394,14 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
       assert.equal(httpMon.includes(label), true, `batch ${bIdx} HTTP monitor missing ${label}`);
       assert.equal(mcpParsed.recommendation.reason.includes(label), true, `batch ${bIdx} MCP missing ${label}`);
       assert.equal(recleaned.includes(label), true, `batch ${bIdx} recleaned missing ${label}`);
-      assert.equal(r10Mon.snapshot().recommendationHistory.some((h) => h.reason.includes(label)), true, `batch ${bIdx} history missing ${label}`);
-      assert.equal(batchRecWrites.every((w) => w.json.includes(label)), true, `batch ${bIdx} raw storage write missing ${label}`);
     }
     const batchAll = JSON.stringify({ batchSends, httpRec, httpMon, mcpParsed, recleaned, batchWrites, snap: r10Mon.snapshot() });
-    for (const needle of ['DEMO_A', 'DEMO_B', 'session=', 'sid=']) {
+    for (const needle of cookieLeaks) {
       assert.equal(batchAll.includes(needle), false, `batch ${bIdx} leaked needle ${needle}`);
     }
   }
 
-  // 5) Full multi-exit + every storage.set snapshot verification for ALL MULTILINE_STRUCTURED_CASES using dynamic mc.leaks / mc.mustKeep
+  // 5) Full multi-exit + version-exact storage.set verification for ALL MULTILINE_STRUCTURED_CASES
   for (let mIdx = 0; mIdx < MULTILINE_STRUCTURED_CASES.length; mIdx += 1) {
     const mc = MULTILINE_STRUCTURED_CASES[mIdx];
     const sendsBefore = r10Sends.length;
@@ -3371,7 +3411,9 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ astra: 2 + (mIdx % 5), reason: mc.input }),
     })).json();
+    const httpWrites = storageWrites.slice(writesBefore);
     const httpMon = await (await fetch(`${r10Base}/monitor`)).text();
+    const mcpWritesStart = storageWrites.length;
     const mcp = await (await fetch(`${r10Base}/mcp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -3380,25 +3422,27 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
         params: { name: 'rotator_set_recommendation', arguments: { astra: 3 + (mIdx % 5), reason: mc.input } },
       }),
     })).json();
-    await r10Mon.setRecommendation(
+    const mcpWrites = storageWrites.slice(mcpWritesStart);
+    const mainWritesStart = storageWrites.length;
+    const mainRes = await r10Mon.setRecommendation(
       { astra: 1 + (mIdx % 5), reason: mc.input, source: 'manual', notifyMain: true },
       { allowManualOverride: true },
     );
+    const mainWrites = storageWrites.slice(mainWritesStart);
     const mcpParsed = JSON.parse(mcp.result.content[0].text);
     const recleaned = cleanRedactedText(mcpParsed.recommendation.reason);
     const caseWrites = storageWrites.slice(writesBefore);
-    const caseRecWrites = caseWrites.filter((w) => w.key === REC_KEY);
     const caseSends = r10Sends.slice(sendsBefore);
 
+    assertVersionedRecWrites(httpWrites, httpRec.recommendation.version, mc.mustKeep, mc.leaks, `${mc.name}-http`);
+    assertVersionedRecWrites(mcpWrites, mcpParsed.recommendation.version, mc.mustKeep, mc.leaks, `${mc.name}-mcp`);
+    assertVersionedRecWrites(mainWrites, mainRes.recommendation.version, mc.mustKeep, mc.leaks, `${mc.name}-main`);
     assert.strictEqual(cleanRedactedText(recleaned), recleaned, `${mc.name} MCP reclean not idempotent`);
-    assert.ok(caseRecWrites.length >= 3, `${mc.name} expected >=3 recommendation storage writes`);
     for (const keep of mc.mustKeep) {
       assert.equal(caseSends.some((s) => s.to === 'bot:leader' && s.stdin.includes(keep)), true, `${mc.name} stdin missing ${keep}`);
       assert.equal(httpRec.recommendation.reason.includes(keep), true, `${mc.name} HTTP rec missing ${keep}`);
       assert.equal(httpMon.includes(keep), true, `${mc.name} HTTP monitor missing ${keep}`);
       assert.equal(mcpParsed.recommendation.reason.includes(keep), true, `${mc.name} MCP missing ${keep}`);
-      assert.equal(r10Mon.snapshot().recommendationHistory.some((h) => h.reason.includes(keep)), true, `${mc.name} history missing ${keep}`);
-      assert.equal(caseRecWrites.every((w) => w.json.includes(keep)), true, `${mc.name} raw storage write missing ${keep}`);
     }
     const caseAll = JSON.stringify({ caseSends, httpRec, httpMon, mcpParsed, recleaned, caseWrites, snap: r10Mon.snapshot() });
     for (const needle of mc.leaks) {

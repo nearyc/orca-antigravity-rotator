@@ -85,11 +85,16 @@ function findUnescapedQuote(str, quoteChar, startIdx = 1) {
   return -1;
 }
 
-function advanceScanState(line, from, to, state) {
+function advanceScanState(text, from, to, state) {
   for (let i = from; i < to; i += 1) {
-    const ch = line[i];
+    const ch = text[i];
+    if (ch === '\r' || ch === '\n') {
+      state.inDouble = false;
+      state.inSingle = false;
+      continue;
+    }
     if (ch === '\\') {
-      if (i + 1 < to) i += 1;
+      if (i + 1 < to && text[i + 1] !== '\r' && text[i + 1] !== '\n') i += 1;
       continue;
     }
     if (ch === '"') {
@@ -99,9 +104,9 @@ function advanceScanState(line, from, to, state) {
     if (ch === "'") {
       if (state.inDouble) continue;
       const isWordApostrophe = i > 0
-        && i + 1 < line.length
-        && /[A-Za-z]/.test(line[i - 1])
-        && /[A-Za-z]/.test(line[i + 1]);
+        && i + 1 < text.length
+        && /[A-Za-z]/.test(text[i - 1])
+        && /[A-Za-z]/.test(text[i + 1]);
       if (!isWordApostrophe) state.inSingle = !state.inSingle;
       continue;
     }
@@ -126,6 +131,9 @@ function isPairedOuterCookieTerminator(ch, state) {
 
 const COOKIE_QUOTED_MARKER_RE = /^(?:"\[REDACTED\]"|'\[REDACTED\]')/;
 const TRAILING_EMPTY_SENSITIVE_KV_RE = new RegExp(`(?<![A-Za-z0-9_])(["']?${SENSITIVE_KEYS_GROUP}["']?[ \\t]*[:=])$`, 'i');
+const COOKIE_UNFOLD_LINE_RE = /(?<![A-Za-z0-9_])cookie[ \t]*[:=]/i;
+const CONTAINER_CLOSE_LINE_RE = /^[ \t]*[}\])]/;
+const JSON_PROP_KEY_LINE_RE = /^[ \t]*["'][^"'\r\n]+["'][ \t]*:/;
 
 function isCookieStandaloneEnd(rest, endIdx, scanState) {
   const immediate = rest[endIdx] ?? '';
@@ -194,173 +202,6 @@ function consumeCookieValue(rest, scanState) {
   return { endRel, foundOuterClose };
 }
 
-function redactKvLine(line) {
-  if (!line) return line;
-  let out = '';
-  let cursor = 0;
-  const scanState = { inDouble: false, inSingle: false, outerBraces: 0, outerBrackets: 0, outerParens: 0 };
-  KV_PREFIX_RE.lastIndex = 0;
-  while (cursor < line.length) {
-    KV_PREFIX_RE.lastIndex = cursor;
-    const match = KV_PREFIX_RE.exec(line);
-    if (!match) {
-      out += line.slice(cursor);
-      break;
-    }
-    const prefix = match[1];
-    const start = match.index;
-    const keyEnd = start + prefix.length;
-    advanceScanState(line, cursor, keyEnd, scanState);
-    out += line.slice(cursor, keyEnd);
-
-    const rest = line.slice(keyEnd);
-    const isCookie = COOKIE_KEY_PREFIX_RE.test(prefix);
-
-    if (isCookie) {
-      const inQuote = scanState.inDouble || scanState.inSingle;
-      // (a) Empty value or paired outer boundary
-      if (rest === '' || isPairedOuterCookieTerminator(rest[0], scanState)) {
-        cursor = keyEnd;
-        continue;
-      }
-      // (b) Idempotent already-redacted Cookie marker (';' after optional hws is NOT a safe terminator)
-      if (!inQuote) {
-        const quotedMarker = COOKIE_QUOTED_MARKER_RE.exec(rest);
-        if (quotedMarker && isCookieStandaloneEnd(rest, quotedMarker[0].length, scanState)) {
-          out += quotedMarker[0];
-          cursor = keyEnd + quotedMarker[0].length;
-          continue;
-        }
-      } else if (rest.startsWith('[REDACTED]')) {
-        const outerQuote = scanState.inDouble ? '"' : "'";
-        if ((rest[10] ?? '') === outerQuote) {
-          out += '[REDACTED]';
-          cursor = keyEnd + 10;
-          continue;
-        }
-      }
-      // (c) Valid standalone quoted Cookie (e.g. JSON {"cookie": "a=1; b=2", "ok": true}); ';' after optional hws continues to (d)
-      if (!inQuote && (rest[0] === '"' || rest[0] === "'")) {
-        const closeIdx = findUnescapedQuote(rest, rest[0], 1);
-        if (closeIdx > 0 && isCookieStandaloneEnd(rest, closeIdx + 1, scanState)) {
-          out += `${rest[0]}[REDACTED]${rest[0]}`;
-          cursor = keyEnd + closeIdx + 1;
-          continue;
-        }
-      }
-      // (d) Full Cookie consumption tracking local quotes & nested brackets until paired outer boundary or EOL
-      const { endRel, foundOuterClose } = consumeCookieValue(rest, scanState);
-      if (inQuote) {
-        const outerQuote = scanState.inDouble ? '"' : "'";
-        out += foundOuterClose ? '[REDACTED]' : `[REDACTED]${outerQuote}`;
-      } else {
-        out += '"[REDACTED]"';
-      }
-      cursor = keyEnd + endRel;
-      continue;
-    }
-
-    const markerMatch = REDACTED_MARKER_RE.exec(rest);
-    if (markerMatch) {
-      out += markerMatch[0];
-      cursor = keyEnd + markerMatch[0].length;
-      continue;
-    }
-    if (rest === '' || KV_DELIM_SET.has(rest[0])) {
-      cursor = keyEnd;
-      continue;
-    }
-    if (SENSITIVE_ASSIGN_START_RE.test(rest)) {
-      cursor = keyEnd;
-      continue;
-    }
-
-    const first = rest[0];
-    if (first === '"' || first === "'") {
-      const nextCh = rest[1] ?? '';
-      const inOuterQuote = first === '"' ? scanState.inDouble : scanState.inSingle;
-      const isClosingOuterQuote =
-        rest.length === 1 ||
-        (inOuterQuote && (nextCh === '' || /[\s,;<>\]})]/.test(nextCh)));
-      if (isClosingOuterQuote) {
-        out += first;
-        if (first === '"') scanState.inDouble = !scanState.inDouble;
-        else scanState.inSingle = !scanState.inSingle;
-        cursor = keyEnd + 1;
-        continue;
-      }
-      const closeIdx = findUnescapedQuote(rest, first, 1);
-      if (closeIdx > 0) {
-        out += `${first}[REDACTED]${first}`;
-        cursor = keyEnd + closeIdx + 1;
-      } else {
-        out += `${first}[REDACTED]${first}`;
-        cursor = line.length;
-      }
-      continue;
-    }
-
-    const scanOffset = rest.startsWith('[REDACTED]') ? 10 : 0;
-    const stopIdx = rest.slice(scanOffset).search(UNQUOTED_STOP_RE);
-    const endRel = stopIdx === -1 ? rest.length : scanOffset + stopIdx;
-    out += '[REDACTED]';
-    cursor = keyEnd + endRel;
-  }
-  return out;
-}
-
-function redactCrossLineValue(nextLine, { isCookie, keyIndent, keyLineState, isJsonColonKey = false }) {
-  const indentLen = nextLine.match(/^[ \t]*/)[0].length;
-  const indent = nextLine.slice(0, indentLen);
-  const trimmedNext = nextLine.slice(indentLen);
-  if (!trimmedNext) return null;
-
-  const first = trimmedNext[0];
-  // Case A: cross-line quoted value (embedded / truncated JSON; does not require deeper indent)
-  if (first === '"' || first === "'") {
-    const closeIdx = findUnescapedQuote(trimmedNext, first, 1);
-    if (closeIdx > 0 && /^[ \t]*:/.test(trimmedNext.slice(closeIdx + 1))) {
-      return null; // Next JSON property key, not a value for the preceding key
-    }
-    if (isCookie && closeIdx > 0 && !isCookieStandaloneEnd(trimmedNext, closeIdx + 1, keyLineState)) {
-      const { endRel } = consumeCookieValue(trimmedNext, keyLineState);
-      return `${indent}"[REDACTED]"${trimmedNext.slice(endRel)}`;
-    }
-    if (closeIdx > 0) {
-      return `${indent}${first}[REDACTED]${first}${trimmedNext.slice(closeIdx + 1)}`;
-    }
-    return `${indent}${first}[REDACTED]${first}`;
-  }
-
-  // Case B: strictly deeper indented unquoted continuation value (e.g. YAML / folded Cookie header),
-  // plus equal-indent embedded JSON primitives (e.g. "password":\n  123456,)
-  const isEqualIndentJsonPrimitive = isJsonColonKey
-    && indentLen >= keyIndent
-    && /^[A-Za-z0-9._+/=-]+(?=$|[ \t]*[,}\]])/.test(trimmedNext)
-    && !REDACTED_MARKER_RE.test(trimmedNext);
-  if (indentLen <= keyIndent && !isEqualIndentJsonPrimitive) return null;
-  if (first === '}' || first === ']' || first === ')') return null;
-  if (!isCookie) {
-    if (SENSITIVE_ASSIGN_START_RE.test(trimmedNext)) return null;
-    if (REDACTED_MARKER_RE.test(trimmedNext)) return null;
-  } else {
-    const qm = COOKIE_QUOTED_MARKER_RE.exec(trimmedNext);
-    if (qm && isCookieStandaloneEnd(trimmedNext, qm[0].length, keyLineState)) return null;
-  }
-
-  if (isCookie && !isEqualIndentJsonPrimitive) {
-    const { endRel } = consumeCookieValue(trimmedNext, keyLineState);
-    return `${indent}"[REDACTED]"${trimmedNext.slice(endRel)}`;
-  }
-  const stopIdx = trimmedNext.search(UNQUOTED_STOP_RE);
-  const endRel = stopIdx === -1 ? trimmedNext.length : stopIdx;
-  return `${indent}${isCookie ? '"[REDACTED]"' : '[REDACTED]'}${trimmedNext.slice(endRel)}`;
-}
-
-const COOKIE_UNFOLD_LINE_RE = /(?<![A-Za-z0-9_"'])cookie[ \t]*[:=]/i;
-const CONTAINER_CLOSE_LINE_RE = /^[ \t]*[}\])]/;
-const JSON_PROP_KEY_LINE_RE = /^[ \t]*["'][^"'\r\n]+["'][ \t]*:/;
-
 function unfoldCookieContinuations(text) {
   const parts = text.split(/(\r\n|\n|\r)/);
   const out = [];
@@ -412,7 +253,7 @@ function isStructuredContainerStart(text, idx) {
   return false;
 }
 
-function consumeBalancedContainer(text, startIdx) {
+function consumeBalancedContainer(text, startIdx, outerQuote = '') {
   const stack = [];
   let inString = false;
   let quoteChar = '';
@@ -428,6 +269,9 @@ function consumeBalancedContainer(text, startIdx) {
         quoteChar = '';
       }
       continue;
+    }
+    if (outerQuote && ch === outerQuote) {
+      return { endIdx: i, closed: false };
     }
     if (ch === '"' || ch === "'") {
       inString = true;
@@ -452,10 +296,82 @@ function consumeBalancedContainer(text, startIdx) {
   return { endIdx: text.length, closed: false };
 }
 
-function redactContainerKvValues(text) {
-  if (!text || (!text.includes('{') && !text.includes('['))) return text;
+function findLineEnd(text, from) {
+  let i = from;
+  while (i < text.length && text[i] !== '\r' && text[i] !== '\n') i += 1;
+  return i;
+}
+
+function findNextNonEmptyLineStart(text, lineEnd) {
+  let i = lineEnd;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      i += 1;
+      continue;
+    }
+    return i;
+  }
+  return -1;
+}
+
+function resolveCrossLineScalarReplacement(text, valStart, { isCookie, keyIndent, keyLineState, isJsonColonKey }) {
+  const valLineEnd = findLineEnd(text, valStart);
+  const valSlice = text.slice(valStart, valLineEnd);
+  if (!valSlice) return null;
+  const valIndent = getLineIndentAt(text, valStart);
+  const first = valSlice[0];
+
+  // Case A: cross-line quoted value (embedded / truncated JSON; does not require deeper indent)
+  if (first === '"' || first === "'") {
+    const closeIdx = findUnescapedQuote(valSlice, first, 1);
+    if (closeIdx > 0 && /^[ \t]*:/.test(valSlice.slice(closeIdx + 1))) {
+      return null; // Next JSON property key, not a value for the preceding key
+    }
+    if (isCookie && closeIdx > 0 && !isCookieStandaloneEnd(valSlice, closeIdx + 1, keyLineState)) {
+      const { endRel, foundOuterClose } = consumeCookieValue(valSlice, keyLineState);
+      const outerQuote = keyLineState.inDouble ? '"' : (keyLineState.inSingle ? "'" : '');
+      const replacement = outerQuote ? (foundOuterClose ? '[REDACTED]' : `[REDACTED]${outerQuote}`) : '"[REDACTED]"';
+      return { replacement, endIdx: valStart + endRel };
+    }
+    if (closeIdx > 0) {
+      return { replacement: `${first}[REDACTED]${first}`, endIdx: valStart + closeIdx + 1 };
+    }
+    return { replacement: `${first}[REDACTED]${first}`, endIdx: valLineEnd };
+  }
+
+  // Case B: strictly deeper indented unquoted continuation value,
+  // plus equal-indent embedded JSON primitives (e.g. "password":\n  123456,)
+  const isEqualIndentJsonPrimitive = isJsonColonKey
+    && valIndent >= keyIndent
+    && /^[A-Za-z0-9._+/=-]+(?=$|[ \t]*[,}\]])/.test(valSlice)
+    && !REDACTED_MARKER_RE.test(valSlice);
+  if (valIndent <= keyIndent && !isEqualIndentJsonPrimitive) return null;
+  if (first === '}' || first === ']' || first === ')') return null;
+  if (!isCookie) {
+    if (SENSITIVE_ASSIGN_START_RE.test(valSlice)) return null;
+    if (REDACTED_MARKER_RE.test(valSlice)) return null;
+  } else {
+    const qm = COOKIE_QUOTED_MARKER_RE.exec(valSlice);
+    if (qm && isCookieStandaloneEnd(valSlice, qm[0].length, keyLineState)) return null;
+  }
+
+  if (isCookie && !isEqualIndentJsonPrimitive) {
+    const { endRel, foundOuterClose } = consumeCookieValue(valSlice, keyLineState);
+    const outerQuote = keyLineState.inDouble ? '"' : (keyLineState.inSingle ? "'" : '');
+    const replacement = outerQuote ? (foundOuterClose ? '[REDACTED]' : `[REDACTED]${outerQuote}`) : '"[REDACTED]"';
+    return { replacement, endIdx: valStart + endRel };
+  }
+  const stopIdx = valSlice.search(UNQUOTED_STOP_RE);
+  const endRel = stopIdx === -1 ? valSlice.length : stopIdx;
+  return { replacement: isCookie ? '"[REDACTED]"' : '[REDACTED]', endIdx: valStart + endRel };
+}
+
+function redactKvUnified(text) {
+  if (!text) return text;
   let out = '';
   let cursor = 0;
+  const scanState = { inDouble: false, inSingle: false, outerBraces: 0, outerBrackets: 0, outerParens: 0 };
   KV_PREFIX_RE.lastIndex = 0;
   while (cursor < text.length) {
     KV_PREFIX_RE.lastIndex = cursor;
@@ -467,65 +383,183 @@ function redactContainerKvValues(text) {
     const prefix = match[1];
     const start = match.index;
     const keyEnd = start + prefix.length;
-    let valStart = keyEnd;
-    let crossedNewline = false;
-    while (valStart < text.length) {
-      const ch = text[valStart];
-      if (ch === ' ' || ch === '\t') { valStart += 1; continue; }
-      if (ch === '\r' || ch === '\n') { crossedNewline = true; valStart += 1; continue; }
-      break;
-    }
-    const first = text[valStart];
-    if (first !== '{' && first !== '[') {
-      out += text.slice(cursor, keyEnd);
-      cursor = keyEnd;
-      continue;
-    }
-    if (text.startsWith('[REDACTED]', valStart)) {
-      out += text.slice(cursor, keyEnd);
-      cursor = keyEnd;
-      continue;
-    }
-    if (crossedNewline) {
-      const isJsonQuotedKey = /^["']/.test(prefix);
-      const keyIndent = getLineIndentAt(text, start);
-      const valLineIndent = getLineIndentAt(text, valStart);
-      if (!isJsonQuotedKey && valLineIndent <= keyIndent && !isStructuredContainerStart(text, valStart)) {
-        out += text.slice(cursor, keyEnd);
+    advanceScanState(text, cursor, keyEnd, scanState);
+    out += text.slice(cursor, keyEnd);
+
+    const lineEnd = findLineEnd(text, keyEnd);
+    const restOfLine = text.slice(keyEnd, lineEnd);
+    const inQuote = scanState.inDouble || scanState.inSingle;
+    const outerQuote = scanState.inDouble ? '"' : (scanState.inSingle ? "'" : '');
+    const isCookie = COOKIE_KEY_PREFIX_RE.test(prefix);
+    const isJsonQuotedKey = /^["']/.test(prefix);
+    const isJsonColonKey = isJsonQuotedKey && prefix.trimEnd().endsWith(':');
+
+    // Branch 1: Cookie takes highest priority and owns its whole span (never split by inner token=[...]).
+    if (isCookie) {
+      // (1a) Empty line-end Cookie: inspect next non-empty line for cross-line container or scalar value
+      if (restOfLine === '') {
+        const valStart = findNextNonEmptyLineStart(text, lineEnd);
+        if (valStart >= 0) {
+          const keyIndent = getLineIndentAt(text, start);
+          const valLineIndent = getLineIndentAt(text, valStart);
+          if (
+            (text[valStart] === '{' || text[valStart] === '[') &&
+            !text.startsWith('[REDACTED]', valStart) &&
+            (isJsonQuotedKey || valLineIndent > keyIndent || isStructuredContainerStart(text, valStart))
+          ) {
+            const { endIdx } = consumeBalancedContainer(text, valStart, outerQuote);
+            out += text.slice(keyEnd, valStart);
+            out += inQuote ? '[REDACTED]' : '"[REDACTED]"';
+            scanState.inDouble = false;
+            scanState.inSingle = false;
+            cursor = endIdx;
+            continue;
+          }
+          const keyLineState = { ...scanState, inDouble: false, inSingle: false };
+          const cross = resolveCrossLineScalarReplacement(text, valStart, { isCookie: true, keyIndent, keyLineState, isJsonColonKey });
+          if (cross) {
+            out += text.slice(keyEnd, valStart);
+            out += cross.replacement;
+            scanState.inDouble = false;
+            scanState.inSingle = false;
+            cursor = cross.endIdx;
+            continue;
+          }
+        }
         cursor = keyEnd;
         continue;
       }
+      // (1b) Paired outer boundary
+      if (isPairedOuterCookieTerminator(restOfLine[0], scanState)) {
+        cursor = keyEnd;
+        continue;
+      }
+      // (1c) Idempotent already-redacted Cookie marker
+      if (!inQuote) {
+        const qm = COOKIE_QUOTED_MARKER_RE.exec(restOfLine);
+        if (qm && isCookieStandaloneEnd(restOfLine, qm[0].length, scanState)) {
+          out += qm[0];
+          cursor = keyEnd + qm[0].length;
+          continue;
+        }
+      } else if (restOfLine.startsWith('[REDACTED]') && (restOfLine[10] ?? '') === outerQuote) {
+        out += '[REDACTED]';
+        cursor = keyEnd + 10;
+        continue;
+      }
+      // (1d) Same-line JSON quoted-key container value (non-JSON Cookie like `Cookie: [1]; sid=...` falls through to 1f)
+      if (!inQuote && isJsonQuotedKey && (restOfLine[0] === '{' || restOfLine[0] === '[') && !restOfLine.startsWith('[REDACTED]')) {
+        const { endIdx } = consumeBalancedContainer(text, keyEnd, '');
+        out += '"[REDACTED]"';
+        cursor = endIdx;
+        continue;
+      }
+      // (1e) Same-line standalone quoted Cookie; ';' after optional hws falls through to (1f)
+      if (!inQuote && (restOfLine[0] === '"' || restOfLine[0] === "'")) {
+        const closeIdx = findUnescapedQuote(restOfLine, restOfLine[0], 1);
+        if (closeIdx > 0 && isCookieStandaloneEnd(restOfLine, closeIdx + 1, scanState)) {
+          out += `${restOfLine[0]}[REDACTED]${restOfLine[0]}`;
+          cursor = keyEnd + closeIdx + 1;
+          continue;
+        }
+      }
+      // (1f) Default full Cookie consumption without ever injecting quotes inside an outer quote
+      const { endRel, foundOuterClose } = consumeCookieValue(restOfLine, scanState);
+      if (inQuote) {
+        out += foundOuterClose ? '[REDACTED]' : `[REDACTED]${outerQuote}`;
+      } else {
+        out += '"[REDACTED]"';
+      }
+      cursor = keyEnd + endRel;
+      continue;
     }
-    const { endIdx } = consumeBalancedContainer(text, valStart);
-    out += text.slice(cursor, valStart);
-    out += '"[REDACTED]"';
-    cursor = endIdx;
+
+    // Branch 2: Non-Cookie sensitive key
+    // (2a) Already-redacted marker
+    const markerMatch = REDACTED_MARKER_RE.exec(restOfLine);
+    if (markerMatch) {
+      out += markerMatch[0];
+      cursor = keyEnd + markerMatch[0].length;
+      continue;
+    }
+    // (2b) Empty line-end non-Cookie key: inspect next non-empty line for cross-line container or scalar value
+    if (restOfLine === '') {
+      const valStart = findNextNonEmptyLineStart(text, lineEnd);
+      if (valStart >= 0) {
+        const keyIndent = getLineIndentAt(text, start);
+        const valLineIndent = getLineIndentAt(text, valStart);
+        if (
+          (text[valStart] === '{' || text[valStart] === '[') &&
+          !text.startsWith('[REDACTED]', valStart) &&
+          (isJsonQuotedKey || valLineIndent > keyIndent || isStructuredContainerStart(text, valStart))
+        ) {
+          const { endIdx } = consumeBalancedContainer(text, valStart, outerQuote);
+          out += text.slice(keyEnd, valStart);
+          out += inQuote ? '[REDACTED]' : '"[REDACTED]"';
+          scanState.inDouble = false;
+          scanState.inSingle = false;
+          cursor = endIdx;
+          continue;
+        }
+        const keyLineState = { ...scanState, inDouble: false, inSingle: false };
+        const cross = resolveCrossLineScalarReplacement(text, valStart, { isCookie: false, keyIndent, keyLineState, isJsonColonKey });
+        if (cross) {
+          out += text.slice(keyEnd, valStart);
+          out += cross.replacement;
+          scanState.inDouble = false;
+          scanState.inSingle = false;
+          cursor = cross.endIdx;
+          continue;
+        }
+      }
+      cursor = keyEnd;
+      continue;
+    }
+    // (2c) Same-line delimiter or adjacent sensitive assignment yield
+    if (KV_DELIM_SET.has(restOfLine[0]) || SENSITIVE_ASSIGN_START_RE.test(restOfLine)) {
+      cursor = keyEnd;
+      continue;
+    }
+    // (2d) Same-line quoted value (respect outer closing quote)
+    const first = restOfLine[0];
+    if (first === '"' || first === "'") {
+      const nextCh = restOfLine[1] ?? '';
+      const inOuterQuote = first === '"' ? scanState.inDouble : scanState.inSingle;
+      const isClosingOuterQuote =
+        restOfLine.length === 1 ||
+        (inOuterQuote && (nextCh === '' || /[\s,;<>\]})]/.test(nextCh)));
+      if (isClosingOuterQuote) {
+        out += first;
+        if (first === '"') scanState.inDouble = !scanState.inDouble;
+        else scanState.inSingle = !scanState.inSingle;
+        cursor = keyEnd + 1;
+        continue;
+      }
+      const closeIdx = findUnescapedQuote(restOfLine, first, 1);
+      if (closeIdx > 0) {
+        out += `${first}[REDACTED]${first}`;
+        cursor = keyEnd + closeIdx + 1;
+      } else {
+        out += `${first}[REDACTED]${first}`;
+        cursor = lineEnd;
+      }
+      continue;
+    }
+    // (2e) Same-line container value (never inject quotes inside an outer quote)
+    if ((first === '{' || first === '[') && !restOfLine.startsWith('[REDACTED]')) {
+      const { endIdx } = consumeBalancedContainer(text, keyEnd, outerQuote);
+      out += inQuote ? '[REDACTED]' : '"[REDACTED]"';
+      cursor = endIdx;
+      continue;
+    }
+    // (2f) Same-line unquoted scalar value
+    const scanOffset = restOfLine.startsWith('[REDACTED]') ? 10 : 0;
+    const stopIdx = restOfLine.slice(scanOffset).search(UNQUOTED_STOP_RE);
+    const endRel = stopIdx === -1 ? restOfLine.length : scanOffset + stopIdx;
+    out += '[REDACTED]';
+    cursor = keyEnd + endRel;
   }
   return out;
-}
-
-function redactKvSecrets(text) {
-  const parts = text.split(/(\r\n|\n|\r)/);
-  for (let i = 0; i < parts.length; i += 2) {
-    parts[i] = redactKvLine(parts[i]);
-    const trimmedEnd = parts[i].trimEnd();
-    const trailingMatch = TRAILING_EMPTY_SENSITIVE_KV_RE.exec(trimmedEnd);
-    if (!trailingMatch) continue;
-
-    let nextIdx = i + 2;
-    while (nextIdx < parts.length && !parts[nextIdx].trim()) nextIdx += 2;
-    if (nextIdx >= parts.length) continue;
-
-    const isCookie = COOKIE_KEY_PREFIX_RE.test(trailingMatch[1]);
-    const isJsonColonKey = /^["']/.test(trailingMatch[1]) && trimmedEnd.endsWith(':');
-    const keyIndent = parts[i].match(/^[ \t]*/)[0].length;
-    const keyLineState = { inDouble: false, inSingle: false, outerBraces: 0, outerBrackets: 0, outerParens: 0 };
-    advanceScanState(parts[i], 0, parts[i].length, keyLineState);
-
-    const updatedNext = redactCrossLineValue(parts[nextIdx], { isCookie, keyIndent, keyLineState, isJsonColonKey });
-    if (updatedNext !== null) parts[nextIdx] = updatedNext;
-  }
-  return parts.join('');
 }
 
 function hasSensitiveContainerValue(value, depth = 0) {
@@ -574,7 +608,7 @@ export function redactSensitiveText(value, { jsonDepth = 0 } = {}) {
           if (redactedJson !== origJson) return redactedJson;
         }
       } catch {
-        // Not valid JSON; fall through to inline/cross-line scanners.
+        // Not valid JSON; fall through to unified single-pass scanner.
       }
     }
   }
@@ -594,12 +628,10 @@ export function redactSensitiveText(value, { jsonDepth = 0 } = {}) {
     .replace(SLACK_TOKEN_RE, '[REDACTED]')
     .replace(BEARER_RE, '$1 [REDACTED]');
 
-  // Stage 2: unfold contiguous deeper-indented non-JSON Cookie continuations
+  // Stage 2: unfold contiguous deeper-indented Cookie continuations
   text = unfoldCookieContinuations(text);
-  // Stage 3: consume balanced/truncated embedded sensitive JSON containers (arrays/objects)
-  text = redactContainerKvValues(text);
-  // Stage 4: inline & cross-line scalar KV redaction
-  return redactKvSecrets(text);
+  // Stage 3: single-pass left-to-right unified Cookie/container/KV scanner
+  return redactKvUnified(text);
 }
 
 export function redactValue(value, depth = 0, maxDepth = 24) {
