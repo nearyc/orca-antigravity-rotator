@@ -2333,9 +2333,12 @@
     const daysText = formatDaysLeft(usage.estimatedDaysLeft);
     remSub.textContent = [`5h 可用 ${rem5}`, daysText].filter(Boolean).join(' · ');
 
-    if (usage.available) {
+    if (usage.available === true) {
       usedMain.textContent = formatTokensCn(usage.todayTotalTokens);
       usedMain.title = [
+        usage.stale === true
+          ? (usage.staleReason ? `旧缓存回退（${usage.staleReason}，非最新实时读数）` : '旧缓存回退（非最新实时读数）')
+          : '',
         Number.isFinite(usage.todayRequests) ? `今日请求 ${usage.todayRequests} 次` : '',
         Number.isFinite(usage.todayFailures) ? `失败 ${usage.todayFailures} 次` : '',
         Number.isFinite(usage.avgDailyTokens) ? `日均 ${formatTokensCn(usage.avgDailyTokens)}` : '',
@@ -2344,12 +2347,27 @@
       if (Number.isFinite(usage.todayOauthTokens)) parts.push(`池 ${formatTokensCn(usage.todayOauthTokens)}`);
       if (Number.isFinite(usage.todayApiKeyTokens)) parts.push(`API ${formatTokensCn(usage.todayApiKeyTokens)}`);
       if (Number.isFinite(usage.weekTotalTokens)) parts.push(`7日 ${formatTokensCn(usage.weekTotalTokens)}`);
-      const subText = parts.join(' · ') || 'Cockpit 只读统计';
-      usedSub.textContent = usage.partial === true ? `${subText} · 部分缓存未读` : subText;
+      const subParts = [parts.join(' · ') || 'Cockpit 只读统计'];
+      if (usage.partial === true) subParts.push('部分缓存未读');
+      if (usage.stale === true) subParts.push('缓存偏旧');
+      usedSub.textContent = subParts.join(' · ');
+      usedSub.title = usage.stale === true
+        ? (usage.staleReason ? `旧缓存回退（${usage.staleReason}，非最新实时读数）` : '旧缓存回退（非最新实时读数）')
+        : '';
     } else {
       usedMain.textContent = '—';
-      usedMain.title = '';
-      usedSub.textContent = '仅 Cockpit 可统计';
+      if (usage.stale === true) {
+        const staleTip = usage.staleReason
+          ? `旧用量缓存已失效（${usage.staleReason}），请等待或点击刷新`
+          : '旧用量缓存已跨日失效，请等待或点击刷新';
+        usedMain.title = staleTip;
+        usedSub.textContent = '缓存已跨日过期，等待刷新';
+        usedSub.title = staleTip;
+      } else {
+        usedMain.title = '';
+        usedSub.textContent = '仅 Cockpit 可统计';
+        usedSub.title = '';
+      }
     }
 
     renderMonitorIntelStrip(intelEl, pool.resetIntel, now, 'codex');
@@ -2422,7 +2440,7 @@
       daysText,
     ].filter(Boolean).join(' · ');
 
-    if (usage.available) {
+    if (usage.available === true) {
       const mult = Number.isFinite(cap.heliumMultiplier) && cap.heliumMultiplier > 0 ? cap.heliumMultiplier : 2;
       const todayNeonEq = Number.isFinite(usage.todayNeonEquivalentTokens)
         ? usage.todayNeonEquivalentTokens
@@ -2443,6 +2461,9 @@
         usedMain.textContent = formatTokensCn(usage.todayTotalTokens);
       }
       usedMain.title = [
+        usage.stale === true
+          ? (usage.staleReason ? `旧缓存回退（${usage.staleReason}，非最新实时读数）` : '旧缓存回退（非最新实时读数）')
+          : '',
         Number.isFinite(todayNeonEq) ? `今日折合 ${formatTokensCn(todayNeonEq)} Neon（按 Helium ${multText}×）` : '',
         Number.isFinite(weekNeonEq) ? `7日折合 ${formatTokensCn(weekNeonEq)} Neon` : '',
         Number.isFinite(usage.todayOtherTokens) && usage.todayOtherTokens > 0 ? `其他 ${formatTokensCn(usage.todayOtherTokens)}` : '',
@@ -2455,12 +2476,27 @@
         const weekSuffix = Number.isFinite(weekNeonEq) && weekNeonEq > 0 ? `（≈${formatTokensCn(weekNeonEq)} Neon）` : '';
         parts.push(`7日 ${formatTokensCn(usage.weekTotalTokens)}${weekSuffix}`);
       }
-      const subText = parts.join(' · ') || 'Cockpit 只读统计';
-      usedSub.textContent = usage.partial === true ? `${subText} · 部分缓存未读` : subText;
+      const subParts = [parts.join(' · ') || 'Cockpit 只读统计'];
+      if (usage.partial === true) subParts.push('部分缓存未读');
+      if (usage.stale === true) subParts.push('缓存偏旧');
+      usedSub.textContent = subParts.join(' · ');
+      usedSub.title = usage.stale === true
+        ? (usage.staleReason ? `旧缓存回退（${usage.staleReason}，非最新实时读数）` : '旧缓存回退（非最新实时读数）')
+        : '';
     } else {
       usedMain.replaceChildren('—');
-      usedMain.title = '';
-      usedSub.textContent = '仅 Cockpit 可统计';
+      if (usage.stale === true) {
+        const staleTip = usage.staleReason
+          ? `旧用量缓存已失效（${usage.staleReason}），请等待或点击刷新`
+          : '旧用量缓存已跨日失效，请等待或点击刷新';
+        usedMain.title = staleTip;
+        usedSub.textContent = '缓存已跨日过期，等待刷新';
+        usedSub.title = staleTip;
+      } else {
+        usedMain.title = '';
+        usedSub.textContent = '仅 Cockpit 可统计';
+        usedSub.title = '';
+      }
     }
 
     renderMonitorIntelStrip(intelEl, pool.resetIntel, now, 'antigravity');
@@ -2497,11 +2533,11 @@
     const seen = new Set();
     const opts = [];
     if (isAux) {
-      const emptyOpt = node('option', '不绑定 / 解绑');
+      const emptyOpt = node('option', '不绑定 / 解绑（停发）');
       emptyOpt.value = '';
       opts.push(emptyOpt);
       seen.add('');
-      const newOpt = node('option', '每次新建独立会话 (new)');
+      const newOpt = node('option', '每次新建独立会话（new）');
       newOpt.value = 'new';
       opts.push(newOpt);
       seen.add('new');
@@ -2526,9 +2562,7 @@
       opt.value = chat.id;
       opts.push(opt);
     }
-    const targetVal = isAux
-      ? (preferredChatId === undefined || preferredChatId === null ? 'new' : String(preferredChatId))
-      : (preferredChatId == null ? '' : String(preferredChatId));
+    const targetVal = preferredChatId == null ? '' : String(preferredChatId);
     if (targetVal && !seen.has(targetVal)) {
       const opt = node('option', `${targetVal} (当前配置)`);
       opt.value = targetVal;
@@ -2543,7 +2577,7 @@
     const curMainBot = policyConfigDirty ? $('policy-main-bot').value : (cfg.mainBotName ?? '');
     const curMainChat = policyConfigDirty ? $('policy-main-chat').value : (cfg.mainChatId ?? '');
     const curAuxBot = policyConfigDirty ? $('policy-aux-bot').value : (cfg.auxBotName ?? '');
-    const curAuxChat = policyConfigDirty ? $('policy-aux-chat').value : (cfg.auxChatId ?? 'new');
+    const curAuxChat = policyConfigDirty ? $('policy-aux-chat').value : (cfg.auxChatId ?? '');
     populatePolicyBotSelect($('policy-main-bot'), curMainBot);
     populatePolicyChatSelect($('policy-main-chat'), $('policy-main-bot').value, curMainChat, false);
     populatePolicyBotSelect($('policy-aux-bot'), curAuxBot);
@@ -2612,6 +2646,7 @@
   function updatePolicyTestPushState(state = policyState, blocked = policyBusy || !host) {
     const testPushBtn = $('policy-test-push');
     const hintEl = $('policy-test-push-hint');
+    const wakeAuxBtn = $('policy-wake-aux');
     const cfg = state?.config || {};
     testPushBtn.disabled = blocked || !state || policyConfigDirty;
     testPushBtn.textContent = policyPending === 'policy.testMainPush' ? '发送中…' : '发测试 3 行卡';
@@ -2623,6 +2658,19 @@
       testPushBtn.title = '尚未绑定主会话 Bot';
     }
     if (hintEl) hintEl.hidden = !policyConfigDirty;
+    if (wakeAuxBtn) {
+      wakeAuxBtn.disabled = blocked || !state || policyConfigDirty;
+      wakeAuxBtn.textContent = policyPending === 'policy.wakeAuxNow' ? '唤醒中…' : '派辅会话研判';
+      if (policyConfigDirty) {
+        wakeAuxBtn.title = '有未保存的会话修改，请先保存配置后再派辅会话';
+      } else if (cfg.auxBotName && cfg.auxChatId) {
+        wakeAuxBtn.title = `将派发至 ${cfg.auxBotName}（${cfg.auxChatId === 'new' ? '每次新建独立会话' : cfg.auxChatId}）`;
+      } else if (cfg.auxBotName) {
+        wakeAuxBtn.title = '辅会话目标会话未绑定（已选停发）';
+      } else {
+        wakeAuxBtn.title = '尚未绑定辅会话 Bot';
+      }
+    }
   }
 
   function markPolicyConfigDirty() {
@@ -2787,8 +2835,6 @@
     $('policy-refresh-all').textContent = policyPending === 'policy.refreshAll' ? '刷新中…' : '刷新';
     $('policy-refresh-intel').disabled = blocked || !state || Boolean(state.intel?.fetching);
     $('policy-refresh-intel').textContent = (policyPending === 'policy.refreshIntel' || state?.intel?.fetching) ? '刷新中…' : '刷新情报';
-    $('policy-wake-aux').disabled = blocked || !state;
-    $('policy-wake-aux').textContent = policyPending === 'policy.wakeAuxNow' ? '唤醒中…' : '派辅会话研判';
     $('policy-refresh-sessions').disabled = blocked || policySessionsLoading;
     updatePolicyTestPushState(state, blocked);
     $('policy-save-config').disabled = blocked || !state;
@@ -3025,7 +3071,7 @@
       populatePolicyBotSelect($('policy-main-bot'), cfg.mainBotName || '');
       populatePolicyChatSelect($('policy-main-chat'), $('policy-main-bot').value, cfg.mainChatId ?? '', false);
       populatePolicyBotSelect($('policy-aux-bot'), cfg.auxBotName || '');
-      populatePolicyChatSelect($('policy-aux-chat'), $('policy-aux-bot').value, cfg.auxChatId ?? 'new', true);
+      populatePolicyChatSelect($('policy-aux-chat'), $('policy-aux-bot').value, cfg.auxChatId ?? '', true);
     }
 
     // Logs
@@ -3131,7 +3177,8 @@
         const errText = formatPolicyErrors(res?.errors) || res?.error || res?.reason || '未知错误';
         showPolicyMessage(`部分刷新失败：${errText}`, true);
       } else if (res?.success === false) {
-        showPolicyMessage(res.error || res.reason || formatPolicyErrors(res?.errors) || '操作未完成。', true);
+        const fallbackMsg = method === 'policy.setConfig' ? '保存配置失败' : '操作未完成。';
+        showPolicyMessage(res.error || res.reason || formatPolicyErrors(res?.errors) || fallbackMsg, true);
       } else if (method === 'policy.refreshIntel' && hasRefreshErrors) {
         showPolicyMessage(`部分刷新失败：${formatPolicyErrors(res.errors)}`, true);
       } else if (res?.message) {
@@ -3139,7 +3186,7 @@
       } else if (successMsg) {
         showPolicyMessage(successMsg);
       }
-      if (method === 'policy.setConfig' && res?.success !== false) {
+      if (method === 'policy.setConfig' && res?.success === true) {
         if (clearFlag === 'quota') policyQuotaDirty = false;
         else if (clearFlag === 'routing') policyConfigDirty = false;
       }
@@ -4766,6 +4813,10 @@
     void policyAction('policy.refreshIntel', undefined, '已刷新三源重置情报。', { timeoutMs: 60_000 });
   });
   $('policy-wake-aux').addEventListener('click', () => {
+    if (policyConfigDirty) {
+      showPolicyMessage('有未保存的会话修改，请先保存配置后再派辅会话。', true);
+      return;
+    }
     void policyAction('policy.wakeAuxNow', undefined, '已派辅会话执行情报研判。', { timeoutMs: 60_000 });
   });
   for (const [btnId, filter] of [
@@ -4877,8 +4928,7 @@
   });
   $('policy-aux-bot').addEventListener('change', () => {
     markPolicyConfigDirty();
-    const nextBot = $('policy-aux-bot').value;
-    populatePolicyChatSelect($('policy-aux-chat'), nextBot, nextBot ? 'new' : '', true);
+    populatePolicyChatSelect($('policy-aux-chat'), $('policy-aux-bot').value, '', true);
   });
   for (const id of [
     'policy-cfg-enabled', 'policy-cfg-push-enabled', 'policy-cfg-aux-auto',
