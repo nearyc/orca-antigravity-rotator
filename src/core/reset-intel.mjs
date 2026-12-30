@@ -79,45 +79,46 @@ const FUTURE_COMMIT_KINDS = new Set(['reset', 'promise', 'announcement', 'note',
 const FUTURE_COMMIT_SOURCES = new Set(['codex-reset-cn', 'geminireset']);
 
 export const COOLDOWN_KEYWORD_RE = /last one for a bit|one final push|no more resets|最后一次|短期内最后/i;
-const CLAUSE_SPLIT_RE = /[，,。；;！!\n\r]+/;
+const CLAUSE_SPLIT_RE = /[\r\n，,。；;！!？?·|]+/;
 const CONJUNCTION_SPLIT_RE = /(?=\s*(?:但是|不过|然而|同时|但|\bbut\b|\bhowever\b))/i;
-const NEGATED_RESET_CLAUSE_RE = /不会再?(?:有|进行|安排|提供|出现)?(?:额度)?(?:重置|reset)|不再(?:有|进行|安排|提供)?(?:额度)?(?:重置|reset)|没有(?:新|更多|下轮|下次|额外)?(?:的)?(?:额度)?(?:重置|reset)|无(?:新|后续|下轮|下次)?(?:重置|reset)(?:预告|计划|安排)|暂无(?:新|后续|下轮|下次)?(?:重置|reset)(?:预告|计划|安排)?|不会重置|别指望.*重置|no more resets|won['’]t reset|will not reset|no (?:further|additional|more|new) resets?|not resetting|unlikely to reset/i;
-const COMPLETED_CLAUSE_RE = /(?:已完成|已结束|已恢复|已兑现|已完毕|重置完毕|恢复完毕|恢复完成|已经完成|已经重置|completed|has been reset|already reset|finished resetting|is done|wrapped up|all set)/i;
-const POSITIVE_FUTURE_RESET_CLAUSE_RE = new RegExp([
-  '(?:今晚|明晚|明天|明日|午夜|稍后|接下来|下轮|下一轮|晚些时候|预计|将于|将在|会在|会于|再次|还会|将再次|即将).{0,18}(?:重置|还有一次|再来一次|再给一次|再来一波|reset)',
-  '(?:重置|reset).{0,12}(?:今晚|明晚|明天|明日|午夜|预告|即将|将在|将于|会在|还会|还有一次|再来一次|下一轮|下轮|tonight|tomorrow|midnight|upcoming|scheduled|in\\s+\\d+\\s*(?:h|hr|hrs|hour|hours|min|mins|minute|minutes|d|day|days))',
-  '(?:预告|确认).{0,16}(?:还有一次|再来一次|再次重置|再重置|会重置|将重置|重置|reset)',
-  '(?:下一轮|下轮|即将|预计)重置',
-  '重置预告',
-  '\\b(?:will|going\\s+to|gonna|plan(?:s|ning)?\\s+to|expect(?:ed)?\\s+to|scheduled\\s+to|set\\s+to)\\s+(?:reset|do\\s+another\\s+reset|give\\s+another\\s+reset)\\b',
-  '\\b(?:another|next|upcoming|scheduled)\\s+(?:usage\\s+|quota\\s+|rate[-\\s]?limit\\s+)?reset\\b',
-  '\\bresetting\\s+(?:soon|tonight|tomorrow|later\\s+today|in\\s+\\d+)\\b',
-  '\\breset\\s+(?:is\\s+)?(?:coming|tonight|tomorrow|later\\s+today|scheduled|upcoming|in\\s+\\d+)\\b',
-  '\\b(?:tonight|tomorrow|later\\s+today)[\'’]?s?\\s+reset\\b',
-  '\\b(?:one\\s+more|more)\\s+resets?\\b',
-].join('|'), 'i');
+const NEGATED_RESET_CLAUSE_RE = /不会|不再|没有|无新|暂不|不打算|停止|别指望|no\s+(?:more|further|additional|new)|won['’]?t|will\s+not|not\s+reset(?:ting)?|unlikely\s+to\s+reset/i;
+const COMPLETED_CLAUSE_RE = /已完成|已重置|已恢复|已生效|已结束|已兑现|已完毕|重置完毕|恢复完毕|恢复完成|已经完成|已经重置|刚刚重置|already\s+reset|has\s+been\s+reset|completed|finished\s+resetting|is\s+done|wrapped\s+up|all\s+set/i;
+const FUTURE_WORD_RE = /明天|明晚|明日|今晚|明早|次日|午夜|下轮|下一轮|还会|将再次|即将重置|将重置|预计重置|预告|\btomorrow\b|\btonight\b|\bmidnight\b|\bnext\s+reset\b|\bwill\s+(?:be\s+)?reset\b|\breset\s+again\b|\banother\s+reset\b|\breset(?:ting)?\s+(?:again|soon|tonight|tomorrow|later\s+today)\b|\bin\s+\d+\s*(?:h|hr|hrs|hour|hours|min|mins|minute|minutes|d|day|days)\b|\b(?:one\s+more|more)\s+resets?\b|\d+\s*(?:小时|分钟|天)后/i;
+const RESET_WORD_RE = /重置|恢复|再来一次|还有一次|再给一次|再来一波|\breset(?:s|ting)?\b|\brefresh(?:es|ed|ing)?\b/i;
 
-function splitPromiseClauses(text) {
+function splitPromiseClauses(input) {
+  const parts = Array.isArray(input) ? input : [input];
   const out = [];
-  for (const part of String(text ?? '').split(CLAUSE_SPLIT_RE)) {
-    for (const sub of part.split(CONJUNCTION_SPLIT_RE)) {
-      const trimmed = sub.trim();
-      if (trimmed) out.push(trimmed);
+  for (const item of parts) {
+    if (typeof item !== 'string' || !item.trim()) continue;
+    for (const part of item.split(CLAUSE_SPLIT_RE)) {
+      for (const sub of part.split(CONJUNCTION_SPLIT_RE)) {
+        const trimmed = sub.trim();
+        if (trimmed) out.push(trimmed);
+      }
     }
   }
   return out;
+}
+
+function collectEventClauses(event) {
+  if (Array.isArray(event?.rawClauses) && event.rawClauses.length > 0) {
+    return splitPromiseClauses(event.rawClauses);
+  }
+  const fields = [event?.rawText, event?.title, event?.note, event?.quote, event?.summary]
+    .filter((part) => typeof part === 'string' && part.trim());
+  return splitPromiseClauses(fields);
 }
 
 function isPositiveFutureResetClause(clause) {
   if (!clause) return false;
   if (NEGATED_RESET_CLAUSE_RE.test(clause)) return false;
   if (COMPLETED_CLAUSE_RE.test(clause)) return false;
-  return POSITIVE_FUTURE_RESET_CLAUSE_RE.test(clause);
+  return FUTURE_WORD_RE.test(clause) && RESET_WORD_RE.test(clause);
 }
 
-function hasPositiveFutureResetPromise(text) {
-  if (!text) return false;
-  return splitPromiseClauses(text).some((clause) => isPositiveFutureResetClause(clause));
+function isSprintLikeAuxVerdict(level, mode) {
+  return (level === 'L3' || level === 'L2') && (mode === 'sprint' || mode === 'soft_sprint');
 }
 
 function makeBeijingTimestamp(year, month, day, hour, minute = 0) {
@@ -162,12 +163,14 @@ function parseClockAfterPhrase(tail) {
 }
 
 function parseRelativeClauseTarget(clause, publishedAt, y, mo, d, cap) {
-  const relDayRe = /(明晚|明天晚上|明天晚间|tomorrow\s+(?:evening|night)|明天|明日|tomorrow|今晚|tonight|午夜|midnight)/gi;
+  const relDayRe = /(明晚|明天晚上|明天晚间|tomorrow\s+(?:evening|night)|明早|明天早上|tomorrow\s+morning|次日|明天|明日|tomorrow|今晚|tonight|午夜|midnight)/gi;
   let match;
+  let fallbackTarget = null;
   while ((match = relDayRe.exec(clause)) !== null) {
     const phrase = match[1].toLowerCase();
     const isTomorrowNight = phrase === '明晚' || phrase === '明天晚上' || phrase === '明天晚间' || /tomorrow\s+(?:evening|night)/.test(phrase);
-    const isTomorrow = isTomorrowNight || phrase === '明天' || phrase === '明日' || phrase === 'tomorrow';
+    const isTomorrowMorning = phrase === '明早' || phrase === '明天早上' || /tomorrow\s+morning/.test(phrase);
+    const isTomorrow = isTomorrowNight || isTomorrowMorning || phrase === '次日' || phrase === '明天' || phrase === '明日' || phrase === 'tomorrow';
     const isTonight = phrase === '今晚' || phrase === 'tonight';
     const isMidnight = phrase === '午夜' || phrase === 'midnight';
     const dayOffset = isTomorrow ? 1 : 0;
@@ -175,54 +178,79 @@ function parseRelativeClauseTarget(clause, publishedAt, y, mo, d, cap) {
     const parsedClock = parseClockAfterPhrase(tail);
     if (isMidnight) {
       const minute = parsedClock ? parsedClock.minute : 0;
-      return cap(makeBeijingTimestamp(y, mo, d + 1, 0, minute));
+      return { ts: cap(makeBeijingTimestamp(y, mo, d + 1, 0, minute)), hasExplicitClock: true };
     }
     if (parsedClock) {
       let hour = parsedClock.hour;
       const minute = parsedClock.minute;
       // "今晚 12 点" / "明晚 12 点" / "午夜 12 点" -> next day 00:00 (+08:00), never 12:00 noon.
       if (parsedClock.nextDayMidnight || ((isTonight || isTomorrowNight) && hour === 12 && !parsedClock.isNoon && parsedClock.period !== 'pm')) {
-        return cap(makeBeijingTimestamp(y, mo, d + dayOffset + 1, 0, minute));
+        return { ts: cap(makeBeijingTimestamp(y, mo, d + dayOffset + 1, 0, minute)), hasExplicitClock: true };
       }
       if ((isTonight || isTomorrowNight) && hour >= 1 && hour < 12 && !/^(凌晨|早上|上午|morning|am)$/.test(parsedClock.period)) {
         hour += 12;
       }
-      return cap(makeBeijingTimestamp(y, mo, d + dayOffset, hour, minute));
+      return { ts: cap(makeBeijingTimestamp(y, mo, d + dayOffset, hour, minute)), hasExplicitClock: true };
     }
-    if (isTomorrowNight) {
-      return cap(makeBeijingTimestamp(y, mo, d + 1, 20, 0));
-    }
-    if (isTomorrow) {
-      return cap(makeBeijingTimestamp(y, mo, d + 1, 10, 0));
-    }
-    if (isTonight) {
-      const defaultTonight = makeBeijingTimestamp(y, mo, d, 22, 0);
-      return cap(defaultTonight > publishedAt ? defaultTonight : makeBeijingTimestamp(y, mo, d + 1, 0, 0));
+    if (!fallbackTarget) {
+      if (isTomorrowNight) fallbackTarget = { ts: cap(makeBeijingTimestamp(y, mo, d + 1, 20, 0)), hasExplicitClock: false };
+      else if (isTomorrowMorning) fallbackTarget = { ts: cap(makeBeijingTimestamp(y, mo, d + 1, 8, 0)), hasExplicitClock: false };
+      else if (isTomorrow) fallbackTarget = { ts: cap(makeBeijingTimestamp(y, mo, d + 1, 10, 0)), hasExplicitClock: false };
+      else if (isTonight) {
+        const defaultTonight = makeBeijingTimestamp(y, mo, d, 22, 0);
+        fallbackTarget = {
+          ts: cap(defaultTonight > publishedAt ? defaultTonight : makeBeijingTimestamp(y, mo, d + 1, 0, 0)),
+          hasExplicitClock: false,
+        };
+      }
     }
   }
+  if (fallbackTarget) return fallbackTarget;
 
   const inHours = clause.match(/\bin\s+(\d{1,2})\s*(?:h|hr|hrs|hour|hours)\b|(\d{1,2})\s*小时后/i);
   if (inHours) {
     const h = Number(inHours[1] || inHours[2]);
-    if (Number.isFinite(h) && h > 0) return cap(publishedAt + h * HOUR_MS);
+    if (Number.isFinite(h) && h > 0) return { ts: cap(publishedAt + h * HOUR_MS), hasExplicitClock: true };
   }
   const inMins = clause.match(/\bin\s+(\d{1,3})\s*(?:min|mins|minute|minutes)\b|(\d{1,3})\s*分钟后/i);
   if (inMins) {
     const min = Number(inMins[1] || inMins[2]);
-    if (Number.isFinite(min) && min > 0) return cap(publishedAt + min * MINUTE_MS);
+    if (Number.isFinite(min) && min > 0) return { ts: cap(publishedAt + min * MINUTE_MS), hasExplicitClock: true };
   }
   const inDays = clause.match(/\bin\s+(\d)\s*(?:d|day|days)\b|(\d)\s*天后/i);
   if (inDays) {
     const days = Number(inDays[1] || inDays[2]);
-    if (Number.isFinite(days) && days > 0) return cap(publishedAt + days * 24 * HOUR_MS);
+    if (Number.isFinite(days) && days > 0) return { ts: cap(publishedAt + days * 24 * HOUR_MS), hasExplicitClock: true };
   }
   return null;
+}
+
+function resolveTargetFromPositiveClauses(positiveClauses, publishedAt) {
+  if (!Number.isFinite(publishedAt) || !Array.isArray(positiveClauses) || positiveClauses.length === 0) {
+    return null;
+  }
+  const bj = new Date(publishedAt + BEIJING_OFFSET_MS);
+  const y = bj.getUTCFullYear();
+  const mo = bj.getUTCMonth();
+  const d = bj.getUTCDate();
+  const cap = (ts) => Math.min(ts, publishedAt + FUTURE_RESET_MAX_HORIZON_MS);
+
+  let firstDefaultFuture = null;
+  let firstParsed = null;
+  for (const clause of positiveClauses) {
+    const parsed = parseRelativeClauseTarget(clause, publishedAt, y, mo, d, cap);
+    if (!parsed || !Number.isFinite(parsed.ts)) continue;
+    if (parsed.ts > publishedAt && parsed.hasExplicitClock) return parsed.ts;
+    if (parsed.ts > publishedAt && firstDefaultFuture === null) firstDefaultFuture = parsed.ts;
+    if (firstParsed === null) firstParsed = parsed.ts;
+  }
+  return firstDefaultFuture ?? firstParsed;
 }
 
 /**
  * Deterministically resolve the target timestamp of a promised future reset.
  * Priority: explicit future effectiveAt (> publishedAt) / windowEndAt -> clause-filtered
- * positive future-reset Beijing-time inference (<= 72h).
+ * positive future-reset Beijing-time inference (explicit clock preferred, <= 72h).
  * Past effectiveAt (<= publishedAt) without windowEndAt NEVER short-circuits body parsing.
  */
 export function resolveScheduledResetAt(event, context = {}) {
@@ -236,43 +264,26 @@ export function resolveScheduledResetAt(event, context = {}) {
     ? context.windowEndAt
     : parseTimestamp(event?.windowEndAt);
 
-  if (Number.isFinite(effectiveAt) && Number.isFinite(publishedAt) && effectiveAt > publishedAt) {
+  if (Number.isFinite(effectiveAt) && (!Number.isFinite(publishedAt) || effectiveAt > publishedAt)) {
     return effectiveAt;
   }
   if (Number.isFinite(windowEndAt) && (!Number.isFinite(publishedAt) || windowEndAt > publishedAt)) {
     return windowEndAt;
   }
   if (!Number.isFinite(publishedAt)) {
-    if (Number.isFinite(effectiveAt)) return effectiveAt;
-    if (Number.isFinite(windowEndAt)) return windowEndAt;
     return null;
   }
 
-  const text = typeof context.text === 'string' && context.text.trim()
-    ? context.text
-    : [event?.rawText, event?.title, event?.note, event?.quote, event?.summary]
-        .filter((part) => typeof part === 'string' && part.trim())
-        .join(' ');
-  const bj = new Date(publishedAt + BEIJING_OFFSET_MS);
-  const y = bj.getUTCFullYear();
-  const mo = bj.getUTCMonth();
-  const d = bj.getUTCDate();
-  const cap = (ts) => Math.min(ts, publishedAt + FUTURE_RESET_MAX_HORIZON_MS);
+  const clauses = Array.isArray(context.clauses)
+    ? context.clauses
+    : (typeof context.text === 'string' && context.text.trim()
+      ? splitPromiseClauses(context.text)
+      : collectEventClauses(event));
+  const positiveClauses = clauses.filter((clause) => isPositiveFutureResetClause(clause));
+  const fromClauses = resolveTargetFromPositiveClauses(positiveClauses, publishedAt);
+  if (Number.isFinite(fromClauses)) return fromClauses;
 
-  if (text) {
-    const positiveClauses = splitPromiseClauses(text).filter((clause) => isPositiveFutureResetClause(clause));
-    let firstParsed = null;
-    for (const clause of positiveClauses) {
-      const ts = parseRelativeClauseTarget(clause, publishedAt, y, mo, d, cap);
-      if (!Number.isFinite(ts)) continue;
-      if (ts > publishedAt) return ts;
-      if (firstParsed === null) firstParsed = ts;
-    }
-    if (firstParsed !== null) return firstParsed;
-  }
-
-  // Preserve pre-computed persisted targetResetAt when rawText is no longer attached (e.g. partial refresh failure).
-  if (!event?.rawText && Number.isFinite(event?.targetResetAt)) {
+  if (!event?.rawText && !event?.rawClauses && Number.isFinite(event?.targetResetAt)) {
     return event.targetResetAt;
   }
   return null;
@@ -420,216 +431,290 @@ function readResetCreditCount(account) {
 }
 
 /**
- * Deterministic 4-level classification for a normalized reset-intel event.
- * L0: official cooldown / wrap-up ("last one for a bit", etc.)
- * L3: high-confidence sprint window (explicit future reset promise, multi-source cross-check, local_jump)
- * L2: soft sprint / speculative cue needing aux review (codex note / pending_reset)
- * L1: historical / expired / far-future / informational record
+ * Phase A (pure, NEVER accepts `now`): freeze original judgment from full ingest text & timestamps.
  */
-export function classifyIntelEvent(event, context = {}) {
-  const now = Number.isFinite(context.now) ? context.now : Date.now();
+export function evaluateOriginalClassification(event) {
+  const publishedAt = parseTimestamp(event?.publishedAt ?? event?.at);
+  const effectiveAt = parseTimestamp(event?.effectiveAt);
+  const windowEndAt = parseTimestamp(event?.windowEndAt);
+  const at = Number.isFinite(publishedAt) ? publishedAt : null;
+  const kind = cleanText(event?.kind).toLowerCase();
+  const source = cleanText(event?.source).toLowerCase();
+
+  const clauses = collectEventClauses(event);
+  const positiveClauses = clauses.filter((clause) => isPositiveFutureResetClause(clause));
+  const hasFuturePromise = positiveClauses.length > 0;
+  const hasCooldownSignal = clauses.some((clause) => COOLDOWN_KEYWORD_RE.test(clause));
+  const hasCompletedOnly = clauses.length > 0 && clauses.some((clause) => COMPLETED_CLAUSE_RE.test(clause)) && !hasFuturePromise;
+
+  const explicitFutureEff = Number.isFinite(effectiveAt) && (!Number.isFinite(at) || effectiveAt > at)
+    ? effectiveAt
+    : null;
+  const explicitFutureWin = Number.isFinite(windowEndAt) && (!Number.isFinite(at) || windowEndAt > at)
+    ? windowEndAt
+    : null;
+  const explicitTarget = explicitFutureEff ?? explicitFutureWin;
+  const clauseTarget = hasFuturePromise ? resolveTargetFromPositiveClauses(positiveClauses, at) : null;
+  const targetResetAt = explicitTarget ?? clauseTarget ?? null;
+
+  const freeze = (originalLevel, originalMode, originalConfidence, baseExpiresAt, reason, {
+    needsAuxReview = false,
+    judgedBy = 'rule',
+    target = targetResetAt,
+  } = {}) => ({
+    source,
+    kind,
+    publishedAt: at,
+    windowEndAt: Number.isFinite(windowEndAt) ? windowEndAt : null,
+    originalLevel,
+    originalMode,
+    originalConfidence,
+    hasFuturePromise,
+    hasCooldownSignal,
+    targetResetAt: Number.isFinite(target) ? target : null,
+    baseExpiresAt: Number.isFinite(baseExpiresAt) ? baseExpiresAt : null,
+    needsAuxReview,
+    judgedBy,
+    reason,
+  });
+
+  if (source === 'local_jump' && kind === 'local_jump') {
+    const baseExp = explicitFutureWin ?? (Number.isFinite(at) ? at + 12 * HOUR_MS : null);
+    return freeze('L3', 'sprint', 100, baseExp, '本机号池同次刷新 ≥2 账号在原重置前异常回血', {
+      judgedBy: 'local_jump',
+      target: null,
+    });
+  }
+
+  // Fail-Closed future reset promise: L3 only when a concrete targetResetAt > publishedAt is resolved.
+  if (FUTURE_COMMIT_SOURCES.has(source) && FUTURE_COMMIT_KINDS.has(kind) && hasFuturePromise) {
+    if (Number.isFinite(targetResetAt) && (!Number.isFinite(at) || targetResetAt > at)) {
+      return freeze('L3', 'sprint', 90, targetResetAt, '官方确认未来将重置且目标时点未到，建议放量狂蹬', {
+        target: targetResetAt,
+      });
+    }
+    const baseExp = Number.isFinite(at) ? at + INTEL_TTL_DEFAULTS_HOURS.L2 * HOUR_MS : null;
+    return freeze('L2', 'soft_sprint', 70, baseExp, '存在正向未来重置表述但缺少明确目标时刻，Fail-Closed 交辅核', {
+      needsAuxReview: true,
+      target: null,
+    });
+  }
+
+  // Official cooldown / wrap-up (negated future resets like "明天不会再次重置额度" land cleanly here).
+  if (hasCooldownSignal) {
+    const baseExp = Number.isFinite(at) ? at + INTEL_TTL_DEFAULTS_HOURS.L0 * HOUR_MS : null;
+    return freeze('L0', 'cooldown', 90, baseExp, '命中官方收口/降温表述，抑制自动冲刺预期', {
+      target: explicitTarget,
+    });
+  }
+
+  // Explicit upstream future windowEndAt on reset records (never for completed-only or bare promise).
+  if (FUTURE_COMMIT_SOURCES.has(source) && kind === 'reset' && explicitFutureWin !== null && !hasCompletedOnly) {
+    const target = explicitTarget ?? explicitFutureWin;
+    return freeze('L3', 'sprint', 90, target, '近期官方重置记录含明确未来有效窗口', {
+      target,
+    });
+  }
+
+  if (source === 'codex-reset-cn' && kind === 'note') {
+    const baseExp = explicitFutureWin ?? (Number.isFinite(at) ? at + 8 * HOUR_MS : null);
+    return freeze('L2', 'soft_sprint', 70, baseExp, 'codex-reset-cn 12h 内试探性动态，建议辅会话复核', {
+      needsAuxReview: true,
+      target: explicitTarget,
+    });
+  }
+
+  if (source === 'codex-reset-cn' && kind === 'pending_reset') {
+    const baseExp = explicitFutureWin ?? (Number.isFinite(at) ? at + 6 * HOUR_MS : null);
+    return freeze('L2', 'soft_sprint', 65, baseExp, 'codex-reset-cn 6h 内待生效预告，建议辅会话复核', {
+      needsAuxReview: true,
+      target: explicitTarget,
+    });
+  }
+
+  return freeze('L1', 'none', 50, null, '历史/常规完成记录，无未来重置预告', {
+    target: explicitTarget,
+  });
+}
+
+/**
+ * Phase B: apply time expiry & supersede state WITHOUT ever mutating frozen Phase A fields.
+ */
+export function applyTimeAndSupersedeState(original, context = {}, now = Date.now()) {
+  const effectiveNow = Number.isFinite(now) ? now : Date.now();
   const newerResetAt = Number.isFinite(context.newerResetAt) ? context.newerResetAt : null;
   const hasLaterCooldown = Boolean(context.hasLaterCooldown);
   const latestLocalJumpAt = Number.isFinite(context.latestLocalJumpAt) ? context.latestLocalJumpAt : null;
 
-  const publishedAt = parseTimestamp(event?.publishedAt ?? event?.at);
-  const effectiveAt = parseTimestamp(event?.effectiveAt);
-  const windowEndAt = parseTimestamp(event?.windowEndAt);
+  const publishedAt = parseTimestamp(original?.publishedAt ?? original?.at);
+  const windowEndAt = parseTimestamp(original?.windowEndAt);
+  const targetResetAt = parseTimestamp(original?.targetResetAt);
+  const baseExpiresAt = parseTimestamp(original?.baseExpiresAt);
+  const originalLevel = normalizeLevel(original?.originalLevel) || 'L1';
+  const originalMode = normalizeMode(original?.originalMode) || defaultModeForLevel(originalLevel);
+  const originalConfidence = Number.isFinite(original?.originalConfidence)
+    ? original.originalConfidence
+    : defaultConfidenceForLevel(originalLevel);
+  const source = cleanText(original?.source).toLowerCase();
+  const kind = cleanText(original?.kind).toLowerCase();
 
-  const at = Number.isFinite(publishedAt) ? publishedAt : null;
-  const text = [event?.rawText, event?.title, event?.note, event?.quote, event?.summary]
-    .filter((part) => typeof part === 'string' && part.trim())
-    .join(' ');
-  const kind = cleanText(event?.kind).toLowerCase();
-  const source = cleanText(event?.source).toLowerCase();
-  const hasRawText = typeof event?.rawText === 'string' && event.rawText.trim().length > 0;
-  const hasCooldownKeyword = COOLDOWN_KEYWORD_RE.test(text) || (!hasRawText && event?.hasCooldownSignal === true);
-  const hasFuturePromise = hasPositiveFutureResetPromise(text) || (!hasRawText && event?.hasFuturePromise === true);
-  const targetResetAt = resolveScheduledResetAt(event, { publishedAt: at, effectiveAt, windowEndAt, text });
-  const hasFutureWindowEnd = Number.isFinite(windowEndAt) && windowEndAt > now;
-  const baseMeta = {
-    hasFuturePromise,
-    hasCooldownSignal: hasCooldownKeyword,
+  const frozen = {
+    originalLevel,
+    originalMode,
+    originalConfidence,
+    hasFuturePromise: Boolean(original?.hasFuturePromise),
+    hasCooldownSignal: Boolean(original?.hasCooldownSignal),
     targetResetAt: Number.isFinite(targetResetAt) ? targetResetAt : null,
+    baseExpiresAt: Number.isFinite(baseExpiresAt) ? baseExpiresAt : null,
   };
-  const makeActive = (level, mode, confidence, ttlHours, expiresAt, reason, { needsAuxReview = false, judgedBy = 'rule', target = baseMeta.targetResetAt } = {}) => ({
-    level,
-    mode,
-    confidence,
-    originalLevel: level,
-    originalMode: mode,
-    originalConfidence: confidence,
-    expired: false,
-    expiredReason: null,
-    ttlHours,
-    needsAuxReview,
-    judgedBy,
-    expiresAt,
-    ...baseMeta,
-    targetResetAt: Number.isFinite(target) ? target : null,
-    reason,
-  });
-  const makeExpired = (origLevel, origMode, origConfidence, expiredReason, reason, target = baseMeta.targetResetAt) => ({
+
+  const makeExpired = (expiredReason, reason) => ({
+    ...frozen,
     level: 'L1',
     mode: 'none',
     confidence: 50,
-    originalLevel: origLevel,
-    originalMode: origMode,
-    originalConfidence: origConfidence,
     expired: true,
     expiredReason,
     ttlHours: 0,
+    expiresAt: null,
     needsAuxReview: false,
     judgedBy: 'rule',
-    expiresAt: null,
-    ...baseMeta,
-    targetResetAt: Number.isFinite(target) ? target : null,
-    reason,
-  });
-  const makeSilent = (reason) => ({
-    level: 'L1',
-    mode: 'none',
-    confidence: 50,
-    originalLevel: 'L1',
-    originalMode: 'none',
-    originalConfidence: 50,
-    expired: false,
-    expiredReason: null,
-    ttlHours: 0,
-    needsAuxReview: false,
-    judgedBy: 'rule',
-    expiresAt: null,
-    ...baseMeta,
     reason,
   });
 
-  // Far-future publishedAt (> now + 2h) cannot take effect prematurely.
-  if (Number.isFinite(publishedAt) && publishedAt > now + MAX_FUTURE_SKEW_MS) {
-    return makeSilent('发布时间超出当前 +2h，视为异常远期记录不得提前生效');
+  const makeActive = (reason) => {
+    const ttlHours = Number.isFinite(publishedAt) && Number.isFinite(baseExpiresAt) && baseExpiresAt > publishedAt
+      ? Math.max(1, Math.round((baseExpiresAt - publishedAt) / HOUR_MS))
+      : (INTEL_TTL_DEFAULTS_HOURS[originalLevel] ?? 0);
+    return {
+      ...frozen,
+      level: originalLevel,
+      mode: originalMode,
+      confidence: originalConfidence,
+      expired: false,
+      expiredReason: null,
+      ttlHours,
+      expiresAt: Number.isFinite(baseExpiresAt) ? baseExpiresAt : null,
+      needsAuxReview: Boolean(original?.needsAuxReview),
+      judgedBy: original?.judgedBy || 'rule',
+      reason: reason || original?.reason || '',
+    };
+  };
+
+  // Far-future publishedAt (> now + 2h) cannot take effect prematurely, yet Phase A grade stays frozen.
+  if (Number.isFinite(publishedAt) && publishedAt > effectiveNow + MAX_FUTURE_SKEW_MS) {
+    return {
+      ...frozen,
+      level: 'L1',
+      mode: 'none',
+      confidence: 50,
+      expired: false,
+      expiredReason: null,
+      ttlHours: 0,
+      expiresAt: null,
+      needsAuxReview: false,
+      judgedBy: 'rule',
+      reason: '发布时间超出当前 +2h，视为异常远期记录不得提前生效',
+    };
   }
 
-  // Expired windowEndAt MUST stay expired (never fall back to a fresh ttlHours), while preserving original grade.
-  if (Number.isFinite(windowEndAt) && windowEndAt <= now) {
-    const wasSprint = FUTURE_COMMIT_SOURCES.has(source) && (hasFuturePromise || kind === 'reset' || kind === 'promise');
-    const wasNote = source === 'codex-reset-cn' && (kind === 'note' || kind === 'pending_reset');
-    if (wasSprint) return makeExpired('L3', 'sprint', 90, 'passed_target', '窗口截止时间已过期，归为历史记录', windowEndAt);
-    if (wasNote) return makeExpired('L2', 'soft_sprint', kind === 'pending_reset' ? 65 : 70, 'ttl_expired', '窗口截止时间已过期，归为历史记录', windowEndAt);
-    if (hasCooldownKeyword) return makeExpired('L0', 'cooldown', 90, 'ttl_expired', '窗口截止时间已过期，归为历史记录', windowEndAt);
-    return makeExpired('L1', 'none', 50, 'ttl_expired', '窗口截止时间已过期，归为历史记录', windowEndAt);
+  if (originalLevel === 'L1') {
+    const winPassed = Number.isFinite(windowEndAt) && windowEndAt <= effectiveNow;
+    return {
+      ...frozen,
+      level: 'L1',
+      mode: 'none',
+      confidence: 50,
+      expired: winPassed,
+      expiredReason: winPassed ? 'ttl_expired' : null,
+      ttlHours: 0,
+      expiresAt: null,
+      needsAuxReview: false,
+      judgedBy: 'rule',
+      reason: winPassed ? '窗口截止时间已过期，归为历史记录' : (original?.reason || '历史/常规完成记录，无未来重置预告'),
+    };
   }
 
-  const coveredByNewerReset = Number.isFinite(newerResetAt) && Number.isFinite(at) && newerResetAt > at;
-  const fulfilledByLocalJump = Number.isFinite(latestLocalJumpAt) && Number.isFinite(at) && latestLocalJumpAt <= now && latestLocalJumpAt > at;
-  const baseStart = Number.isFinite(effectiveAt) && effectiveAt <= now + MAX_FUTURE_SKEW_MS
-    ? effectiveAt
-    : at;
+  const coveredByNewerReset = Number.isFinite(newerResetAt) && Number.isFinite(publishedAt) && newerResetAt > publishedAt;
+  const redeemedByJump = Number.isFinite(latestLocalJumpAt) && latestLocalJumpAt <= effectiveNow && Number.isFinite(publishedAt) && latestLocalJumpAt > publishedAt;
 
-  if (kind === 'local_jump' && source === 'local_jump') {
-    const ttlHours = 12;
-    const exp = hasFutureWindowEnd ? windowEndAt : (Number.isFinite(at) ? at + ttlHours * HOUR_MS : null);
-    if (isWithinHours(at, now, 12) && (!Number.isFinite(exp) || exp > now)) {
-      return makeActive('L3', 'sprint', 100, ttlHours, exp, '本机号池同次刷新 ≥2 账号在原重置前异常回血', { judgedBy: 'local_jump', target: null });
+  if (originalLevel === 'L3') {
+    if (source === 'local_jump') {
+      if ((Number.isFinite(baseExpiresAt) && baseExpiresAt <= effectiveNow) || !isWithinHours(publishedAt, effectiveNow, 12)) {
+        return makeExpired('ttl_expired', '本机回血记录已过 12h 时效');
+      }
+      return makeActive('本机号池同次刷新 ≥2 账号在原重置前异常回血');
     }
-    return makeExpired('L3', 'sprint', 100, 'ttl_expired', '本机回血记录已过 12h 时效', null);
-  }
-
-  // Confirmed POSITIVE future reset promise (codex-reset-cn / geminireset across reset/promise/announcement/note/pending_reset).
-  const isFutureCommitCandidate = FUTURE_COMMIT_SOURCES.has(source)
-    && FUTURE_COMMIT_KINDS.has(kind)
-    && hasFuturePromise;
-  if (isFutureCommitCandidate && Number.isFinite(targetResetAt)) {
-    if (targetResetAt <= now) {
-      return makeExpired('L3', 'sprint', 90, 'passed_target', '预告重置目标时间已过，自动核销归零', targetResetAt);
+    if (Number.isFinite(targetResetAt) && targetResetAt <= effectiveNow) {
+      return makeExpired('passed_target', '预告重置目标时间已过，自动核销归零');
     }
-    if (fulfilledByLocalJump) {
-      return makeExpired('L3', 'sprint', 90, 'redeemed_by_jump', '本机已实锤回满，待兑现重置预告自动核销归零', targetResetAt);
+    if (Number.isFinite(windowEndAt) && windowEndAt <= effectiveNow) {
+      return makeExpired('passed_target', '窗口截止时间已过期，归为历史记录');
+    }
+    if (redeemedByJump) {
+      return makeExpired('redeemed_by_jump', '本机已实锤回满，待兑现重置预告自动核销归零');
     }
     if (hasLaterCooldown) {
-      return makeExpired('L3', 'sprint', 90, 'superseded_by_cooldown', '已被后续官方收口提示取代', targetResetAt);
+      return makeExpired('superseded_by_cooldown', '已被后续官方收口提示取代');
     }
-    if (Number.isFinite(newerResetAt) && newerResetAt >= targetResetAt) {
-      return makeExpired('L3', 'sprint', 90, 'superseded_by_reset', '已被目标时点后的新重置记录覆盖', targetResetAt);
+    if (Number.isFinite(targetResetAt)) {
+      if (Number.isFinite(newerResetAt) && newerResetAt >= targetResetAt) {
+        return makeExpired('superseded_by_reset', '已被目标时点后的新重置记录覆盖');
+      }
+      if (!isWithinHours(publishedAt, effectiveNow, 72)) {
+        return makeExpired('ttl_expired', '未来重置预告超出 72h 有效观察窗');
+      }
+    } else if (coveredByNewerReset) {
+      return makeExpired('superseded_by_reset', '已被更新重置记录覆盖');
     }
-    if (isWithinHours(at, now, 72)) {
-      const ttlHours = Number.isFinite(at) ? Math.max(1, Math.round((targetResetAt - at) / HOUR_MS)) : 12;
-      return makeActive(
-        'L3', 'sprint', 90, ttlHours, targetResetAt,
-        '官方确认未来将重置且目标时点未到，建议放量狂蹬',
-        { target: targetResetAt },
-      );
+    if (Number.isFinite(baseExpiresAt) && baseExpiresAt <= effectiveNow) {
+      return makeExpired('ttl_expired', '未来重置预告已过有效期');
     }
-    return makeExpired('L3', 'sprint', 90, 'ttl_expired', '未来重置预告超出 72h 有效观察窗', targetResetAt);
+    return makeActive();
   }
 
-  // Official cooldown / wrap-up (negated future resets like "明天不会再重置" land cleanly here).
-  if (hasCooldownKeyword && !hasFutureWindowEnd) {
-    const ttlHours = INTEL_TTL_DEFAULTS_HOURS.L0;
-    const exp = Number.isFinite(at) ? at + ttlHours * HOUR_MS : null;
-    if (isWithinHours(at, now, ttlHours) && (!Number.isFinite(exp) || exp > now)) {
-      return makeActive('L0', 'cooldown', 90, ttlHours, exp, '命中官方收口/降温表述，抑制自动冲刺预期', { target: null });
+  if (originalLevel === 'L0') {
+    if (Number.isFinite(windowEndAt) && windowEndAt <= effectiveNow) {
+      return makeExpired('ttl_expired', '窗口截止时间已过期，归为历史记录');
     }
-    return makeExpired('L0', 'cooldown', 90, 'ttl_expired', '官方收口提示已过 12h 时效', null);
+    if ((Number.isFinite(baseExpiresAt) && baseExpiresAt <= effectiveNow) || !isWithinHours(publishedAt, effectiveNow, INTEL_TTL_DEFAULTS_HOURS.L0)) {
+      return makeExpired('ttl_expired', '官方收口提示已过 12h 时效');
+    }
+    return makeActive();
   }
 
-  // Explicit upstream future windowEndAt (without cooldown) or positive future promise without clock.
-  if (
-    (isFutureCommitCandidate && !Number.isFinite(targetResetAt)) ||
-    (FUTURE_COMMIT_SOURCES.has(source) && kind === 'reset' && hasFutureWindowEnd && !hasCooldownKeyword)
-  ) {
-    const ttlHours = 12;
-    const exp = hasFutureWindowEnd ? windowEndAt : (Number.isFinite(baseStart ?? at) ? (baseStart ?? at) + ttlHours * HOUR_MS : null);
-    const target = hasFutureWindowEnd ? windowEndAt : null;
-    if (fulfilledByLocalJump) {
-      return makeExpired('L3', 'sprint', 90, 'redeemed_by_jump', '本机已实锤回满，重置预告自动核销归零', target);
-    }
-    if (hasLaterCooldown) {
-      return makeExpired('L3', 'sprint', 90, 'superseded_by_cooldown', '已被后续官方收口提示取代', target);
-    }
-    if (coveredByNewerReset) {
-      return makeExpired('L3', 'sprint', 90, 'superseded_by_reset', '已被更新重置记录覆盖', target);
-    }
-    if (isWithinHours(at, now, 36) && (!Number.isFinite(exp) || exp > now)) {
-      return makeActive('L3', 'sprint', 90, ttlHours, exp, '近期官方未来重置预告或有效窗口', { target });
-    }
-    return makeExpired('L3', 'sprint', 90, 'ttl_expired', '未来重置预告已过有效期', target);
+  // L2 (soft_sprint / pending_reset / Fail-Closed unscheduled promise)
+  if (Number.isFinite(windowEndAt) && windowEndAt <= effectiveNow) {
+    return makeExpired('ttl_expired', '窗口截止时间已过期，归为历史记录');
   }
-
-  if (source === 'geminireset' && kind === 'promise' && !hasCooldownKeyword) {
-    const ttlHours = 12;
-    const exp = hasFutureWindowEnd ? windowEndAt : (Number.isFinite(baseStart ?? at) ? (baseStart ?? at) + ttlHours * HOUR_MS : null);
-    const target = hasFutureWindowEnd ? windowEndAt : null;
-    if (fulfilledByLocalJump) return makeExpired('L3', 'sprint', 90, 'redeemed_by_jump', '本机已实锤回满，承诺自动核销', target);
-    if (hasLaterCooldown) return makeExpired('L3', 'sprint', 90, 'superseded_by_cooldown', '已被后续收口取代', target);
-    if (coveredByNewerReset) return makeExpired('L3', 'sprint', 90, 'superseded_by_reset', '已被更新重置覆盖', target);
-    if (isWithinHours(at, now, 48) && (!Number.isFinite(exp) || exp > now)) {
-      return makeActive('L3', 'sprint', 90, ttlHours, exp, 'geminireset 48h 内未兑现重置承诺', { target });
-    }
-    return makeExpired('L3', 'sprint', 90, 'ttl_expired', 'geminireset 承诺已过有效期', target);
+  if (redeemedByJump) {
+    return makeExpired('redeemed_by_jump', '本机已实锤回满，待复核线索自动核销');
   }
-
-  if (source === 'codex-reset-cn' && kind === 'note') {
-    const ttlHours = 8;
-    const exp = hasFutureWindowEnd ? windowEndAt : (Number.isFinite(baseStart ?? at) ? (baseStart ?? at) + ttlHours * HOUR_MS : null);
-    if (hasLaterCooldown) return makeExpired('L2', 'soft_sprint', 70, 'superseded_by_cooldown', '已被后续收口取代', null);
-    if (coveredByNewerReset) return makeExpired('L2', 'soft_sprint', 70, 'superseded_by_reset', '已被更新重置覆盖', null);
-    if (isWithinHours(at, now, 12) && (!Number.isFinite(exp) || exp > now)) {
-      return makeActive('L2', 'soft_sprint', 70, ttlHours, exp, 'codex-reset-cn 12h 内试探性动态，建议辅会话复核', { needsAuxReview: true, target: null });
-    }
-    return makeExpired('L2', 'soft_sprint', 70, 'ttl_expired', 'codex-reset-cn 动态已过 8h 时效', null);
+  if (hasLaterCooldown) {
+    return makeExpired('superseded_by_cooldown', '已被后续官方收口取代');
   }
-
-  if (source === 'codex-reset-cn' && kind === 'pending_reset') {
-    const ttlHours = 6;
-    const exp = hasFutureWindowEnd ? windowEndAt : (Number.isFinite(baseStart ?? at) ? (baseStart ?? at) + ttlHours * HOUR_MS : null);
-    if (hasLaterCooldown) return makeExpired('L2', 'soft_sprint', 65, 'superseded_by_cooldown', '已被后续收口取代', null);
-    if (coveredByNewerReset) return makeExpired('L2', 'soft_sprint', 65, 'superseded_by_reset', '已被更新重置覆盖', null);
-    if (isWithinHours(at, now, 6) && (!Number.isFinite(exp) || exp > now)) {
-      return makeActive('L2', 'soft_sprint', 65, ttlHours, exp, 'codex-reset-cn 6h 内待生效预告，建议辅会话复核', { needsAuxReview: true, target: null });
-    }
-    return makeExpired('L2', 'soft_sprint', 65, 'ttl_expired', 'codex-reset-cn 待生效预告已过 6h 时效', null);
+  if (coveredByNewerReset) {
+    return makeExpired('superseded_by_reset', '已被更新重置记录覆盖');
   }
+  if (Number.isFinite(baseExpiresAt) && baseExpiresAt <= effectiveNow) {
+    return makeExpired('ttl_expired', '待复核线索已过有效期');
+  }
+  if (kind === 'pending_reset' && !isWithinHours(publishedAt, effectiveNow, 6)) {
+    return makeExpired('ttl_expired', '待生效预告已过 6h 时效');
+  }
+  if (kind === 'note' && !isWithinHours(publishedAt, effectiveNow, 12)) {
+    return makeExpired('ttl_expired', '试探性动态已过 12h 时效');
+  }
+  return makeActive();
+}
 
-  return makeSilent('历史/常规完成记录，无未来重置预告');
+/**
+ * Single-path wrapper: Phase A (pure, now-free) -> Phase B (expiry & supersede).
+ */
+export function classifyIntelEvent(event, context = {}) {
+  const now = Number.isFinite(context.now) ? context.now : Date.now();
+  const original = evaluateOriginalClassification(event);
+  return applyTimeAndSupersedeState(original, context, now);
 }
 
 export function parseCodexResetRecords(payload, { strict = false } = {}) {
@@ -662,8 +747,8 @@ export function parseCodexResetRecords(payload, { strict = false } = {}) {
     const rawTitle = stripSiteNote(row.title);
     const title = truncateText(rawTitle || postTexts[0] || `Codex ${kind}`, 120);
     const dedupedParts = dedupeTextParts([rowNote, ...postTexts]);
-    const fullParts = dedupeTextParts([rawTitle, rowNote, ...postTexts]);
-    const rawText = fullParts.join(' · ');
+    const rawClauses = dedupeTextParts([rawTitle, rowNote, ...postTexts]);
+    const rawText = rawClauses.join('\n');
     const note = truncateText(dedupedParts.join(' · '), CODEX_SUMMARY_MAX_LEN);
     const summary = truncateText(note || title, CODEX_SUMMARY_MAX_LEN);
     const url = sanitizeSafeUrl(row.url);
@@ -680,6 +765,7 @@ export function parseCodexResetRecords(payload, { strict = false } = {}) {
       title,
       note,
       summary,
+      rawClauses,
       rawText,
       url,
       crossChecked: false,
@@ -880,6 +966,35 @@ function mergeAndClassifyEvents(rawEvents, { now, jumpList = [], lastLocalJumpAt
 
   const list = [...deduped.values()];
 
+  // Phase A: compute original judgment once for fresh items; SKIP Phase A for retained items
+  // that already carry frozen rulesVersion + originalLevel (never re-parse truncated titles!).
+  const phaseAPairs = list.map((ev) => {
+    const hasFreshRaw = (Array.isArray(ev.rawClauses) && ev.rawClauses.length > 0)
+      || (typeof ev.rawText === 'string' && ev.rawText.trim().length > 0);
+    const hasFrozenOriginal = !hasFreshRaw
+      && ev.rulesVersion === INTEL_RULES_VERSION
+      && normalizeLevel(ev.originalLevel) !== null;
+    const original = hasFrozenOriginal
+      ? {
+          source: cleanText(ev.source).toLowerCase(),
+          kind: cleanText(ev.kind).toLowerCase(),
+          publishedAt: parseTimestamp(ev.publishedAt ?? ev.at),
+          windowEndAt: parseTimestamp(ev.windowEndAt),
+          originalLevel: normalizeLevel(ev.originalLevel),
+          originalMode: normalizeMode(ev.originalMode) || defaultModeForLevel(normalizeLevel(ev.originalLevel)),
+          originalConfidence: Number.isFinite(ev.originalConfidence) ? ev.originalConfidence : defaultConfidenceForLevel(normalizeLevel(ev.originalLevel)),
+          hasFuturePromise: Boolean(ev.hasFuturePromise),
+          hasCooldownSignal: Boolean(ev.hasCooldownSignal),
+          targetResetAt: parseTimestamp(ev.targetResetAt),
+          baseExpiresAt: parseTimestamp(ev.baseExpiresAt),
+          needsAuxReview: Boolean(ev.needsAuxReview || (ev.originalLevel === 'L2' && ev.source === 'codex-reset-cn')),
+          judgedBy: ev.judgedBy === 'local_jump' ? 'local_jump' : 'rule',
+          reason: ev.reason || '',
+        }
+      : evaluateOriginalClassification(ev);
+    return { ev, original };
+  });
+
   const resetsByProvider = { codex: [], antigravity: [] };
   const cooldownsByProvider = { codex: [], antigravity: [] };
   const latestJumpByProvider = {
@@ -894,23 +1009,18 @@ function mergeAndClassifyEvents(rawEvents, { now, jumpList = [], lastLocalJumpAt
       latestJumpByProvider[bucket] = jt;
     }
   }
-  for (const ev of list) {
+  for (const { ev, original } of phaseAPairs) {
     const pubAt = parseTimestamp(ev.publishedAt ?? ev.at);
     if (!Number.isFinite(pubAt) || pubAt > now + MAX_FUTURE_SKEW_MS) continue;
     const bucket = ev.provider === 'antigravity' ? 'antigravity' : 'codex';
     if (ev.kind === 'reset') resetsByProvider[bucket].push(pubAt);
-    const hasRawText = typeof ev.rawText === 'string' && ev.rawText.trim().length > 0;
-    const combinedText = [ev.rawText, ev.title, ev.note, ev.quote, ev.summary].filter(Boolean).join(' ');
-    const isCooldown = COOLDOWN_KEYWORD_RE.test(combinedText) || (!hasRawText && ev.hasCooldownSignal === true);
-    const hasPromise = hasPositiveFutureResetPromise(combinedText) || (!hasRawText && ev.hasFuturePromise === true);
-    const targetResetAt = hasPromise ? resolveScheduledResetAt(ev, { publishedAt: pubAt, text: combinedText }) : null;
-    const hasActiveFutureTarget = Number.isFinite(targetResetAt) && targetResetAt > now;
-    if (isCooldown && isWithinHours(pubAt, now, INTEL_TTL_DEFAULTS_HOURS.L0) && !hasActiveFutureTarget) {
+    if (original.originalLevel === 'L0' && isWithinHours(pubAt, now, INTEL_TTL_DEFAULTS_HOURS.L0)) {
       cooldownsByProvider[bucket].push(pubAt);
     }
   }
 
-  const classified = list.map((ev) => {
+  // Phase B: apply time & supersede state without mutating frozen Phase A fields.
+  const classified = phaseAPairs.map(({ ev, original }) => {
     const providerKey = ev.provider === 'antigravity' ? 'antigravity' : 'codex';
     const pubAt = parseTimestamp(ev.publishedAt ?? ev.at);
     const newerResetAt = resetsByProvider[providerKey].reduce(
@@ -922,8 +1032,8 @@ function mergeAndClassifyEvents(rawEvents, { now, jumpList = [], lastLocalJumpAt
     );
     const latestLocalJumpAt = latestJumpByProvider[providerKey];
 
-    const cls = classifyIntelEvent(ev, { now, newerResetAt, hasLaterCooldown, latestLocalJumpAt });
-    const { rawText: _rawText, ...publicEv } = ev;
+    const cls = applyTimeAndSupersedeState(original, { newerResetAt, hasLaterCooldown, latestLocalJumpAt }, now);
+    const { rawText: _rawText, rawClauses: _rawClauses, ...publicEv } = ev;
     return {
       ...publicEv,
       rulesVersion: INTEL_RULES_VERSION,
@@ -939,6 +1049,7 @@ function mergeAndClassifyEvents(rawEvents, { now, jumpList = [], lastLocalJumpAt
       hasCooldownSignal: cls.hasCooldownSignal,
       ttlHours: cls.ttlHours,
       expiresAt: cls.expiresAt,
+      baseExpiresAt: cls.baseExpiresAt,
       targetResetAt: cls.targetResetAt ?? null,
       needsAuxReview: cls.needsAuxReview,
       judgedBy: cls.judgedBy,
@@ -1155,8 +1266,8 @@ function revalidateAuxReport(rep, provider, { at, eventList, jumpList, providerC
   const storedBound = parseTimestamp(normalizedRep.boundWindowEndAt);
   if (Number.isFinite(storedBound) && storedBound <= at) return null;
 
-  // Permanent redemption via persisted lastLocalJumpAtByPlatform (survives 12h localJumps eviction).
-  if (level === 'L3' && mode === 'sprint') {
+  // Permanent redemption via persisted lastLocalJumpAtByPlatform (survives 12h localJumps eviction) for BOTH L3 & L2 sprint aux reports.
+  if (isSprintLikeAuxVerdict(level, mode)) {
     const lastJumpAt = resolveLastJumpAt(provider, at, jumpList, lastLocalJumpAtByPlatform);
     const basisAt = Number.isFinite(evidenceAt) ? evidenceAt : reportedAt;
     if (Number.isFinite(lastJumpAt) && lastJumpAt <= at && Number.isFinite(basisAt) && lastJumpAt > basisAt) {
@@ -1319,7 +1430,7 @@ export function createResetIntel({
         changed = true;
         continue;
       }
-      if (normalizeLevel(rep.level) === 'L3' && normalizeMode(rep.mode) === 'sprint') {
+      if (isSprintLikeAuxVerdict(normalizeLevel(rep.level), rep.mode !== undefined ? normalizeMode(rep.mode) : defaultModeForLevel(normalizeLevel(rep.level)))) {
         const lastJumpAt = resolveLastJumpAt(p, at, localJumps, lastLocalJumpAtByPlatform);
         const basisAt = Number.isFinite(evidenceAt) ? evidenceAt : parseTimestamp(rep.reportedAt);
         if (Number.isFinite(lastJumpAt) && lastJumpAt <= at && Number.isFinite(basisAt) && lastJumpAt > basisAt) {
@@ -1382,7 +1493,7 @@ export function createResetIntel({
             const {
               level, mode, confidence, originalLevel, originalMode, originalConfidence,
               expired, expiredReason, hasFuturePromise, hasCooldownSignal,
-              ttlHours, expiresAt, targetResetAt, needsAuxReview, judgedBy, reason, rulesVersion, ...rest
+              ttlHours, expiresAt, baseExpiresAt, targetResetAt, needsAuxReview, judgedBy, reason, rulesVersion, ...rest
             } = ev;
             const src = cleanText(rest.source).toLowerCase();
             const provider = normalizeProvider(rest.provider) || (src === 'geminireset' ? 'antigravity' : 'codex');
@@ -1855,10 +1966,10 @@ export function createResetIntel({
         onLog(`辅会话研判被拒（L0 证据已超过 24h）：${provider}`);
         return { success: false, accepted: false, applied: false, reason: 'expired_or_invalid_evidence' };
       }
-      if (level === 'L3' && mode === 'sprint' && Number.isFinite(evidenceAt)) {
+      if (isSprintLikeAuxVerdict(level, mode) && Number.isFinite(evidenceAt)) {
         const lastJumpAt = resolveLastJumpAt(provider, at, localJumps, lastLocalJumpAtByPlatform);
         if (Number.isFinite(lastJumpAt) && lastJumpAt <= at && lastJumpAt > evidenceAt) {
-          onLog(`辅会话研判被拒（L3 已被本机回血核销）：${provider}`);
+          onLog(`辅会话研判被拒（${level} 已被本机回血核销）：${provider}`);
           return { success: false, accepted: false, applied: false, reason: 'expired_or_invalid_evidence' };
         }
       }
@@ -2069,7 +2180,7 @@ export function createResetIntel({
           && ev.mode === 'sprint'
           && Number.isFinite(ev.targetResetAt)
           && ev.targetResetAt > at;
-        if (ev.level === 'L3' && ev.mode === 'sprint' && ev.source !== 'local_jump' && Number.isFinite(latestJumpAt) && Number.isFinite(pubAt) && latestJumpAt > pubAt) {
+        if (ev?.source !== 'local_jump' && isSprintLikeAuxVerdict(ev.level, ev.mode) && Number.isFinite(latestJumpAt) && Number.isFinite(pubAt) && latestJumpAt > pubAt) {
           continue;
         }
         if (
@@ -2244,9 +2355,9 @@ export function createResetIntel({
         let projected = ev;
         if (origLevel !== 'L1' && !ev?.expired) {
           const lastJumpAt = resolveLastJumpAt(ev?.provider, at, localJumps, lastLocalJumpAtByPlatform);
-          if (ev?.source !== 'local_jump' && origLevel === 'L3' && origMode === 'sprint' && Number.isFinite(lastJumpAt) && Number.isFinite(pubAt) && lastJumpAt > pubAt) {
+          if (ev?.source !== 'local_jump' && isSprintLikeAuxVerdict(origLevel, origMode) && Number.isFinite(lastJumpAt) && Number.isFinite(pubAt) && lastJumpAt > pubAt) {
             projected = { ...ev, level: 'L1', mode: 'none', confidence: 50, expiresAt: null, expired: true, expiredReason: 'redeemed_by_jump' };
-          } else if (Number.isFinite(ev?.targetResetAt) && ev.targetResetAt <= at) {
+          } else if (origLevel === 'L3' && Number.isFinite(ev?.targetResetAt) && ev.targetResetAt <= at) {
             projected = { ...ev, level: 'L1', mode: 'none', confidence: 50, expiresAt: null, expired: true, expiredReason: 'passed_target' };
           } else if (Number.isFinite(ev?.expiresAt) && ev.expiresAt <= at) {
             projected = { ...ev, level: 'L1', mode: 'none', confidence: 50, expiresAt: null, expired: true, expiredReason: 'ttl_expired' };

@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createCockpitCodexSource, createCockpitSource, normalizeCockpitCodexQuota } from './src/clients/cockpit-client.mjs';
 import { cleanRedactedText, mapOrcaCliError, redactSensitiveText, redactValue, sanitizeSafeExternalId, sanitizeSafeUrl } from './src/core/redact.mjs';
-import { resolveScheduledResetAt } from './src/core/reset-intel.mjs';
+import { applyTimeAndSupersedeState, evaluateOriginalClassification, resolveScheduledResetAt } from './src/core/reset-intel.mjs';
 import { formatAuxWakeBody } from './src/core/session-dispatcher.mjs';
 import {
   classifyIntelEvent,
@@ -4132,4 +4132,252 @@ test('R2: dual-dimension originalLevel/expired fields + R1-P1-1..P1-6 regression
   await v3At2100.ready;
   assert.equal(v3At2100.snapshot().activeReports.codex, null);
   assert.equal(v3At2100.getEffectiveIntelForPlatform('codex', v3Target21), null);
+});
+
+test('STOP-PATCH: two-phase single-path + Fail-Closed + L2/L3 permanent jump retirement regressions', async () => {
+  const pub0900 = Date.parse('2026-12-29T09:00:00+08:00');
+  const pub1400 = Date.parse('2026-12-30T14:00:00+08:00');
+  const next1000 = Date.parse('2026-12-30T10:00:00+08:00');
+  const next2100 = Date.parse('2026-12-30T21:00:00+08:00');
+
+  // ① Negated future reset -> L0; confirmed already-reset -> L1; unscheduled future promise -> Fail-Closed L2 (never fake 12h L3)
+  const neg = classifyIntelEvent({
+    source: 'codex-reset-cn',
+    kind: 'reset',
+    at: pub1400,
+    title: '这是短期内最后一次，明天不会再次重置额度',
+  }, { now: pub1400 + HOUR });
+  assert.equal(neg.originalLevel, 'L0');
+  assert.equal(neg.level, 'L0');
+  assert.equal(neg.mode, 'cooldown');
+  assert.equal(neg.expiresAt, pub1400 + 12 * HOUR);
+
+  const alreadyReset = classifyIntelEvent({
+    source: 'codex-reset-cn',
+    kind: 'reset',
+    at: pub1400,
+    title: '官方确认已重置额度',
+  }, { now: pub1400 + HOUR });
+  assert.equal(alreadyReset.originalLevel, 'L1');
+  assert.equal(alreadyReset.level, 'L1');
+  assert.equal(alreadyReset.mode, 'none');
+
+  const unscheduled = classifyIntelEvent({
+    source: 'codex-reset-cn',
+    kind: 'reset',
+    at: pub1400,
+    title: '官方预告即将重置，具体时间待定',
+  }, { now: pub1400 + HOUR });
+  assert.equal(unscheduled.originalLevel, 'L2');
+  assert.equal(unscheduled.level, 'L2');
+  assert.equal(unscheduled.mode, 'soft_sprint');
+  assert.equal(unscheduled.needsAuxReview, true);
+
+  // ② Separate fields with NO periods: title="今天重置已完成" + posts[0]="明天会再次重置额度" -> still L3
+  const splitRecs = parseCodexResetRecords([{
+    id: 'split-no-dot',
+    type: 'note',
+    title: '今天重置已完成',
+    posts: [{ textZh: '明天会再次重置额度' }],
+    createdAt: new Date(pub0900).toISOString(),
+  }], { strict: true });
+  assert.equal(Array.isArray(splitRecs[0].rawClauses), true);
+  assert.deepEqual(splitRecs[0].rawClauses, ['今天重置已完成', '明天会再次重置额度']);
+  const splitCls = classifyIntelEvent(splitRecs[0], { now: pub0900 + HOUR });
+  assert.equal(splitCls.originalLevel, 'L3');
+  assert.equal(splitCls.level, 'L3');
+  assert.equal(splitCls.targetResetAt, next1000);
+  assert.equal(splitCls.expiresAt, next1000);
+
+  // ③ Long note with "明天晚上 9 点重置额度" vs short title "明天重置额度": survives codex failure & AGY local_jump keeping 21:00 (not 10:00!)
+  let clock3 = Date.parse('2026-12-29T12:00:00+08:00');
+  let codexFail3 = false;
+  const intel3 = createResetIntel({
+    storage: makeMemoryStorage(),
+    now: () => clock3,
+    fetchFn: async (url) => {
+      if (url.includes('codex-reset.com.cn')) {
+        if (codexFail3) throw new Error('HTTP 503');
+        return {
+          ok: true,
+          json: async () => [{
+            id: 'note-2100',
+            type: 'note',
+            title: '明天重置额度',
+            note: '补充背景说明。'.repeat(40) + '明天晚上 9 点重置额度',
+            createdAt: new Date(pub0900).toISOString(),
+          }],
+        };
+      }
+      if (url.includes('geminireset.net')) {
+        return { ok: true, json: async () => ({ events: [{ id: 'g-live', kind: 'reset', title: 'Gemini update', iso: new Date(clock3).toISOString() }] }) };
+      }
+      return { ok: true, json: async () => ({ providers: {} }) };
+    },
+  });
+  await intel3.refresh();
+  const initial3 = intel3.snapshot().events.find((e) => e.eventId === 'codex-reset-cn:note-2100');
+  assert.equal(initial3.level, 'L3');
+  assert.equal(initial3.targetResetAt, next2100);
+  assert.equal(initial3.expiresAt, next2100);
+  assert.equal(Object.hasOwn(initial3, 'rawClauses'), false);
+
+  // Partial failure (codex down, gemini up) -> skips Phase A, keeps frozen 21:00 (never downgrades to title's default 10:00!)
+  clock3 = Date.parse('2026-12-30T11:00:00+08:00'); // already past 10:00!
+  codexFail3 = true;
+  await intel3.refresh();
+  const afterPartial3 = intel3.snapshot().events.find((e) => e.eventId === 'codex-reset-cn:note-2100');
+  assert.equal(afterPartial3.level, 'L3');
+  assert.equal(afterPartial3.targetResetAt, next2100);
+  assert.equal(afterPartial3.expiresAt, next2100);
+
+  // AGY local_jump MUST NOT overwrite or expire codex 21:00
+  intel3.detectLocalPoolJump('antigravity', [
+    makeAccount('ag1', 30, 30, { updatedAt: clock3, weeklyResetsAt: clock3 + 48 * HOUR }),
+    makeAccount('ag2', 30, 30, { updatedAt: clock3, weeklyResetsAt: clock3 + 48 * HOUR }),
+  ], clock3, { managedMode: false });
+  clock3 += 5 * MINUTE;
+  intel3.detectLocalPoolJump('antigravity', [
+    makeAccount('ag1', 100, 99, { updatedAt: clock3, weeklyResetsAt: clock3 + 168 * HOUR }),
+    makeAccount('ag2', 100, 98, { updatedAt: clock3, weeklyResetsAt: clock3 + 168 * HOUR }),
+  ], clock3, { managedMode: false });
+  const afterJump3 = intel3.snapshot().events.find((e) => e.eventId === 'codex-reset-cn:note-2100');
+  assert.equal(afterJump3.level, 'L3');
+  assert.equal(afterJump3.targetResetAt, next2100);
+  assert.equal(intel3.getEffectiveIntelForPlatform('codex', clock3)?.targetResetAt, next2100);
+
+  // ④ Same-post aux L3 (ttlHours: 36) and L2 (ttlHours: 24): local_jump at 10:00 permanently retires BOTH even at 22:00 after 12h jump display expiry!
+  const t0900 = Date.parse('2026-12-30T09:00:00+08:00');
+  const t1000 = Date.parse('2026-12-30T10:00:00+08:00');
+  const t2205 = Date.parse('2026-12-30T22:05:00+08:00');
+  for (const [lvl, mode, ttl] of [['L3', 'sprint', 36], ['L2', 'soft_sprint', 24]]) {
+    let clk = t0900;
+    const store = makeMemoryStorage();
+    const jIntel = createResetIntel({
+      storage: store,
+      now: () => clk,
+      fetchFn: async (url) => (url.includes('codex-reset.com.cn')
+        ? { ok: true, json: async () => [{ id: `aux-${lvl}`, type: 'note', title: '待核实动态', createdAt: new Date(t0900).toISOString() }] }
+        : { ok: true, json: async () => ({ events: [], providers: {} }) }),
+    });
+    await jIntel.refresh();
+    const rep = await jIntel.reportIntel({
+      provider: 'codex',
+      eventId: `codex-reset-cn:aux-${lvl}`,
+      basedOnEventAt: new Date(t0900).toISOString(),
+      level: lvl,
+      mode,
+      ttlHours: ttl,
+      summary: `aux ${lvl} ${ttl}h`,
+    });
+    assert.equal(rep.accepted, true);
+    assert.equal(jIntel.getEffectiveIntelForPlatform('codex', t0900)?.level, lvl);
+
+    // Seed baseline at 09:55 and jump at 10:00
+    clk = t1000 - 5 * MINUTE;
+    jIntel.detectLocalPoolJump('codex', [
+      makeAccount('c1', 35, 30, { updatedAt: clk, weeklyResetsAt: clk + 48 * HOUR }),
+      makeAccount('c2', 35, 35, { updatedAt: clk, weeklyResetsAt: clk + 48 * HOUR }),
+    ], clk, { managedMode: true });
+    clk = t1000;
+    const jumpRec = jIntel.detectLocalPoolJump('codex', [
+      makeAccount('c1', 100, 99, { updatedAt: clk, weeklyResetsAt: clk + 168 * HOUR }),
+      makeAccount('c2', 100, 98, { updatedAt: clk, weeklyResetsAt: clk + 168 * HOUR }),
+    ], clk, { managedMode: true });
+    assert.equal(jumpRec?.source, 'local_jump');
+    assert.equal(jIntel.snapshot().activeReports.codex, null);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(store.raw.get('rotator-policy-intel-state')?.lastLocalJumpAtByPlatform?.codex, t1000);
+
+    // At 22:05 (after 12h localJumps expiry), reload from storage -> MUST NOT resurrect aux L3 or L2!
+    const reloaded = createResetIntel({ storage: store, now: () => t2205 });
+    await reloaded.ready;
+    assert.equal(reloaded.snapshot().activeReports.codex, null);
+    assert.equal(reloaded.getEffectiveIntelForPlatform('codex', t2205), null);
+
+    // Also test direct reload when activeReports still contains an unpruned legacy entry + persisted lastLocalJumpAtByPlatform
+    const unprunedStore = makeMemoryStorage({
+      'rotator-policy-intel-state': {
+        rulesVersion: 4,
+        events: [{
+          eventId: `codex-reset-cn:aux-${lvl}`,
+          id: `aux-${lvl}`,
+          source: 'codex-reset-cn',
+          provider: 'codex',
+          kind: 'note',
+          at: t0900,
+          publishedAt: t0900,
+          title: '待核实动态',
+          rulesVersion: 4,
+          originalLevel: 'L2',
+          originalMode: 'soft_sprint',
+          originalConfidence: 70,
+          baseExpiresAt: t0900 + 8 * HOUR,
+        }],
+        localJumps: [],
+        lastLocalJumpAtByPlatform: { codex: t1000, antigravity: null },
+        activeReports: {
+          codex: {
+            eventId: `codex-reset-cn:aux-${lvl}`,
+            provider: 'codex',
+            level: lvl,
+            mode,
+            confidence: 90,
+            summary: `stale ${lvl}`,
+            basedOnEventAt: t0900,
+            reportedAt: t0900 + 5 * MINUTE,
+            ttlHours: ttl,
+            expiresAt: t0900 + ttl * HOUR,
+            judgedBy: 'aux',
+          },
+        },
+      },
+    });
+    const reloadedUnpruned = createResetIntel({ storage: unprunedStore, now: () => t2205 });
+    await reloadedUnpruned.ready;
+    assert.equal(reloadedUnpruned.snapshot().activeReports.codex, null);
+    assert.equal(reloadedUnpruned.getEffectiveIntelForPlatform('codex', t2205), null);
+  }
+
+  // ⑤ Phase A invariance across window expiry:
+  //    a) bare type=promise "Codex 额度重置" stays originalLevel=L1, originalConfidence=50 before AND after windowEndAt
+  //    b) event with effectiveAt=20:00 and windowEndAt=21:00 keeps targetResetAt=20:00 before, during, and after expiry
+  const barePromise = {
+    source: 'codex-reset-cn',
+    kind: 'promise',
+    publishedAt: Date.parse('2026-12-30T14:00:00+08:00'),
+    windowEndAt: Date.parse('2026-12-30T18:00:00+08:00'),
+    title: 'Codex 额度重置',
+  };
+  const bareBefore = classifyIntelEvent(barePromise, { now: Date.parse('2026-12-30T15:00:00+08:00') });
+  const bareAfter = classifyIntelEvent(barePromise, { now: Date.parse('2026-12-30T19:00:00+08:00') });
+  assert.equal(bareBefore.originalLevel, 'L1');
+  assert.equal(bareBefore.originalConfidence, 50);
+  assert.equal(bareAfter.originalLevel, 'L1');
+  assert.equal(bareAfter.originalConfidence, 50);
+
+  const eff20 = Date.parse('2026-12-30T20:00:00+08:00');
+  const win21 = Date.parse('2026-12-30T21:00:00+08:00');
+  const dualTimeEv = {
+    source: 'codex-reset-cn',
+    kind: 'reset',
+    publishedAt: Date.parse('2026-12-30T14:00:00+08:00'),
+    effectiveAt: eff20,
+    windowEndAt: win21,
+    title: '今晚重置预告',
+  };
+  const origDual = evaluateOriginalClassification(dualTimeEv);
+  const dualBefore = applyTimeAndSupersedeState(origDual, {}, Date.parse('2026-12-30T18:00:00+08:00'));
+  const dualBetween = applyTimeAndSupersedeState(origDual, {}, Date.parse('2026-12-30T20:30:00+08:00'));
+  const dualAfter = applyTimeAndSupersedeState(origDual, {}, Date.parse('2026-12-30T22:00:00+08:00'));
+  assert.equal(origDual.targetResetAt, eff20);
+  assert.equal(dualBefore.targetResetAt, eff20);
+  assert.equal(dualBetween.targetResetAt, eff20);
+  assert.equal(dualAfter.targetResetAt, eff20);
+  assert.equal(dualBefore.expired, false);
+  assert.equal(dualBetween.expired, true);
+  assert.equal(dualBetween.expiredReason, 'passed_target');
+  assert.equal(dualAfter.expired, true);
+  assert.equal(dualAfter.originalLevel, 'L3');
+  assert.equal(dualAfter.originalConfidence, 90);
 });
