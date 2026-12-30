@@ -85,7 +85,7 @@ function findUnescapedQuote(str, quoteChar, startIdx = 1) {
   return -1;
 }
 
-function advanceQuoteState(line, from, to, state) {
+function advanceScanState(line, from, to, state) {
   for (let i = from; i < to; i += 1) {
     const ch = line[i];
     if (ch === '\\') {
@@ -94,29 +94,43 @@ function advanceQuoteState(line, from, to, state) {
     }
     if (ch === '"') {
       if (!state.inSingle) state.inDouble = !state.inDouble;
-    } else if (ch === "'") {
+      continue;
+    }
+    if (ch === "'") {
       if (state.inDouble) continue;
       const isWordApostrophe = i > 0
         && i + 1 < line.length
         && /[A-Za-z]/.test(line[i - 1])
         && /[A-Za-z]/.test(line[i + 1]);
       if (!isWordApostrophe) state.inSingle = !state.inSingle;
+      continue;
     }
+    if (state.inDouble || state.inSingle) continue;
+    if (ch === '{') state.outerBraces += 1;
+    else if (ch === '}') { if (state.outerBraces > 0) state.outerBraces -= 1; }
+    else if (ch === '[') state.outerBrackets += 1;
+    else if (ch === ']') { if (state.outerBrackets > 0) state.outerBrackets -= 1; }
+    else if (ch === '(') state.outerParens += 1;
+    else if (ch === ')') { if (state.outerParens > 0) state.outerParens -= 1; }
   }
 }
 
-function isCookieTerminator(ch, quoteState) {
-  if (ch === '}' || ch === ']' || ch === ')') return true;
-  if (quoteState.inDouble && ch === '"') return true;
-  if (quoteState.inSingle && ch === "'") return true;
+function isPairedOuterCookieTerminator(ch, state) {
+  if (state.inDouble) return ch === '"';
+  if (state.inSingle) return ch === "'";
+  if (ch === '}') return state.outerBraces > 0;
+  if (ch === ']') return state.outerBrackets > 0;
+  if (ch === ')') return state.outerParens > 0;
   return false;
 }
+
+const COOKIE_QUOTED_MARKER_RE = /^(?:"\[REDACTED\]"|'\[REDACTED\]')/;
 
 function redactKvLine(line) {
   if (!line) return line;
   let out = '';
   let cursor = 0;
-  const quoteState = { inDouble: false, inSingle: false };
+  const scanState = { inDouble: false, inSingle: false, outerBraces: 0, outerBrackets: 0, outerParens: 0 };
   KV_PREFIX_RE.lastIndex = 0;
   while (cursor < line.length) {
     KV_PREFIX_RE.lastIndex = cursor;
@@ -128,23 +142,109 @@ function redactKvLine(line) {
     const prefix = match[1];
     const start = match.index;
     const keyEnd = start + prefix.length;
-    advanceQuoteState(line, cursor, keyEnd, quoteState);
+    advanceScanState(line, cursor, keyEnd, scanState);
     out += line.slice(cursor, keyEnd);
 
     const rest = line.slice(keyEnd);
     const isCookie = COOKIE_KEY_PREFIX_RE.test(prefix);
-    const markerMatch = REDACTED_MARKER_RE.exec(rest);
-    if (markerMatch) {
-      const afterMarker = rest[markerMatch[0].length] ?? '';
-      const safeCookieEnd = !isCookie
-        || !markerMatch[0].startsWith('[REDACTED]')
-        || afterMarker === ''
-        || isCookieTerminator(afterMarker, quoteState);
-      if (safeCookieEnd) {
-        out += markerMatch[0];
-        cursor = keyEnd + markerMatch[0].length;
+
+    if (isCookie) {
+      const inQuote = scanState.inDouble || scanState.inSingle;
+      // (a) Empty value or paired outer boundary
+      if (rest === '' || isPairedOuterCookieTerminator(rest[0], scanState)) {
+        cursor = keyEnd;
         continue;
       }
+      // (b) Idempotent already-redacted Cookie marker (';' is NOT a safe terminator)
+      if (!inQuote) {
+        const quotedMarker = COOKIE_QUOTED_MARKER_RE.exec(rest);
+        if (quotedMarker) {
+          const after = rest[quotedMarker[0].length] ?? '';
+          if (after === '' || /\s/.test(after) || after === ',' || isPairedOuterCookieTerminator(after, scanState)) {
+            out += quotedMarker[0];
+            cursor = keyEnd + quotedMarker[0].length;
+            continue;
+          }
+        }
+      } else if (rest.startsWith('[REDACTED]')) {
+        const outerQuote = scanState.inDouble ? '"' : "'";
+        if ((rest[10] ?? '') === outerQuote) {
+          out += '[REDACTED]';
+          cursor = keyEnd + 10;
+          continue;
+        }
+      }
+      // (c) Valid standalone quoted Cookie (e.g. JSON {"cookie": "a=1; b=2", "ok": true}); ';' continues to (d)
+      if (!inQuote && (rest[0] === '"' || rest[0] === "'")) {
+        const closeIdx = findUnescapedQuote(rest, rest[0], 1);
+        if (closeIdx > 0) {
+          const after = rest[closeIdx + 1] ?? '';
+          if (after === '' || /\s/.test(after) || after === ',' || isPairedOuterCookieTerminator(after, scanState)) {
+            out += `${rest[0]}[REDACTED]${rest[0]}`;
+            cursor = keyEnd + closeIdx + 1;
+            continue;
+          }
+        }
+      }
+      // (d) Full Cookie consumption tracking local quotes & nested brackets until paired outer boundary or EOL
+      let endRel = rest.length;
+      let localDouble = false;
+      let localSingle = false;
+      let localBraces = 0;
+      let localBrackets = 0;
+      let localParens = 0;
+      for (let i = 0; i < rest.length; i += 1) {
+        const ch = rest[i];
+        if (ch === '\\') {
+          if (i + 1 < rest.length) i += 1;
+          continue;
+        }
+        if (inQuote) {
+          if ((scanState.inDouble && ch === '"') || (scanState.inSingle && ch === "'")) {
+            endRel = i;
+            break;
+          }
+          continue;
+        }
+        if (localDouble) {
+          if (ch === '"') localDouble = false;
+          continue;
+        }
+        if (localSingle) {
+          if (ch === "'") localSingle = false;
+          continue;
+        }
+        if (ch === '"') { localDouble = true; continue; }
+        if (ch === "'") { localSingle = true; continue; }
+        if (ch === '{') { localBraces += 1; continue; }
+        if (ch === '[') { localBrackets += 1; continue; }
+        if (ch === '(') { localParens += 1; continue; }
+        if (ch === '}') {
+          if (localBraces > 0) localBraces -= 1;
+          else if (scanState.outerBraces > 0) { endRel = i; break; }
+          continue;
+        }
+        if (ch === ']') {
+          if (localBrackets > 0) localBrackets -= 1;
+          else if (scanState.outerBrackets > 0) { endRel = i; break; }
+          continue;
+        }
+        if (ch === ')') {
+          if (localParens > 0) localParens -= 1;
+          else if (scanState.outerParens > 0) { endRel = i; break; }
+          continue;
+        }
+      }
+      out += inQuote ? '[REDACTED]' : '"[REDACTED]"';
+      cursor = keyEnd + endRel;
+      continue;
+    }
+
+    const markerMatch = REDACTED_MARKER_RE.exec(rest);
+    if (markerMatch) {
+      out += markerMatch[0];
+      cursor = keyEnd + markerMatch[0].length;
+      continue;
     }
     if (rest === '' || KV_DELIM_SET.has(rest[0])) {
       cursor = keyEnd;
@@ -158,14 +258,14 @@ function redactKvLine(line) {
     const first = rest[0];
     if (first === '"' || first === "'") {
       const nextCh = rest[1] ?? '';
-      const inOuterQuote = first === '"' ? quoteState.inDouble : quoteState.inSingle;
+      const inOuterQuote = first === '"' ? scanState.inDouble : scanState.inSingle;
       const isClosingOuterQuote =
         rest.length === 1 ||
         (inOuterQuote && (nextCh === '' || /[\s,;<>\]})]/.test(nextCh)));
       if (isClosingOuterQuote) {
         out += first;
-        if (first === '"') quoteState.inDouble = !quoteState.inDouble;
-        else quoteState.inSingle = !quoteState.inSingle;
+        if (first === '"') scanState.inDouble = !scanState.inDouble;
+        else scanState.inSingle = !scanState.inSingle;
         cursor = keyEnd + 1;
         continue;
       }
@@ -177,25 +277,6 @@ function redactKvLine(line) {
         out += `${first}[REDACTED]${first}`;
         cursor = line.length;
       }
-      continue;
-    }
-
-    if (isCookie) {
-      let endRel = rest.length;
-      const scanStart = rest.startsWith('[REDACTED]') ? 10 : 0;
-      for (let i = scanStart; i < rest.length; i += 1) {
-        const ch = rest[i];
-        if (ch === '\\') {
-          if (i + 1 < rest.length) i += 1;
-          continue;
-        }
-        if (isCookieTerminator(ch, quoteState)) {
-          endRel = i;
-          break;
-        }
-      }
-      out += '[REDACTED]';
-      cursor = keyEnd + endRel;
       continue;
     }
 

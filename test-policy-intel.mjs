@@ -2937,10 +2937,15 @@ test('R7 P1-1 + P1-2 + P2-1 + P2-2: line-boundary KV redactor, full verdict-fing
 });
 
 test('R8 P1-1 + P2-3 + P2-4: fail-closed O(N) KV redactor (Cookie, unquoted base64, escaped quotes) across all exits & latest committed eval guard in alert loop', async (t) => {
-  // 1) R8-P1-1 + P2-3: Fail-closed KV scanner direct checks + linear-time smoke test
-  assert.equal(redactSensitiveText('Cookie: sid=DEMO_CANARY; session=DEMO_SESS'), 'Cookie: [REDACTED]');
-  assert.equal(redactSensitiveText('Cookie: [REDACTED]; session=DEMO_SESS'), 'Cookie: [REDACTED]');
-  assert.equal(cleanRedactedText(cleanRedactedText('Cookie: sid=DEMO_CANARY; session=DEMO_SESS')), 'Cookie: [REDACTED]');
+  // 1) R8/R9 P1-1 + P2-1 + P2-3: Priority Cookie grammar, paired outer boundaries, byte-idempotent cleanRedactedText, and 500 quoted sensitive KV pairs
+  assert.equal(redactSensitiveText('Cookie: sid=DEMO_CANARY; session=DEMO_SESS'), 'Cookie: "[REDACTED]"');
+  assert.equal(redactSensitiveText('Cookie: [REDACTED]; session=DEMO_SESS'), 'Cookie: "[REDACTED]"');
+  assert.equal(redactSensitiveText('Cookie: sid=[REDACTED]; session=DEMO_B'), 'Cookie: "[REDACTED]"');
+  assert.equal(redactSensitiveText('Cookie: token=DEMO_A; sid=DEMO_B'), 'Cookie: "[REDACTED]"');
+  assert.equal(redactSensitiveText('Cookie: "sid=DEMO_A"; session=DEMO_B'), 'Cookie: "[REDACTED]"');
+  assert.equal(redactSensitiveText('Cookie: "[REDACTED]"; session=DEMO_B'), 'Cookie: "[REDACTED]"');
+  assert.equal(redactSensitiveText('{"cookie": "sid=DEMO_A; b=2", "ok": true}'), '{"cookie": "[REDACTED]", "ok": true}');
+  assert.equal(cleanRedactedText(cleanRedactedText('Cookie: sid=DEMO_CANARY; session=DEMO_SESS')), 'Cookie: "[REDACTED]"');
   assert.equal(redactSensitiveText('access_token: QUJDRA=='), 'access_token: [REDACTED]');
   assert.equal(redactSensitiveText('password="foo\\"bar" safe=ok'), 'password="[REDACTED]" safe=ok');
   assert.equal(redactSensitiveText('password="foo\\\\" safe=ok'), 'password="[REDACTED]" safe=ok');
@@ -2950,14 +2955,31 @@ test('R8 P1-1 + P2-3 + P2-4: fail-closed O(N) KV redactor (Cookie, unquoted base
   assert.equal(redactSensitiveText('note="ends with token=" access_token="DEMO_CANARY"'), 'note="ends with token=" access_token="[REDACTED]"');
   assert.equal(redactSensitiveText('note ends with token='), 'note ends with token=');
 
-  // Linear-time smoke check on 500 repeated KV pairs (must stay well under 250ms, no O(N^2) blowup)
-  const longLine = Array.from({ length: 500 }, (_, i) => `k${i}="v${i}" token=`).join(' ') + ' access_token="DEMO_END"';
+  // Strict double-clean idempotency assertions for Cookie + multiline + outer braces
+  const cookieMulti1 = cleanRedactedText('Cookie: sid=DEMO_A\nsafe tail');
+  const cookieMulti2 = cleanRedactedText(cookieMulti1);
+  assert.strictEqual(cookieMulti2, cookieMulti1);
+  assert.equal(cookieMulti2.includes('DEMO_A'), false);
+  assert.equal(cookieMulti2.includes('safe tail'), true);
+
+  const cookieQuoted1 = cleanRedactedText('note="Cookie: sid=DEMO_A; a=1" tail=ok');
+  assert.strictEqual(cleanRedactedText(cookieQuoted1), cookieQuoted1);
+  assert.equal(cookieQuoted1.includes('DEMO_A'), false);
+  assert.equal(cookieQuoted1.includes('tail=ok'), true);
+
+  const cookieBrace1 = cleanRedactedText('{Cookie: sid=DEMO_A; b=2} after=ok');
+  assert.strictEqual(cleanRedactedText(cookieBrace1), cookieBrace1);
+  assert.equal(cookieBrace1.includes('DEMO_A'), false);
+  assert.equal(cookieBrace1.includes('} after=ok'), true);
+
+  // 500 real quoted sensitive KV pairs (all 500 redacted, zero SECRET_ leaks, loose O(N) smoke < 1000ms)
+  const longLine = Array.from({ length: 500 }, (_, i) => `access_token="SECRET_${i}"`).join(' ');
   const tStart = performance.now();
   const longOut = redactSensitiveText(longLine);
   const elapsedMs = performance.now() - tStart;
-  assert.equal(longOut.includes('DEMO_END'), false);
-  assert.equal(longOut.includes('access_token="[REDACTED]"'), true);
-  assert.ok(elapsedMs < 250, `O(N) redactor took too long: ${elapsedMs.toFixed(1)}ms`);
+  assert.equal((longOut.match(/access_token="\[REDACTED\]"/g) || []).length, 500);
+  assert.equal(longOut.includes('SECRET_'), false);
+  assert.ok(elapsedMs < 1000, `O(N) redactor took too long: ${elapsedMs.toFixed(1)}ms`);
 
   // Multi-exit end-to-end check: main override stdin, history, HTTP /monitor, HTTP /recommendation, MCP rotator_set_recommendation, repeated cleanRedactedText
   const r8Sends = [];
@@ -2987,11 +3009,11 @@ test('R8 P1-1 + P2-3 + P2-4: fail-closed O(N) KV redactor (Cookie, unquoted base
   const r8Base = `http://127.0.0.1:${r8Started.port}`;
 
   const secretSamples = [
-    'R8_COOKIE Cookie: sid=DEMO_CANARY; session=DEMO_SESS',
+    'Cookie: sid=DEMO_CANARY; session=DEMO_SESS',
     'R8_B64 access_token: QUJDRA==',
-    'R8_ESC_D password="foo\\"bar" safe=ok',
-    "R8_ESC_S password='foo\\'bar' safe=ok",
-    'R8_QCOOKIE note="Cookie: sid=DEMO_CANARY; a=1" tail=ok',
+    'password="foo\\"bar" safe=ok',
+    "password='foo\\'bar' safe=ok",
+    'note="Cookie: sid=DEMO_CANARY; a=1" tail=ok',
   ].join('\n');
 
   await r8Mon.setRecommendation(
@@ -3016,22 +3038,32 @@ test('R8 P1-1 + P2-3 + P2-4: fail-closed O(N) KV redactor (Cookie, unquoted base
   })).json();
   const r8McpParsed = JSON.parse(r8Mcp.result.content[0].text);
   const r8Recleaned = cleanRedactedText(r8McpParsed.recommendation.reason);
-  assert.equal(r8McpParsed.recommendation.reason.includes('safe=ok'), true);
-  assert.equal(r8McpParsed.recommendation.reason.includes('tail=ok'), true);
-  assert.equal(r8Recleaned.includes('safe=ok'), true);
-  assert.equal(r8Recleaned.includes('tail=ok'), true);
-  assert.equal(r8HttpRec.recommendation.reason.includes('safe=ok'), true);
-  assert.equal(r8Mon.snapshot().recommendationHistory.some((h) => h.reason.includes('tail=ok')), true);
+  assert.strictEqual(cleanRedactedText(r8Recleaned), r8Recleaned);
+  for (const label of ['R8_B64', 'safe=ok', 'tail=ok']) {
+    assert.equal(r8McpParsed.recommendation.reason.includes(label), true, `MCP missing ${label}`);
+    assert.equal(r8Recleaned.includes(label), true, `recleaned missing ${label}`);
+    assert.equal(r8HttpRec.recommendation.reason.includes(label), true, `HTTP rec missing ${label}`);
+    assert.equal(r8HttpMon.includes(label), true, `HTTP monitor missing ${label}`);
+    assert.equal(r8Sends.some((s) => s.to === 'bot:leader' && s.stdin.includes(label)), true, `main stdin missing ${label}`);
+    assert.equal(r8Mon.snapshot().recommendationHistory.some((h) => h.reason.includes(label)), true, `history missing ${label}`);
+  }
+  assert.equal(r8McpParsed.recommendation.reason.includes(']]'), false);
+  assert.equal(r8Recleaned.includes(']]'), false);
 
   const r8All = JSON.stringify({ r8Sends, r8HttpRec, r8HttpMon, r8McpParsed, r8Recleaned, snap: r8Mon.snapshot() });
   for (const needle of ['DEMO_CANARY', 'DEMO_SESS', 'sid=', 'QUJDRA==', 'foo\\"bar', "foo\\'bar", 'foo', 'bar']) {
     assert.equal(r8All.includes(needle), false, `leaked needle ${needle}`);
   }
 
-  // 2) R8-P2-4: Alert loop uses latest committed eval for factsLine and skips non-intel alerts resolved by a newer eval
-  for (const mode of ['refresh_facts', 'resolve_second']) {
+  // 2) R8/R9 P2-2 + P2-4: liveFactsLine refresh, recovery skip, same-direction headline update, hysteresis deadband (9%->15%), and q1 scenarios
+  for (const mode of ['refresh_facts', 'resolve_second', 'drop_5_to_3', 'deadband_9_to_15', 'q1_recover', 'q1_update_5h']) {
     let cWk = 5;
-    let a5h = 5;
+    let c5h = 5;
+    let a5h = mode === 'deadband_9_to_15' ? 9 : 5;
+    let q1Snap = mode.startsWith('q1_')
+      ? { gptBlocked: true, status: 'blocked', lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'fail', totalValid: 10, totalDegraded: 5, hitRate: 0.5 }, routingStatus: { linked: true } }
+      : PASS_Q1;
+    const isQ1Mode = mode.startsWith('q1_');
     const sends = [];
     let send1StartedRes;
     const send1Started = new Promise((res) => { send1StartedRes = res; });
@@ -3040,7 +3072,14 @@ test('R8 P1-1 + P2-3 + P2-4: fail-closed O(N) KV redactor (Cookie, unquoted base
     let monRef = null;
     monRef = createPoolMonitor({
       storage: makeMemoryStorage(),
-      codex: { read: async () => makeState([{ id: 'pro1', planType: 'pro_200', valid: true, fiveHour: null, weekly: { remaining: cWk, valid: true, resetsAt: BASE_NOW + 48 * HOUR } }]) },
+      codex: {
+        read: async () => makeState(
+          isQ1Mode
+            ? [makeAccount('c1', c5h, 80, { planType: 'plus' })]
+            : [{ id: 'pro1', planType: 'pro_200', valid: true, fiveHour: null, weekly: { remaining: cWk, valid: true, resetsAt: BASE_NOW + 48 * HOUR } }],
+          { q1: q1Snap },
+        ),
+      },
       antigravity: { read: async () => makeState([makeAccount('g1', a5h, 80, { planType: 'Google AI Pro' })]) },
       dispatcher: createSessionDispatcher({
         storage: makeMemoryStorage(),
@@ -3059,14 +3098,32 @@ test('R8 P1-1 + P2-3 + P2-4: fail-closed O(N) KV redactor (Cookie, unquoted base
       now: () => BASE_NOW,
     });
     await monRef.setConfig({ mainBotName: 'leader', mainChatId: 'c1', pushEnabled: true, maxDailyPushes: 10, pushCooldownMinutes: 1 });
-    cWk = 60; a5h = 70;
-    await monRef.evaluate({ allowDispatch: true }); // baseline
-    cWk = 5; a5h = 5;
+    if (isQ1Mode) {
+      c5h = 60; a5h = 70; q1Snap = PASS_Q1;
+      await monRef.evaluate({ allowDispatch: true }); // baseline
+      c5h = 5; a5h = 70;
+      q1Snap = { gptBlocked: true, status: 'blocked', lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'fail', totalValid: 10, totalDegraded: 5, hitRate: 0.5 }, routingStatus: { linked: true } };
+    } else {
+      cWk = 60; a5h = 70;
+      await monRef.evaluate({ allowDispatch: true }); // baseline
+      cWk = 5; a5h = mode === 'deadband_9_to_15' ? 9 : 5;
+    }
     const evalP = monRef.evaluate({ allowDispatch: true });
     await send1Started;
     // Commit a newer observation-only evaluation while alert #1 is in flight!
-    cWk = 60;
-    a5h = mode === 'resolve_second' ? 40 : 5;
+    if (mode === 'refresh_facts') {
+      cWk = 60; a5h = 5;
+    } else if (mode === 'resolve_second') {
+      cWk = 60; a5h = 40;
+    } else if (mode === 'drop_5_to_3') {
+      cWk = 60; a5h = 3;
+    } else if (mode === 'deadband_9_to_15') {
+      cWk = 60; a5h = 15;
+    } else if (mode === 'q1_recover') {
+      q1Snap = PASS_Q1;
+    } else if (mode === 'q1_update_5h') {
+      c5h = 12;
+    }
     await monRef.evaluate({ allowDispatch: false });
     releaseSend1();
     await evalP;
@@ -3076,8 +3133,22 @@ test('R8 P1-1 + P2-3 + P2-4: fail-closed O(N) KV redactor (Cookie, unquoted base
       assert.match(sends[1].subject, /AGY/);
       assert.match(sends[1].body, /8\.4亿 Astra/, 'alert #2 factsLine must reflect newer committed eval (60% Pro200 = 8.4亿)');
       assert.equal(sends[1].body.includes('0.7亿 Astra'), false);
-    } else {
+    } else if (mode === 'resolve_second') {
       assert.equal(sends.length, 1, 'alert #2 (agy_exhausted) must be skipped when newer committed eval recovered AGY to 40%');
+    } else if (mode === 'drop_5_to_3') {
+      assert.equal(sends.length, 2);
+      assert.match(sends[1].subject, /AGY 5h 均余降至 3%/);
+      assert.equal(sends[1].subject.includes('5%'), false);
+    } else if (mode === 'deadband_9_to_15') {
+      assert.equal(sends.length, 2, '15% is still inside <25% hysteresis deadband and must still send');
+      assert.match(sends[1].subject, /AGY 5h 均余降至 15%/);
+      assert.equal(sends[1].subject.includes('9%'), false);
+    } else if (mode === 'q1_recover') {
+      assert.equal(sends.length, 1, 'q1_blocked must be skipped when q1 recovered to ok during alert #1');
+    } else if (mode === 'q1_update_5h') {
+      assert.equal(sends.length, 2);
+      assert.match(sends[1].subject, /公司 q1 降智已熔断 · Codex 5h 12%/);
+      assert.equal(sends[1].subject.includes('5%'), false);
     }
   }
 });
