@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { createCockpitCli } from '../../clients/cockpit-cli.mjs';
 import { CockpitError, createCockpitCodexSource, normalizedEmail } from '../../clients/cockpit-client.mjs';
 import { executeCodexCockpitSync, previewCodexCockpitSync } from '../../clients/cockpit-orca-sync.mjs';
 import { explain, OrcaFailure, refusal, runOrca } from '../../clients/orca-cli.mjs';
@@ -18,7 +19,20 @@ import {
 import { chooseAutomaticTarget, extractCodexWindows, rankAccounts } from '../../core/quota-policy.mjs';
 import { createSafetyTracker } from '../../core/safety.mjs';
 import { cleanText, createHistoryStore, maskableLabel, sanitizeExcluded } from '../../core/switch-history.mjs';
-import { parseCodexOrcaSnapshot, parseCodexSelectResult, withCodexOrcaIdentity } from './accounts.mjs';
+import {
+  isCodexApiKeyAccount,
+  parseCodexOrcaSnapshot,
+  parseCodexSelectResult,
+  withCodexOrcaIdentity,
+} from './accounts.mjs';
+import {
+  defaultCockpitLocalAccessPath,
+  detectCockpitManagedMode,
+  readCockpitLocalAccess,
+} from './cockpit-local-access.mjs';
+import { createCodexIqMonitor } from './iq-monitor.mjs';
+import { createQ1Monitor } from './q1-monitor.mjs';
+import { createQ1Proxy, DEFAULT_Q1_PROXY_PORT, DEFAULT_Q1_UPSTREAM_URL } from './q1-proxy.mjs';
 import {
   applyCustomProviderFallback,
   applyOpenAiRelayFallback,
@@ -41,6 +55,9 @@ const LIST_ALL = ['account', 'list', '--json'];
 const PREF_KEY = 'codex-panel-preferences';
 const HISTORY_KEY = 'codex-switch-history';
 const RESET_LEDGER_KEY = 'codex-reset-credit-ledger';
+const IQ_LOGS_KEY = 'codex-iq-logs';
+const IQ_LOGS_LIMIT = 50;
+const LOW_CAPACITY_ALERT_COOLDOWN_MS = 30 * 60_000;
 const RESET_LEDGER_LIMIT = 40;
 const MAX_AUTO_REDEEM_ATTEMPTS = 2;
 
@@ -94,14 +111,36 @@ export function createCodexController(orca, {
   now = Date.now,
   readCockpit = createCockpitCodexSource({ now }),
   codexConfigPath = defaultCodexConfigPath(),
+  localAccessPath = undefined,
+  readLocalAccess = null,
   env = process.env,
   redeemResetCredit = consumeCodexResetCredit,
   resolveAccountHome = resolveCodexAccountHome,
   sseRelay = null,
+  cockpitCli = null,
+  iqMonitor: injectedIqMonitor = null,
+  q1Proxy: injectedQ1Proxy = null,
+  q1Monitor: injectedQ1Monitor = null,
+  q1RunBatch = undefined,
+  q1ApiKey = undefined,
+  q1ProvidersPath = undefined,
+  enableIqMonitor = false,
+  enableQ1Monitor = false,
   previewSyncFromCockpit = (opts) => previewCodexCockpitSync({ env, ...opts }),
   runSyncFromCockpit = (opts) => executeCodexCockpitSync({ env, ...opts }),
 } = {}) {
   const relay = sseRelay ?? createCodexSseRelay({ log: (msg) => orca.log(msg) });
+  const resolvedLocalAccessPath = localAccessPath ?? defaultCockpitLocalAccessPath({ env });
+  const loadLocalAccess = readLocalAccess ?? (() => readCockpitLocalAccess(resolvedLocalAccessPath));
+  const resolvedCli = cockpitCli ?? (enableIqMonitor ? createCockpitCli({ env }) : null);
+  const ownsQ1Proxy = !injectedQ1Proxy && Boolean(enableQ1Monitor);
+  const q1Proxy = injectedQ1Proxy ?? (enableQ1Monitor
+    ? createQ1Proxy({
+        preferredPort: DEFAULT_Q1_PROXY_PORT,
+        upstreamBaseUrl: DEFAULT_Q1_UPSTREAM_URL,
+        log: (msg) => orca.log(msg),
+      })
+    : null);
   let prefs = {
     auto: false,
     automationMode: 'plugin',
@@ -122,8 +161,11 @@ export function createCodexController(orca, {
     excludedKeys: [],
   };
   let resetLedger = {};
+  let iqLogs = [];
+  let lowCapacityNotifiedAt = 0;
   let raw = null;
   let configState = readCodexConfigState(codexConfigPath);
+  let localAccessState = loadLocalAccess();
   let activeSince = null;
   let checkedAt = null;
   let error = null;
@@ -136,6 +178,78 @@ export function createCodexController(orca, {
   let statusQueue = Promise.resolve();
   let noticeSeq = 0;
   let lastSwitchNotice = null;
+
+  function appendIqLog(entry) {
+    if (!entry || typeof entry !== 'object') return;
+    const item = {
+      id: `${now()}-${Math.random().toString(16).slice(2, 8)}`,
+      source: entry.source || 'codex-iq',
+      kind: entry.kind || 'info',
+      accountId: entry.accountId || null,
+      message: cleanText(entry.message) || '',
+      at: Number.isFinite(entry.at) ? entry.at : now(),
+      ...(entry.batchId ? { batchId: entry.batchId } : {}),
+    };
+    iqLogs = [item, ...iqLogs].slice(0, IQ_LOGS_LIMIT);
+    void Promise.resolve().then(() => orca.storage.set(IQ_LOGS_KEY, iqLogs)).catch(() => {});
+  }
+
+  function isCockpitManaged() {
+    return detectCockpitManagedMode(configState, localAccessState);
+  }
+
+  function getAccountsForIq() {
+    if (!raw?.accounts?.length) return [];
+    const at = now();
+    const ranked = rankAccounts(raw, at, rankingOptions());
+    const poolIds = new Set(localAccessState?.accountIds || []);
+    return ranked.accounts.map((item, idx) => {
+      const rawEntry = raw.accounts.find((entry) => entry.id === item.id);
+      return {
+        id: item.id,
+        email: rawEntry?.email ?? null,
+        label: formatCodexLabel(rawEntry ?? { id: item.id }, idx, prefs.masked),
+        inApiPool: poolIds.has(item.id),
+        isApiKeyAccount: isCodexApiKeyAccount(rawEntry),
+        excluded: item.excluded,
+        fiveHour: item.fiveHour,
+        weekly: item.weekly,
+        valid: item.valid,
+      };
+    });
+  }
+
+  const iqMonitor = injectedIqMonitor ?? ((resolvedCli)
+    ? createCodexIqMonitor({
+        storage: orca.storage,
+        cli: resolvedCli,
+        now,
+        getAccounts: getAccountsForIq,
+        isManaged: isCockpitManaged,
+        onChanged: () => { if (!disposed) publish(); },
+        onLog: appendIqLog,
+        onPoolChanged: () => {
+          localAccessState = loadLocalAccess();
+          if (!disposed) publish();
+        },
+        notify: (title, body) => notify(title, body),
+      })
+    : null);
+
+  const q1Monitor = injectedQ1Monitor ?? ((enableQ1Monitor || q1RunBatch || q1ApiKey !== undefined)
+    ? createQ1Monitor({
+        storage: orca.storage,
+        proxy: q1Proxy,
+        ...(q1RunBatch ? { runBatch: q1RunBatch } : {}),
+        ...(q1ApiKey !== undefined ? { resolveApiKey: () => q1ApiKey } : {}),
+        ...(q1ProvidersPath ? { providersPath: q1ProvidersPath } : {}),
+        env,
+        now,
+        onChanged: () => { if (!disposed) publish(); },
+        onLog: appendIqLog,
+        notify: (title, body) => notify(title, body),
+      })
+    : null);
 
   const autoContinuer = createAutoContinueRunner({
     agent: 'codex',
@@ -218,8 +332,12 @@ export function createCodexController(orca, {
     Promise.resolve().then(() => orca.storage.get(PREF_KEY)).catch(() => null),
     Promise.resolve().then(() => orca.storage.get(HISTORY_KEY)).catch(() => null),
     Promise.resolve().then(() => orca.storage.get(RESET_LEDGER_KEY)).catch(() => null),
-  ]).then(async ([saved, savedHistory, savedLedger]) => {
+    Promise.resolve().then(() => orca.storage.get(IQ_LOGS_KEY)).catch(() => null),
+    iqMonitor?.ready ?? Promise.resolve(),
+    q1Monitor?.ready ?? Promise.resolve(),
+  ]).then(async ([saved, savedHistory, savedLedger, savedIqLogs]) => {
     configState = readCodexConfigState(codexConfigPath);
+    localAccessState = loadLocalAccess();
     const origin = sanitizeFallbackOrigin(saved?.fallbackOrigin);
     const fallbackMode = saved?.fallbackMode === 'openai-relay' ||
       saved?.fallbackMode === 'custom-provider' ||
@@ -257,6 +375,9 @@ export function createCodexController(orca, {
     if (savedLedger && typeof savedLedger === 'object' && !Array.isArray(savedLedger)) {
       resetLedger = { ...savedLedger };
     }
+    if (Array.isArray(savedIqLogs)) {
+      iqLogs = savedIqLogs.filter((entry) => entry && typeof entry === 'object').slice(0, IQ_LOGS_LIMIT);
+    }
     historyStore.load(savedHistory);
 
     if (originStillActive && origin?.kind === 'openai-relay' && !disposed) {
@@ -265,6 +386,15 @@ export function createCodexController(orca, {
         await savePrefs({ ...prefs, fallbackOrigin: updatedOrigin });
       }
     }
+
+    if (!disposed && enableQ1Monitor && ownsQ1Proxy && q1Proxy && q1Monitor) {
+      const q1Cfg = q1Monitor.snapshot()?.config;
+      void q1Proxy.start({ port: q1Cfg?.proxyPort ?? DEFAULT_Q1_PROXY_PORT }).catch((err) => {
+        orca.log(explain(err, '无法启动 q1 本地透明熔断代理。'));
+      });
+    }
+    if (!disposed && enableIqMonitor && iqMonitor) iqMonitor.start();
+    if (!disposed && enableQ1Monitor && q1Monitor) q1Monitor.start();
   });
 
   async function saveResetLedger(next) {
@@ -375,6 +505,7 @@ export function createCodexController(orca, {
 
   function syncConfigState() {
     configState = readCodexConfigState(codexConfigPath);
+    localAccessState = loadLocalAccess();
     let nextPrefs = prefs;
     let dirty = false;
     if (nextPrefs.fallbackOrigin && !configState.error && !isOriginStillActive(nextPrefs.fallbackOrigin, configState)) {
@@ -414,30 +545,30 @@ export function createCodexController(orca, {
       : 'Cockpit 缓存模式（只读 Cockpit 缓存，不触发 Cockpit 自动切号）';
   }
 
-  function buildDiagnostics(providerStatus, ranked) {
+  function buildDiagnostics(providerStatus, ranked, managed = false) {
     const items = [];
-    if (prefs.automationMode === 'orca-native') {
+    if (prefs.automationMode === 'orca-native' && !managed) {
       items.push({
         tone: 'info',
         title: '当前处于「Orca 原生自动切号」协调模式',
         body: '插件仅提供额度监控、综合评分、回血倒计时与手动切换；触限自动切号和终端续接由 Orca 设置中的「Switch accounts automatically」负责。',
       });
     }
-    if (raw?.systemDefaultDuplicateOf && raw?.rawActiveHostId === null) {
+    if (raw?.systemDefaultDuplicateOf && raw?.rawActiveHostId === null && !managed) {
       items.push({
         tone: 'info',
         title: 'System Default 与托管账号已自动去重',
         body: 'Orca 当前选中 System Default（~/.codex），其底层 ChatGPT 账号与已保存的托管账号相同，插件已合并去重避免无效切号。',
       });
     }
-    if (providerStatus.activeFallbackKind === 'openai-relay' && !relay.status().running) {
+    if (providerStatus.activeFallbackKind === 'openai-relay' && !relay.status().running && !managed) {
       items.push({
         tone: 'warn',
         title: '本地 HTTP SSE 转发尚未就绪',
         body: 'Codex 已指向 API 保底模式，但本地 SSE 转发服务未运行。请点击刷新或重新切入 API 保底以恢复转发。',
       });
     }
-    if (providerStatus.activeFallbackKind === 'custom-provider' && prefs.source === 'orca' &&
+    if (providerStatus.activeFallbackKind === 'custom-provider' && prefs.source === 'orca' && !managed &&
       (raw?.orcaOAuthUsageBlocked || !ranked.accounts.some((item) => item.valid))) {
       items.push({
         tone: 'warn',
@@ -445,7 +576,7 @@ export function createCodexController(orca, {
         body: '因为 ~/.codex/config.toml 的 model_provider 会被 Orca 镜像至各托管目录，建议切到「Cockpit 数据源」以持续监控 OAuth 账号回血并自动恢复。',
       });
     }
-    if (providerStatus.activeFallbackKind === 'external-provider') {
+    if (providerStatus.activeFallbackKind === 'external-provider' && !managed) {
       items.push({
         tone: 'warn',
         title: `检测到 ~/.codex/config.toml 外部固定了 Provider「${providerStatus.providerLabel}」`,
@@ -489,6 +620,10 @@ export function createCodexController(orca, {
       : { accounts: [], current: null, best: null, alternative: null, allLow: false, eligibleCount: 0, usableCount: 0, nextRecovery: null };
     const { accounts, current, best, alternative, allLow, eligibleCount, usableCount, nextRecovery } = ranked;
     const providerStatus = resolveProviderStatus();
+    const cockpitManaged = isCockpitManaged();
+    const poolIds = new Set(Array.isArray(localAccessState?.accountIds) ? localAccessState.accountIds : []);
+    const iqSnap = iqMonitor?.snapshot?.() ?? null;
+    const q1Snap = q1Monitor?.snapshot?.() ?? null;
     const limit = safety.limitation(at);
     const inApiMode = providerStatus.mode === 'api';
     const autoFallbackActive = inApiMode && prefs.autoFallbackActive && providerStatus.activeFallbackKind !== 'external-provider';
@@ -496,16 +631,102 @@ export function createCodexController(orca, {
     const recoveryLabel = nextRecovery
       ? maskableLabel(prefs.masked, nextRecovery.email, `账号 ${nextRecovery.index + 1}`)
       : null;
+
+    const annotatedAccounts = accounts.map(({ id, index, active, updatedAt, fiveHour, weekly, monthly, monthlyOnly, valid, low, score, switchable, excluded }) => {
+      const rawEntry = raw?.accounts.find((item) => item.id === id);
+      const isApiKeyAccount = isCodexApiKeyAccount(rawEntry);
+      const inApiPool = poolIds.has(id);
+      const tags = Array.isArray(rawEntry?.tags) ? rawEntry.tags : [];
+      const iqState = iqSnap?.accounts?.[id] ?? null;
+      return {
+        id,
+        label: formatCodexLabel(rawEntry ?? { id }, index, prefs.masked),
+        workspaceLabel: rawEntry?.workspaceLabel ?? null,
+        planType: rawEntry?.planType ?? null,
+        resetCredits: rawEntry?.resetCredits ?? null,
+        isSystemDefault: Boolean(rawEntry?.isSystemDefault),
+        activeViaSystemDefault: Boolean(rawEntry?.activeViaSystemDefault),
+        active,
+        excluded,
+        updatedAt,
+        fiveHour,
+        weekly,
+        monthly,
+        monthlyOnly,
+        valid,
+        low,
+        score,
+        switchable,
+        unswitchableReason: rawEntry?.unswitchableReason ?? null,
+        inApiPool,
+        isApiKeyAccount,
+        tags,
+        cockpitManaged,
+        iq: iqState,
+      };
+    });
+
+    const summaryEligible = cockpitManaged
+      ? annotatedAccounts.filter((account) => account.inApiPool && !account.isApiKeyAccount && !account.excluded && account.valid)
+      : annotatedAccounts.filter((account) => !account.excluded && account.valid);
+    const validCount = summaryEligible.length;
+    const fiveHourTotal = Math.round(summaryEligible.reduce(
+      (sum, account) => sum + (Number.isFinite(account.fiveHour?.remaining) ? account.fiveHour.remaining : 0),
+      0,
+    ));
+    const weeklyTotal = Math.round(summaryEligible.reduce(
+      (sum, account) => sum + (Number.isFinite(account.weekly?.remaining) ? account.weekly.remaining : 0),
+      0,
+    ));
+    const poolOAuthAccounts = annotatedAccounts.filter((account) => account.inApiPool && !account.isApiKeyAccount);
+    const poolAvailableOAuthCount = poolOAuthAccounts.filter((account) =>
+      !account.excluded && account.valid && !account.low && account.iq?.status !== 'quarantined',
+    ).length;
+    const poolTotalCount = poolIds.size;
+    const quarantinedCount = annotatedAccounts.filter((account) =>
+      account.iq?.status === 'quarantined' ||
+      account.iq?.status === 'retesting' ||
+      account.iq?.status === 'reviving' ||
+      (Array.isArray(account.tags) && (account.tags.includes(iqSnap?.config?.degradedTag || '弱智') || account.tags.includes(iqSnap?.config?.quarantineTag || '隔离3天'))),
+    ).length;
+
     const poolSummary = {
       eligibleCount,
       usableCount,
+      validCount,
+      fiveHourTotal,
+      weeklyTotal,
+      poolTotalCount,
+      poolOAuthCount: poolOAuthAccounts.length,
+      poolAvailableOAuthCount,
+      totalAccountsCount: annotatedAccounts.length,
+      quarantinedCount,
       nextRecoveryAt: nextRecovery?.at ?? null,
       nextRecoveryLabel: recoveryLabel,
     };
-    const canAutoSwitch = prefs.auto && prefs.automationMode === 'plugin';
+
+    const q1Blocked = Boolean(q1Snap?.gptBlocked || q1Snap?.status === 'blocked');
+    const noFallbackLowAlert = cockpitManaged && q1Blocked && (poolAvailableOAuthCount <= 2 || fiveHourTotal < 150)
+      ? {
+          active: true,
+          poolAvailableOAuthCount,
+          fiveHourTotal,
+          message: `q1 保底已熔断，且托管池仅剩 ${poolAvailableOAuthCount} 个可用 OAuth（5h 汇总 ${fiveHourTotal}%），请立即关注或补充账号！`,
+        }
+      : null;
+    if (noFallbackLowAlert && at - lowCapacityNotifiedAt >= LOW_CAPACITY_ALERT_COOLDOWN_MS) {
+      lowCapacityNotifiedAt = at;
+      notify('Codex 无 API 保底低水位告警', noFallbackLowAlert.message);
+    } else if (!noFallbackLowAlert && lowCapacityNotifiedAt > 0 && !q1Blocked) {
+      lowCapacityNotifiedAt = 0;
+    }
+
+    const canAutoSwitch = prefs.auto && prefs.automationMode === 'plugin' && !cockpitManaged;
     let policy;
     if (providerStatus.error) policy = providerStatus.error;
-    else if (prefs.automationMode === 'orca-native') {
+    else if (cockpitManaged) {
+      policy = `当前由 Cockpit 托管路由（localhost:${localAccessState?.port ?? '—'}），插件仅提供汇总监控与测智隔离`;
+    } else if (prefs.automationMode === 'orca-native') {
       policy = 'Orca 原生模式：插件仅监控与推荐，由 Orca 原生自动切号接管';
     } else if (inApiMode) {
       if (providerStatus.activeFallbackKind === 'external-provider') {
@@ -630,13 +851,28 @@ export function createCodexController(orca, {
       identityUnavailable: raw?.identityUnavailable === true,
       wslCount: raw?.wslCount ?? 0,
       unswitchableCount,
-      unsyncedCockpitCount: prefs.source === 'cockpit'
+      cockpitManaged,
+      cockpitManagedPort: cockpitManaged ? localAccessState?.port ?? null : null,
+      localAccess: localAccessState
+        ? {
+            enabled: Boolean(localAccessState.enabled),
+            port: localAccessState.port ?? null,
+            accountIds: [...(localAccessState.accountIds || [])],
+            customRoutingRules: localAccessState.customRoutingRules || [],
+            accountModelRules: localAccessState.accountModelRules || [],
+          }
+        : null,
+      noFallbackLowAlert,
+      iq: iqSnap,
+      q1: q1Snap,
+      iqLogs: [...iqLogs],
+      unsyncedCockpitCount: !cockpitManaged && prefs.source === 'cockpit'
         ? accounts.filter((account) => {
             const rawEntry = raw?.accounts.find((item) => item.id === account.id);
             return rawEntry?.unswitchableReason === 'not_in_orca';
           }).length
         : 0,
-      diagnostics: buildDiagnostics(providerStatus, ranked),
+      diagnostics: buildDiagnostics(providerStatus, ranked, cockpitManaged),
       lastSwitchNotice: lastSwitchNotice
         ? { id: lastSwitchNotice.id, text: prefs.masked ? (lastSwitchNotice.maskedText ?? lastSwitchNotice.text) : lastSwitchNotice.text }
         : null,
@@ -648,33 +884,10 @@ export function createCodexController(orca, {
       weeklyLow: prefs.weeklyLow,
       upgradeMinutes: UPGRADE_MINUTES,
       policy,
-      recommendedId,
-      recommendation,
-      nextId: !error && !raw?.identityUnavailable && current ? alternative?.id ?? null : null,
-      accounts: accounts.map(({ id, index, active, updatedAt, fiveHour, weekly, monthly, monthlyOnly, valid, low, score, switchable, excluded }) => {
-        const rawEntry = raw?.accounts.find((item) => item.id === id);
-        return {
-          id,
-          label: formatCodexLabel(rawEntry ?? { id }, index, prefs.masked),
-          workspaceLabel: rawEntry?.workspaceLabel ?? null,
-          planType: rawEntry?.planType ?? null,
-          resetCredits: rawEntry?.resetCredits ?? null,
-          isSystemDefault: Boolean(rawEntry?.isSystemDefault),
-          activeViaSystemDefault: Boolean(rawEntry?.activeViaSystemDefault),
-          active,
-          excluded,
-          updatedAt,
-          fiveHour,
-          weekly,
-          monthly,
-          monthlyOnly,
-          valid,
-          low,
-          score,
-          switchable,
-          unswitchableReason: rawEntry?.unswitchableReason ?? null,
-        };
-      }),
+      recommendedId: cockpitManaged ? null : recommendedId,
+      recommendation: cockpitManaged ? '当前由 Cockpit 托管路由，请使用「加池/移池」调整服务池。' : recommendation,
+      nextId: cockpitManaged ? null : (!error && !raw?.identityUnavailable && current ? alternative?.id ?? null : null),
+      accounts: annotatedAccounts,
     };
   }
 
@@ -688,6 +901,7 @@ export function createCodexController(orca, {
       const current = state.accounts.find((account) => account.active);
       const inApiMode = state.providerMode === 'api';
       const label = state.error ? '读取失败'
+        : state.cockpitManaged ? `托管 :${state.cockpitManagedPort ?? ''}`
         : inApiMode ? (state.providerLabel || 'API 模式')
         : state.checkedAt === null ? '读取中' : current?.label ?? '无当前账号';
       const quota = !inApiMode && !state.error && current?.fiveHour?.valid ? ` · 5h ${current.fiveHour.remaining}%` : '';
@@ -1371,6 +1585,7 @@ export function createCodexController(orca, {
           if (disposed) return;
         }
       }
+      if (isCockpitManaged()) return;
       if (!checkAuto || !prefs.auto || prefs.automationMode !== 'plugin' ||
         paused || saving || configState.error || safety.limitation(now())) return;
       const at = now();
@@ -1433,6 +1648,9 @@ export function createCodexController(orca, {
     return exclusive(async () => {
       await ready;
       syncConfigState();
+      if (isCockpitManaged()) {
+        return refusal('当前由 Cockpit 托管路由，请使用「加池/移池」或 Cockpit 客户端调整路由。');
+      }
       const force = (mode === 'recommended' || mode === 'next') && prefs.source === 'cockpit' && prefs.cockpitActiveRefresh;
       if (disposed || !(await readAccounts(force, force))) return refusal(error ?? '插件已停止。');
       if (saving) return refusal('正在更新偏好，请稍后再试。');
@@ -1468,6 +1686,9 @@ export function createCodexController(orca, {
       return exclusive(async () => {
         await ready;
         syncConfigState();
+        if (isCockpitManaged()) {
+          return refusal('当前由 Cockpit 托管路由，暂不使用插件 API 保底切换。');
+        }
         if (configState.error) return refusal(configState.error);
         if (!raw) await readAccounts(false, false);
         if (targetMode === 'account') {
@@ -1728,6 +1949,70 @@ export function createCodexController(orca, {
     return { success: true, ...res, message };
   }
 
+  async function iqTestAccount(targetId) {
+    await ready;
+    if (disposed) return refusal('插件已停止。');
+    if (!iqMonitor) return refusal('Codex 测智模块未启用。');
+    return iqMonitor.testAccountNow(targetId);
+  }
+
+  async function iqTogglePool(targetId, inPool) {
+    await ready;
+    if (disposed) return refusal('插件已停止。');
+    if (!iqMonitor) return refusal('Codex 测智模块未启用。');
+    const nextInPool = typeof inPool === 'boolean'
+      ? inPool
+      : !(localAccessState?.accountIds || []).includes(targetId);
+    const res = await iqMonitor.togglePool(targetId, nextInPool);
+    localAccessState = loadLocalAccess();
+    publish();
+    return res;
+  }
+
+  async function iqReviveNow(targetId) {
+    await ready;
+    if (disposed) return refusal('插件已停止。');
+    if (!iqMonitor) return refusal('Codex 测智模块未启用。');
+    return iqMonitor.reviveNow(targetId);
+  }
+
+  async function iqSetConfig(patch) {
+    await ready;
+    if (disposed) return refusal('插件已停止。');
+    if (!iqMonitor) return refusal('Codex 测智模块未启用。');
+    return iqMonitor.setConfig(patch);
+  }
+
+  async function iqClearLogs() {
+    await ready;
+    if (disposed) return refusal('插件已停止。');
+    iqLogs = [];
+    try { await orca.storage.set(IQ_LOGS_KEY, []); } catch { /* ignore */ }
+    publish();
+    return { success: true };
+  }
+
+  async function q1TestNow() {
+    await ready;
+    if (disposed) return refusal('插件已停止。');
+    if (!q1Monitor) return refusal('q1 测智模块未启用。');
+    return q1Monitor.testNow();
+  }
+
+  async function q1SetBlocked(blocked) {
+    await ready;
+    if (disposed) return refusal('插件已停止。');
+    if (!q1Monitor) return refusal('q1 测智模块未启用。');
+    return q1Monitor.setBlocked(Boolean(blocked));
+  }
+
+  async function q1SetConfig(patch) {
+    await ready;
+    if (disposed) return refusal('插件已停止。');
+    if (!q1Monitor) return refusal('q1 测智模块未启用。');
+    return q1Monitor.setConfig(patch);
+  }
+
   return {
     read: async () => { await ready; syncConfigState(); return snapshot(); },
     refresh,
@@ -1741,8 +2026,19 @@ export function createCodexController(orca, {
     toggleSkip,
     setPreferences,
     clearSwitchHistory,
+    iqTestAccount,
+    iqTogglePool,
+    iqReviveNow,
+    iqSetConfig,
+    iqClearLogs,
+    q1TestNow,
+    q1SetBlocked,
+    q1SetConfig,
     dispose() {
       disposed = true;
+      iqMonitor?.dispose?.();
+      q1Monitor?.dispose?.();
+      if (ownsQ1Proxy) void q1Proxy?.stop?.();
       void relay.stop();
     },
   };

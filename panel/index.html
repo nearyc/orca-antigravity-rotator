@@ -143,10 +143,25 @@
   details.card > summary::-webkit-details-marker { display: none; }
   details.card > summary:hover { background: var(--accent); }
   .summary-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .summary-right { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
   .chev { display: inline-block; width: 10px; font-size: 10px; color: var(--quiet); transition: transform .15s ease; text-align: center; }
   details[open] > summary .chev { transform: rotate(90deg); }
   .summary-meta { font-size: 11px; font-weight: 450; color: var(--quiet); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 62%; }
   .details-body { padding: 10px 11px 11px; border-top: 1px solid var(--border); display: grid; gap: 9px; min-width: 0; }
+
+  /* Managed filter pills & q1 card */
+  .filter-pills { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+  .filter-pill { min-height: 24px; padding: 2px 9px; font-size: 11px; font-weight: 550; border-radius: 999px; background: var(--bg); color: var(--quiet); border: 1px solid var(--border); box-shadow: none; }
+  .filter-pill[aria-pressed="true"] { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+  .account[data-frequent-offender="true"] { border-color: color-mix(in srgb, var(--danger) 72%, var(--border)); box-shadow: inset 3px 0 0 var(--danger), var(--shadow-xs); }
+  .alert-strong { border-width: 1.5px; border-color: var(--danger); background: color-mix(in srgb, var(--danger) 11%, var(--card)); color: var(--danger); font-weight: 600; }
+  .q1-card { padding: 9px 11px; gap: 7px; }
+  .q1-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .q1-proxy-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 8px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border); font-size: 11px; min-width: 0; flex-wrap: wrap; }
+  .q1-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .iq-settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 8px; }
+  .iq-field { display: grid; gap: 3px; font-size: 11px; color: var(--quiet); min-width: 0; }
+  .iq-field input[type="text"], .iq-field input[type="number"] { height: 25px; font-size: 11.5px; padding: 0 7px; }
 
   /* Settings fields */
   .field { display: grid; gap: 5px; min-width: 0; }
@@ -417,17 +432,19 @@
       </div>
     </details>
 
-    <section class="stack" aria-labelledby="accounts-title">
-      <div class="section-head">
-        <h2 id="accounts-title" class="section-title">账号列表</h2>
-        <div class="account-actions">
+    <details id="agy-accounts-card" class="card" open>
+      <summary>
+        <span class="summary-left"><span class="chev">▸</span><span id="accounts-title">账号列表</span></span>
+        <div class="summary-right">
           <button id="agy-sync-cockpit" class="compact" type="button" title="以 Cockpit 为标准同步 Antigravity 账号到 Orca" disabled>同步到 Orca</button>
-          <span id="count" class="quiet number"></span>
+          <span id="count" class="badge number"></span>
         </div>
+      </summary>
+      <div class="details-body">
+        <ul id="accounts" class="list"></ul>
+        <p id="empty" class="quiet">正在读取…</p>
       </div>
-      <ul id="accounts" class="list"></ul>
-      <p id="empty" class="quiet">正在读取…</p>
-    </section>
+    </details>
 
     <details id="history" class="card">
       <summary>
@@ -463,6 +480,7 @@
     <div id="codex-notice" class="message" role="status" aria-atomic="true" hidden></div>
     <div id="codex-error" class="message error" role="alert" hidden></div>
     <div id="codex-diagnostics" class="stack" hidden></div>
+    <div id="codex-no-fallback-alert" class="message error alert-strong" role="alert" hidden></div>
     <div id="codex-unsynced-alert" class="message info" role="status" hidden></div>
 
     <section class="card hero-card" aria-label="Codex 当前状态">
@@ -483,16 +501,30 @@
 
       <div class="stat-grid">
         <div class="stat">
-          <span class="stat-label">可用</span>
+          <span id="codex-stat-pool-label" class="stat-label">可用</span>
           <span id="codex-stat-pool" class="stat-value number">—</span>
         </div>
         <div class="stat">
-          <span class="stat-label">候选</span>
+          <span id="codex-stat-next-label" class="stat-label">候选</span>
           <span id="codex-stat-next" class="stat-value">—</span>
         </div>
         <div class="stat">
-          <span class="stat-label">最快回血</span>
+          <span id="codex-stat-recovery-label" class="stat-label">最快回血</span>
           <span id="codex-stat-recovery" class="stat-value number">—</span>
+        </div>
+      </div>
+
+      <div id="codex-quota-sum" class="quota-sum" title="汇总有效且未跳过账号的剩余额度（托管模式仅计池内 OAuth 账号）">
+        <span class="quota-sum-label">有效汇总 (<span id="codex-sum-count" class="number">—</span>)</span>
+        <div class="quota-sum-bars">
+          <div id="codex-sum-5h-wrap" class="quota-sum-bar">
+            <div class="quota-sum-bar-head"><span>5h</span><strong id="codex-sum-5h" class="number">—</strong></div>
+            <div class="track"><div id="codex-sum-5h-fill" class="fill old" style="width:0%"></div></div>
+          </div>
+          <div id="codex-sum-weekly-wrap" class="quota-sum-bar">
+            <div class="quota-sum-bar-head"><span>周</span><strong id="codex-sum-weekly" class="number">—</strong></div>
+            <div class="track"><div id="codex-sum-weekly-fill" class="fill old" style="width:0%"></div></div>
+          </div>
         </div>
       </div>
 
@@ -510,6 +542,29 @@
         <label class="toggle" title="重置券距过期 ≤ 10 分钟且账号非 100% 满额时自动兑换，防止过期浪费"><input id="codex-auto-redeem" type="checkbox" disabled><span>到期前 10m 用券</span></label>
         <label class="toggle" title="切号或切入 API 保底后，自动续跑近期因额度/限流暂停的 Codex 聊天"><input id="codex-auto-continue" type="checkbox" disabled><span>切号后自动继续</span></label>
         <label class="toggle"><input id="codex-mask" type="checkbox" disabled><span>隐藏邮箱</span></label>
+      </div>
+    </section>
+
+    <section id="codex-q1-card" class="card q1-card" aria-label="q1 保底与透明熔断" hidden>
+      <div class="q1-head">
+        <div class="badges">
+          <strong style="font-size:12px;">q1 保底与透明熔断</strong>
+          <span id="codex-q1-status-badge" class="badge">待命</span>
+          <span id="codex-q1-hit-badge" class="badge number" hidden>—</span>
+        </div>
+        <span id="codex-q1-checked" class="quiet number">—</span>
+      </div>
+      <div class="q1-proxy-row">
+        <span class="quiet">本地代理：<code id="codex-q1-proxy-url">http://127.0.0.1:18473/v1</code></span>
+        <div class="account-actions">
+          <span id="codex-q1-counters" class="quiet number">拦截 0 · 透传 0</span>
+          <button id="codex-q1-copy-proxy" class="ghost compact" type="button">复制</button>
+        </div>
+      </div>
+      <div class="q1-actions">
+        <button id="codex-q1-test" class="compact" type="button" disabled>立即测 q1</button>
+        <button id="codex-q1-toggle-block" class="compact" type="button" disabled>手动熔断</button>
+        <span id="codex-q1-meta" class="quiet"></span>
       </div>
     </section>
 
@@ -611,20 +666,90 @@
           </div>
           <input id="codex-fallback-model" type="text" placeholder="留空保持当前模型">
         </div>
+
+        <div class="divider"></div>
+        <details id="codex-iq-settings" class="card">
+          <summary>
+            <span class="summary-left"><span class="chev">▸</span><span>测智与 q1 设置</span></span>
+            <span id="codex-iq-settings-summary" class="summary-meta">—</span>
+          </summary>
+          <div class="details-body">
+            <div class="field-head">
+              <strong>Codex OAuth 自动测智</strong>
+              <label class="toggle"><input id="codex-iq-enabled" type="checkbox" disabled><span>启用</span></label>
+            </div>
+            <div class="iq-settings-grid">
+              <label class="iq-field">目标模型<input id="codex-iq-model" type="text" placeholder="gpt-6.3-astra"></label>
+              <label class="iq-field">低额跳过 (5h %)<input id="codex-iq-low-skip" type="number" min="0" max="99"></label>
+              <label class="iq-field">巡检最小 (m)<input id="codex-iq-int-min" type="number" min="5" max="1440"></label>
+              <label class="iq-field">巡检最大 (m)<input id="codex-iq-int-max" type="number" min="5" max="1440"></label>
+              <label class="iq-field">复测延迟 (m)<input id="codex-iq-retest-delay" type="number" min="1" max="60"></label>
+              <label class="iq-field">确认隔离连错<input id="codex-iq-confirm-streak" type="number" min="1" max="5"></label>
+              <label class="iq-field">回池所需连真<input id="codex-iq-recover-streak" type="number" min="2" max="5"></label>
+              <label class="iq-field">隔离天数<input id="codex-iq-quarantine-days" type="number" min="1" max="30"></label>
+              <label class="iq-field">降智标签<input id="codex-iq-tag-degraded" type="text" placeholder="弱智"></label>
+              <label class="iq-field">隔离标签<input id="codex-iq-tag-quarantine" type="text" placeholder="隔离3天"></label>
+              <label class="iq-field" style="grid-column:1 / -1;">隔离分组（不支持时自动降级仅标签）<input id="codex-iq-group" type="text" placeholder="降智隔离"></label>
+            </div>
+            <button id="codex-iq-save-cfg" class="compact primary" type="button" disabled>保存测智设置</button>
+
+            <div class="divider"></div>
+            <div class="field-head">
+              <strong>q1 独立测智与透明熔断</strong>
+              <label class="toggle"><input id="codex-q1-enabled" type="checkbox" disabled><span>启用</span></label>
+            </div>
+            <div class="iq-settings-grid">
+              <label class="iq-field">目标模型<input id="codex-q1-model" type="text" placeholder="gpt-6.3-astra"></label>
+              <label class="iq-field">代理端口<input id="codex-q1-port" type="number" min="1024" max="65535"></label>
+              <label class="iq-field" style="grid-column:1 / -1;">上游 Base URL<input id="codex-q1-upstream" type="text" placeholder="https://chat-test.q1.com/v1"></label>
+              <label class="iq-field">每轮并发样本<input id="codex-q1-samples" type="number" min="1" max="10"></label>
+              <label class="iq-field">常规轮数<input id="codex-q1-rounds" type="number" min="1" max="5"></label>
+              <label class="iq-field">巡检最小 (m)<input id="codex-q1-int-min" type="number" min="5" max="1440"></label>
+              <label class="iq-field">巡检最大 (m)<input id="codex-q1-int-max" type="number" min="5" max="1440"></label>
+              <label class="iq-field">熔断复测最小 (m)<input id="codex-q1-blk-min" type="number" min="5" max="1440"></label>
+              <label class="iq-field">熔断复测最大 (m)<input id="codex-q1-blk-max" type="number" min="5" max="1440"></label>
+              <label class="iq-field" style="grid-column:1 / -1;">禁模规则（逗号分隔通配符或 /regex/）<input id="codex-q1-patterns" type="text" placeholder="gpt-*"></label>
+            </div>
+            <button id="codex-q1-save-cfg" class="compact primary" type="button" disabled>保存 q1 设置</button>
+          </div>
+        </details>
       </div>
     </details>
 
-    <section class="stack" aria-labelledby="codex-accounts-title">
-      <div class="section-head">
-        <h2 id="codex-accounts-title" class="section-title">账号列表</h2>
-        <div class="account-actions">
+    <details id="codex-accounts-card" class="card" open>
+      <summary>
+        <span class="summary-left"><span class="chev">▸</span><span id="codex-accounts-title">账号列表</span></span>
+        <div class="summary-right">
           <button id="codex-sync-cockpit" class="compact" type="button" title="以 Cockpit 为标准同步 Codex 账号到 Orca" disabled>同步到 Orca</button>
-          <span id="codex-count" class="quiet number"></span>
+          <span id="codex-count" class="badge number"></span>
         </div>
+      </summary>
+      <div class="details-body">
+        <div id="codex-pool-filters" class="filter-pills" role="group" aria-label="托管账号筛选" hidden>
+          <button id="codex-filter-all" class="filter-pill" type="button" aria-pressed="true">全部</button>
+          <button id="codex-filter-in" class="filter-pill" type="button" aria-pressed="false">池内 (0)</button>
+          <button id="codex-filter-out" class="filter-pill" type="button" aria-pressed="false">池外 (0)</button>
+          <button id="codex-filter-quarantined" class="filter-pill" type="button" aria-pressed="false">弱智隔离 (0)</button>
+        </div>
+        <ul id="codex-accounts" class="list"></ul>
+        <p id="codex-empty" class="quiet">正在读取…</p>
       </div>
-      <ul id="codex-accounts" class="list"></ul>
-      <p id="codex-empty" class="quiet">正在读取…</p>
-    </section>
+    </details>
+
+    <details id="codex-iq-logs-card" class="card">
+      <summary>
+        <span class="summary-left"><span class="chev">▸</span><span>测智与 q1 监控日志</span></span>
+        <span id="codex-iq-logs-count" class="badge number">0</span>
+      </summary>
+      <div class="details-body">
+        <div class="section-head">
+          <span class="quiet">最近 50 条事件</span>
+          <button id="codex-iq-clear-logs" class="ghost" type="button" disabled>清空</button>
+        </div>
+        <p id="codex-iq-logs-empty" class="quiet">暂无测智或熔断事件。</p>
+        <ul id="codex-iq-logs-list" class="history-list" hidden></ul>
+      </div>
+    </details>
 
     <details id="codex-history" class="card">
       <summary>
@@ -1058,6 +1183,48 @@
   let manualProviderEntry = false;
   let pendingRedeemAccountId = null;
   let pendingSyncPlatform = null;
+  let codexPoolFilter = 'all';
+
+  function bindPersistedDetails(id, storageKey, defaultOpen = true) {
+    const el = $(id);
+    if (!el) return;
+    try {
+      const saved = globalThis.localStorage?.getItem(storageKey);
+      el.open = saved === null ? defaultOpen : saved === '1';
+    } catch {
+      el.open = defaultOpen;
+    }
+    el.addEventListener('toggle', () => {
+      try { globalThis.localStorage?.setItem(storageKey, el.open ? '1' : '0'); } catch { /* ignore */ }
+    });
+  }
+  bindPersistedDetails('agy-accounts-card', 'orca-rotator-agy-accounts-open', true);
+  bindPersistedDetails('codex-accounts-card', 'orca-rotator-codex-accounts-open', true);
+
+  function updateQuotaSumBar(valId, fillId, wrapId, total, sumCount) {
+    const valEl = $(valId);
+    const fillEl = $(fillId);
+    const wrapEl = $(wrapId);
+    if (sumCount === null || !Number.isFinite(total)) {
+      valEl.textContent = '—';
+      fillEl.className = 'fill old';
+      fillEl.style.width = '0%';
+      wrapEl.title = '';
+      return;
+    }
+    valEl.textContent = `${total}%`;
+    if (sumCount <= 0) {
+      fillEl.className = 'fill old';
+      fillEl.style.width = '0%';
+      wrapEl.title = '暂无有效账号';
+      return;
+    }
+    const avg = Math.max(0, Math.min(100, total / sumCount));
+    const tone = avg >= 30 ? '' : avg >= 10 ? ' warn' : ' danger';
+    fillEl.className = `fill${tone}`;
+    fillEl.style.width = `${avg.toFixed(1)}%`;
+    wrapEl.title = `平均 ${avg.toFixed(1)}%（合计 ${total}% / ${sumCount * 100}%）`;
+  }
 
   function setActiveTab(tab) {
     activeTab = tab === 'codex' ? 'codex' : tab === 'deepseek' ? 'deepseek' : tab === 'proxy' ? 'proxy' : 'antigravity';
@@ -1233,6 +1400,11 @@
     if (state.error) {
       pillEl.textContent = '异常';
       pillEl.className = 'tab-pill danger';
+      return;
+    }
+    if (state.cockpitManaged) {
+      pillEl.textContent = `托管:${state.poolSummary?.poolAvailableOAuthCount ?? state.accounts.length}`;
+      pillEl.className = `tab-pill ${state.noFallbackLowAlert ? 'danger' : 'good'}`;
       return;
     }
     if (state.providerMode === 'api') {
@@ -1432,32 +1604,8 @@
     recEl.title = Number.isFinite(ps?.nextRecoveryAt) ? `${ps.nextRecoveryLabel} 最快回血` : '';
     const sumCount = hasData && Number.isFinite(ps?.validCount) ? ps.validCount : null;
     $('agy-sum-count').textContent = sumCount === null ? '—' : `${sumCount}`;
-    const updateSumBar = (valId, fillId, wrapId, total) => {
-      const valEl = $(valId);
-      const fillEl = $(fillId);
-      const wrapEl = $(wrapId);
-      if (sumCount === null || !Number.isFinite(total)) {
-        valEl.textContent = '—';
-        fillEl.className = 'fill old';
-        fillEl.style.width = '0%';
-        wrapEl.title = '';
-        return;
-      }
-      valEl.textContent = `${total}%`;
-      if (sumCount <= 0) {
-        fillEl.className = 'fill old';
-        fillEl.style.width = '0%';
-        wrapEl.title = '暂无有效账号';
-        return;
-      }
-      const avg = Math.max(0, Math.min(100, total / sumCount));
-      const tone = avg >= 30 ? '' : avg >= 10 ? ' warn' : ' danger';
-      fillEl.className = `fill${tone}`;
-      fillEl.style.width = `${avg.toFixed(1)}%`;
-      wrapEl.title = `平均 ${avg.toFixed(1)}%（合计 ${total}% / ${sumCount * 100}%）`;
-    };
-    updateSumBar('agy-sum-5h', 'agy-sum-5h-fill', 'agy-sum-5h-wrap', ps?.fiveHourTotal);
-    updateSumBar('agy-sum-weekly', 'agy-sum-weekly-fill', 'agy-sum-weekly-wrap', ps?.weeklyTotal);
+    updateQuotaSumBar('agy-sum-5h', 'agy-sum-5h-fill', 'agy-sum-5h-wrap', ps?.fiveHourTotal, sumCount);
+    updateQuotaSumBar('agy-sum-weekly', 'agy-sum-weekly-fill', 'agy-sum-weekly-wrap', ps?.weeklyTotal, sumCount);
 
     const statusBar = $('agy-status-bar');
     const statusDot = $('agy-status-dot');
@@ -1700,13 +1848,27 @@
     if (!state) return;
 
     const cockpit = state.source === 'cockpit';
+    const managed = Boolean(state.cockpitManaged);
     const inApiMode = state.providerMode === 'api';
     const isNativeMode = state.automationMode === 'orca-native';
     const isExternalProvider = state.activeFallbackKind === 'external-provider';
 
-    $('codex-auto').disabled = blocked || isNativeMode;
-    $('codex-api-fallback').disabled = blocked || isNativeMode || state.fallbackMode === 'off';
-    $('codex-toggle-provider').disabled = blocked || !!state.providerError || isExternalProvider || (!inApiMode && state.fallbackMode === 'off');
+    $('codex-sync-cockpit').hidden = managed;
+    if (managed) {
+      $('codex-switch-next').disabled = true;
+      $('codex-recommend').disabled = true;
+      $('codex-switch-next').title = '当前由 Cockpit 托管路由';
+      $('codex-recommend').title = '当前由 Cockpit 托管路由';
+      $('codex-auto').disabled = true;
+      $('codex-api-fallback').disabled = true;
+      $('codex-toggle-provider').disabled = true;
+    } else {
+      $('codex-switch-next').title = '切换到最优备用 Codex 账号';
+      $('codex-recommend').title = '';
+      $('codex-auto').disabled = blocked || isNativeMode;
+      $('codex-api-fallback').disabled = blocked || isNativeMode || state.fallbackMode === 'off';
+      $('codex-toggle-provider').disabled = blocked || !!state.providerError || isExternalProvider || (!inApiMode && state.fallbackMode === 'off');
+    }
     $('codex-save-provider').disabled = blocked;
 
     if (!codexBusy) {
@@ -1798,7 +1960,11 @@
     const activeAccount = state.accounts.find((item) => item.active);
     const heroBadges = $('codex-hero-badges');
     const modeBadge = $('codex-mode-badge');
-    if (inApiMode) {
+    if (managed) {
+      modeBadge.textContent = `Cockpit 托管 · :${state.cockpitManagedPort ?? '—'}`;
+      modeBadge.className = 'badge good';
+      modeBadge.title = '检测到 Cockpit 本地 API 网关托管路由';
+    } else if (inApiMode) {
       modeBadge.textContent = state.autoFallbackActive ? `API 保底 · ${state.providerLabel}` : `API · ${state.providerLabel}`;
       modeBadge.className = 'badge warn';
       modeBadge.title = state.relayActive && state.relayPort
@@ -1826,7 +1992,7 @@
       }
     }
     renderAlertBox($('codex-unsynced-alert'), {
-      visible: cockpit && state.unsyncedCockpitCount > 0,
+      visible: !managed && cockpit && state.unsyncedCockpitCount > 0,
       tone: 'info',
       title: `发现 ${state.unsyncedCockpitCount} 个 Cockpit Codex 账号尚未同步到 Orca`,
       body: '未入 Orca 的账号仅展示额度、不参与自动轮换。',
@@ -1834,6 +2000,15 @@
       disabled: blocked,
       onAction: () => { void openSyncModal('codex'); },
     });
+
+    const lowAlertEl = $('codex-no-fallback-alert');
+    if (state.noFallbackLowAlert?.active) {
+      lowAlertEl.hidden = false;
+      lowAlertEl.textContent = `⚠ 无 API 保底低水位告警：${state.noFallbackLowAlert.message}`;
+    } else {
+      lowAlertEl.hidden = true;
+      lowAlertEl.textContent = '';
+    }
     for (const text of planWorkspaceBadge(activeAccount?.planType, activeAccount?.workspaceLabel)) {
       extraHeroBadges.push(node('span', text, 'badge'));
     }
@@ -1869,44 +2044,93 @@
     $('codex-error').textContent = state.error || '';
     renderCodexDiagnostics();
 
-    $('codex-current').textContent = inApiMode && !activeAccount
-      ? (state.providerLabel || 'API 模式')
-      : activeAccount?.label ?? (live ? '未识别账号' : '—');
+    $('codex-current').textContent = managed
+      ? `Cockpit 托管池（:${state.cockpitManagedPort ?? '—'}）`
+      : inApiMode && !activeAccount
+        ? (state.providerLabel || 'API 模式')
+        : activeAccount?.label ?? (live ? '未识别账号' : '—');
 
     const ps = state.poolSummary;
-    $('codex-stat-pool').textContent = hasData && ps ? `${ps.eligibleCount} / ${ps.usableCount}` : '—';
-    const next = live && state.accounts.find((item) => item.id === state.nextId);
-    const nextEl = $('codex-stat-next');
-    nextEl.textContent = next ? shortLabel(next.label) : '无';
-    nextEl.title = next ? `${next.label} · 评分 ${scoreFormat.format(next.score * 100)}` : '';
+    const q1 = state.q1;
+    if (managed) {
+      $('codex-stat-pool-label').textContent = '池内可用 OAuth';
+      $('codex-stat-pool').textContent = hasData && ps ? `${ps.poolAvailableOAuthCount ?? 0} / ${ps.poolTotalCount ?? 0}` : '—';
+      $('codex-stat-next-label').textContent = 'q1 保底状态';
+      const q1Label = !q1 ? '未启用' : (q1.running ? '检测中…' : (q1.gptBlocked ? '已熔断 gpt-*' : '正常透传'));
+      $('codex-stat-next').textContent = q1Label;
+      $('codex-stat-next').title = q1?.lastSummary?.degradedModels?.length
+        ? `最近异常模型：${q1.lastSummary.degradedModels.join('、')}`
+        : '';
+    } else {
+      $('codex-stat-pool-label').textContent = '可用';
+      $('codex-stat-pool').textContent = hasData && ps ? `${ps.eligibleCount} / ${ps.usableCount}` : '—';
+      $('codex-stat-next-label').textContent = '候选';
+      const next = live && state.accounts.find((item) => item.id === state.nextId);
+      const nextEl = $('codex-stat-next');
+      nextEl.textContent = next ? shortLabel(next.label) : '无';
+      nextEl.title = next ? `${next.label} · 评分 ${scoreFormat.format(next.score * 100)}` : '';
+    }
+    $('codex-stat-recovery-label').textContent = '最快回血';
     const recEl = $('codex-stat-recovery');
     recEl.textContent = Number.isFinite(ps?.nextRecoveryAt) ? resetCountdown(ps.nextRecoveryAt, now) : '—';
     recEl.title = Number.isFinite(ps?.nextRecoveryAt) ? `${ps.nextRecoveryLabel} 最快回血` : '';
 
+    const codexSumCount = hasData && Number.isFinite(ps?.validCount) ? ps.validCount : null;
+    $('codex-sum-count').textContent = codexSumCount === null ? '—' : `${codexSumCount}`;
+    updateQuotaSumBar('codex-sum-5h', 'codex-sum-5h-fill', 'codex-sum-5h-wrap', ps?.fiveHourTotal, codexSumCount);
+    updateQuotaSumBar('codex-sum-weekly', 'codex-sum-weekly-fill', 'codex-sum-weekly-wrap', ps?.weeklyTotal, codexSumCount);
+
     const statusBar = $('codex-status-bar');
     const statusDot = $('codex-status-dot');
-    const isWarn = Boolean(state.error || state.paused || inApiMode || activeAccount?.low);
-    const isGood = Boolean(!isWarn && state.auto && !isNativeMode && live);
+    const isWarn = Boolean(state.error || state.paused || (!managed && (inApiMode || activeAccount?.low)) || state.noFallbackLowAlert?.active);
+    const isGood = Boolean(!isWarn && (managed || (state.auto && !isNativeMode)) && live);
     statusBar.className = `status-bar${isWarn ? ' warn' : isGood ? ' good' : ''}`;
     statusDot.className = `dot${state.error ? ' danger' : isWarn ? ' warn' : isGood ? ' good' : ''}`;
-    $('codex-policy').textContent = compactPolicy(state);
+    $('codex-policy').textContent = managed ? '当前由 Cockpit 托管路由 · 自动测智与汇总监控运行中' : compactPolicy(state);
     $('codex-policy').title = state.policy || '';
-    $('codex-resume').hidden = !state.paused;
+    $('codex-resume').hidden = managed || !state.paused;
     $('codex-resume').disabled = blocked;
 
-    if ((state.fallbackMode === 'custom-provider' && !state.fallbackProvider) ||
-      (state.fallbackMode === 'openai-relay' && (!state.resolvedRelayBaseUrl || !state.fallbackAuthReady))) {
+    if (!managed && ((state.fallbackMode === 'custom-provider' && !state.fallbackProvider) ||
+      (state.fallbackMode === 'openai-relay' && (!state.resolvedRelayBaseUrl || !state.fallbackAuthReady)))) {
       $('codex-settings').open = true;
     }
+
+    renderCodexQ1Card(state, blocked, now);
+    renderCodexIqSettings(state, blocked);
+
+    const inPoolCount = state.accounts.filter((a) => a.inApiPool).length;
+    const outPoolCount = state.accounts.length - inPoolCount;
+    const degradedTag = state.iq?.config?.degradedTag || '弱智';
+    const quarantineTag = state.iq?.config?.quarantineTag || '隔离3天';
+    const isQuarantinedRow = (a) => (
+      a.iq?.status === 'quarantined' ||
+      a.iq?.status === 'retesting' ||
+      a.iq?.status === 'reviving' ||
+      (Array.isArray(a.tags) && (a.tags.includes(degradedTag) || a.tags.includes(quarantineTag)))
+    );
+    const qCount = state.accounts.filter(isQuarantinedRow).length;
 
     $('codex-five-hour-floor').textContent = fiveHourLow;
     $('codex-weekly-floor').textContent = weeklyLow;
     $('codex-upgrade-minutes').textContent = state.upgradeMinutes;
-    $('codex-count').textContent = hasData ? `${state.accounts.length}` : '';
-    $('codex-empty').hidden = state.accounts.length > 0;
-    $('codex-empty').textContent = state.error ? '暂无数据' : live ? '暂无账号' : '正在读取…';
+    $('codex-count').textContent = hasData
+      ? (managed ? `池内 ${inPoolCount} · 总 ${state.accounts.length}` : `${state.accounts.length}`)
+      : '';
+    $('codex-pool-filters').hidden = !managed;
+    if (managed) {
+      $('codex-filter-all').textContent = `全部 (${state.accounts.length})`;
+      $('codex-filter-in').textContent = `池内 (${inPoolCount})`;
+      $('codex-filter-out').textContent = `池外 (${outPoolCount})`;
+      $('codex-filter-quarantined').textContent = `弱智隔离 (${qCount})`;
+      $('codex-filter-all').setAttribute('aria-pressed', String(codexPoolFilter === 'all'));
+      $('codex-filter-in').setAttribute('aria-pressed', String(codexPoolFilter === 'in'));
+      $('codex-filter-out').setAttribute('aria-pressed', String(codexPoolFilter === 'out'));
+      $('codex-filter-quarantined').setAttribute('aria-pressed', String(codexPoolFilter === 'quarantined'));
+    }
 
-    renderCodexAccounts(blocked, hasData, live, fiveHourLow, weeklyLow);
+    renderCodexAccounts(blocked, hasData, live, fiveHourLow, weeklyLow, isQuarantinedRow);
+    renderCodexIqLogs(state, blocked);
     renderHistoryList(state.switchHistory, {
       countEl: $('codex-history-count'),
       clearEl: $('codex-clear-history'),
@@ -1916,17 +2140,156 @@
     });
   }
 
-  function renderCodexAccounts(blocked, hasData, live, fiveHourLow, weeklyLow) {
+  function renderCodexQ1Card(state, blocked, now) {
+    const q1 = state.q1;
+    const card = $('codex-q1-card');
+    card.hidden = !q1;
+    if (!q1) return;
+    const badge = $('codex-q1-status-badge');
+    if (q1.running) {
+      badge.textContent = '检测中…';
+      badge.className = 'badge info';
+    } else if (q1.gptBlocked) {
+      badge.textContent = '已熔断 gpt-*';
+      badge.className = 'badge danger';
+    } else if (q1.config?.enabled === false) {
+      badge.textContent = '已禁用';
+      badge.className = 'badge';
+    } else {
+      badge.textContent = '正常透传';
+      badge.className = 'badge good';
+    }
+    const hitBadge = $('codex-q1-hit-badge');
+    const summary = q1.lastSummary;
+    if (summary && Number.isFinite(summary.hitRate)) {
+      hitBadge.hidden = false;
+      hitBadge.textContent = `命中 ${Math.round(summary.hitRate * 100)}% (${summary.totalPass}/${summary.totalValid})`;
+      hitBadge.className = `badge number ${summary.hitRate >= 1 ? 'good' : 'warn'}`;
+    } else {
+      hitBadge.hidden = true;
+    }
+    $('codex-q1-checked').textContent = q1.lastCheckedAt ? ageText(q1.lastCheckedAt, now) : '未检测';
+    const proxyUrl = q1.proxy?.localBaseUrl || `http://127.0.0.1:${q1.config?.proxyPort ?? 18473}/v1`;
+    $('codex-q1-proxy-url').textContent = proxyUrl;
+    $('codex-q1-counters').textContent = `拦截 ${q1.proxy?.blockedCount ?? 0} · 透传 ${q1.proxy?.passedCount ?? 0}`;
+    $('codex-q1-test').disabled = blocked || !!q1.running;
+    $('codex-q1-test').textContent = q1.running || codexPending === 'codex.q1TestNow' ? '检测中…' : '立即测 q1';
+    $('codex-q1-toggle-block').disabled = blocked;
+    $('codex-q1-toggle-block').textContent = q1.gptBlocked ? '手动恢复' : '手动熔断';
+    const nextHint = q1.nextCheckAt && q1.nextCheckAt > now ? `下次复测 ${resetCountdown(q1.nextCheckAt, now)}` : '';
+    $('codex-q1-meta').textContent = [q1.lastError || '', nextHint].filter(Boolean).join(' · ');
+  }
+
+  function renderCodexIqSettings(state, blocked) {
+    const iqCfg = state.iq?.config;
+    const q1Cfg = state.q1?.config;
+    $('codex-iq-settings-summary').textContent = [
+      iqCfg ? (iqCfg.enabled ? `测智开·${iqCfg.model}` : '测智关') : '测智未启用',
+      q1Cfg ? (q1Cfg.enabled ? `q1:${q1Cfg.proxyPort}` : 'q1关') : '',
+    ].filter(Boolean).join(' · ');
+    $('codex-iq-enabled').disabled = blocked || !iqCfg;
+    $('codex-iq-save-cfg').disabled = blocked || !iqCfg;
+    $('codex-q1-enabled').disabled = blocked || !q1Cfg;
+    $('codex-q1-save-cfg').disabled = blocked || !q1Cfg;
+    if (codexBusy) return;
+    const setIfIdle = (id, val) => {
+      const el = $(id);
+      if (el && document.activeElement !== el) el.value = val == null ? '' : String(val);
+    };
+    if (iqCfg) {
+      $('codex-iq-enabled').checked = Boolean(iqCfg.enabled);
+      setIfIdle('codex-iq-model', iqCfg.model);
+      setIfIdle('codex-iq-low-skip', iqCfg.lowQuotaSkipPercent);
+      setIfIdle('codex-iq-int-min', iqCfg.intervalMinMinutes);
+      setIfIdle('codex-iq-int-max', iqCfg.intervalMaxMinutes);
+      setIfIdle('codex-iq-retest-delay', iqCfg.retestDelayMinutes);
+      setIfIdle('codex-iq-confirm-streak', iqCfg.confirmDegradedStreak);
+      setIfIdle('codex-iq-recover-streak', iqCfg.recoveryRequiredStreak);
+      setIfIdle('codex-iq-quarantine-days', iqCfg.quarantineDays);
+      setIfIdle('codex-iq-tag-degraded', iqCfg.degradedTag);
+      setIfIdle('codex-iq-tag-quarantine', iqCfg.quarantineTag);
+      setIfIdle('codex-iq-group', iqCfg.quarantineGroup);
+    }
+    if (q1Cfg) {
+      $('codex-q1-enabled').checked = Boolean(q1Cfg.enabled);
+      setIfIdle('codex-q1-model', q1Cfg.model);
+      setIfIdle('codex-q1-port', q1Cfg.proxyPort);
+      setIfIdle('codex-q1-upstream', q1Cfg.upstreamBaseUrl);
+      setIfIdle('codex-q1-samples', q1Cfg.samplesPerRound);
+      setIfIdle('codex-q1-rounds', q1Cfg.normalRounds);
+      setIfIdle('codex-q1-int-min', q1Cfg.intervalMinMinutes);
+      setIfIdle('codex-q1-int-max', q1Cfg.intervalMaxMinutes);
+      setIfIdle('codex-q1-blk-min', q1Cfg.blockedRetryMinMinutes);
+      setIfIdle('codex-q1-blk-max', q1Cfg.blockedRetryMaxMinutes);
+      setIfIdle('codex-q1-patterns', Array.isArray(q1Cfg.blockedModelPatterns) ? q1Cfg.blockedModelPatterns.join(', ') : 'gpt-*');
+    }
+  }
+
+  function renderCodexIqLogs(state, blocked) {
+    const logs = Array.isArray(state.iqLogs) ? state.iqLogs : [];
+    $('codex-iq-logs-count').textContent = String(logs.length);
+    $('codex-iq-clear-logs').disabled = blocked || !host || logs.length === 0;
+    $('codex-iq-logs-empty').hidden = logs.length > 0;
+    const list = $('codex-iq-logs-list');
+    list.hidden = logs.length === 0;
+    if (!logs.length) {
+      list.replaceChildren();
+      return;
+    }
+    const kindBadge = (k) => {
+      switch (k) {
+        case 'pass': case 'recover': return ['正常', 'good'];
+        case 'degraded': case 'near_miss': case 'warn': return ['告警', 'warn'];
+        case 'quarantine': case 'block': return ['隔离/熔断', 'danger'];
+        case 'revive_start': case 'manual': case 'pool': return ['操作', 'info'];
+        default: return ['记录', ''];
+      }
+    };
+    const frag = document.createDocumentFragment();
+    for (const item of logs) {
+      const li = node('li', null, `history-item${item.kind === 'quarantine' || item.kind === 'block' ? ' failed' : ''}`);
+      const head = node('div', null, 'history-head');
+      const [label, cls] = kindBadge(item.kind);
+      const left = node('div', null, 'badges');
+      left.append(node('span', label, `badge${cls ? ` ${cls}` : ''}`));
+      left.append(node('span', item.source === 'q1' ? 'q1' : (item.accountId || 'Codex'), 'history-route'));
+      head.append(left, node('span', historyStamp.format(item.at), 'quiet number'));
+      li.append(head, node('p', item.message || '—', 'quiet'));
+      frag.append(li);
+    }
+    list.replaceChildren(frag);
+  }
+
+  function formatIqTooltip(iq) {
+    if (!iq) return '';
+    const recent = Array.isArray(iq.recentResults) ? iq.recentResults.slice(0, 3) : [];
+    if (!recent.length) return '';
+    return recent.map((r) => {
+      const t = r.at ? historyStamp.format(r.at) : '—';
+      const ttft = Number.isFinite(r.medianTtftMs) ? `${(r.medianTtftMs / 1000).toFixed(1)}s` : '—';
+      return `${t} · ${r.verdict} · ${r.detectedModel || r.status || '—'} · TTFT ${ttft}`;
+    }).join('\n');
+  }
+
+  function renderCodexAccounts(blocked, hasData, live, fiveHourLow, weeklyLow, isQuarantinedRow) {
     const state = codexState;
+    const managed = Boolean(state.cockpitManaged);
     const list = $('codex-accounts');
     const focusedId = document.activeElement?.dataset.codexAccount;
     const fragment = document.createDocumentFragment();
     const now = Date.now();
     let focusTarget;
-    const rows = [...state.accounts].sort((a, b) =>
+    let rows = [...state.accounts];
+    if (managed && codexPoolFilter === 'in') rows = rows.filter((a) => a.inApiPool);
+    else if (managed && codexPoolFilter === 'out') rows = rows.filter((a) => !a.inApiPool);
+    else if (managed && codexPoolFilter === 'quarantined') rows = rows.filter(isQuarantinedRow);
+    $('codex-empty').hidden = rows.length > 0;
+    $('codex-empty').textContent = state.error ? '暂无数据' : live ? (state.accounts.length > 0 ? '该筛选下暂无账号' : '暂无账号') : '正在读取…';
+    rows.sort((a, b) =>
       Number(b.active) - Number(a.active) ||
       Number(b.id === state.nextId) - Number(a.id === state.nextId) ||
       Number(!!a.excluded) - Number(!!b.excluded) ||
+      Number(!!b.inApiPool) - Number(!!a.inApiPool) ||
       (b.score ?? -1) - (a.score ?? -1) ||
       (b.fiveHour?.remaining ?? -1) - (a.fiveHour?.remaining ?? -1) ||
       (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -1936,6 +2299,7 @@
       row.dataset.active = String(!!item.active);
       row.dataset.low = String(!!(live && item.low));
       row.dataset.excluded = String(!!item.excluded);
+      row.dataset.frequentOffender = String(Boolean(item.iq?.frequentOffender));
 
       const top = node('div', null, 'account-top');
       const nameEl = node('span', item.label, 'account-name');
@@ -1948,7 +2312,27 @@
       skipBtn.disabled = blocked || !hasData;
       skipBtn.addEventListener('click', () => codexAction('codex.toggleSkip', { id: item.id }));
       actions.append(skipBtn);
-      if (item.resetCredits?.availableCount > 0 && item.switchable) {
+      if (managed && !item.isApiKeyAccount && state.iq) {
+        const testBtn = node('button', '单测', 'ghost compact');
+        testBtn.type = 'button';
+        testBtn.disabled = blocked;
+        testBtn.addEventListener('click', () => codexAction('codex.iqTestAccount', { id: item.id }, '已提交单测请求。'));
+        actions.append(testBtn);
+        if (item.iq?.status === 'quarantined') {
+          const reviveBtn = node('button', '提前复活', 'compact redeem urgent');
+          reviveBtn.type = 'button';
+          reviveBtn.disabled = blocked;
+          reviveBtn.addEventListener('click', () => codexAction('codex.iqReviveNow', { id: item.id }, '已触发提前复活连测。'));
+          actions.append(reviveBtn);
+        } else {
+          const poolBtn = node('button', item.inApiPool ? '移池' : '加池', 'compact');
+          poolBtn.type = 'button';
+          poolBtn.disabled = blocked;
+          poolBtn.addEventListener('click', () => codexAction('codex.iqTogglePool', { id: item.id, inPool: !item.inApiPool }));
+          actions.append(poolBtn);
+        }
+      }
+      if (item.resetCredits?.availableCount > 0 && item.switchable && !managed) {
         const expMs = Number.isFinite(item.resetCredits.nextExpiresAt) ? item.resetCredits.nextExpiresAt - now : null;
         const urgent = expMs !== null && expMs > 0 && expMs <= 2 * 3_600_000;
         const redeemBtn = node('button', '用券', `compact redeem${urgent ? ' urgent' : ''}`);
@@ -1960,7 +2344,7 @@
         redeemBtn.addEventListener('click', () => openRedeemModal(item, now));
         actions.append(redeemBtn);
       }
-      if (!item.active && item.switchable) {
+      if (!managed && !item.active && item.switchable) {
         const button = node('button', '切换', 'compact');
         button.type = 'button';
         button.dataset.codexAccount = item.id;
@@ -1971,10 +2355,49 @@
       }
 
       const badges = node('div', null, 'badges');
-      if (item.active) badges.append(node('span', item.activeViaSystemDefault ? '当前 · System' : '当前', 'badge good'));
-      if (item.id === state.nextId) badges.append(node('span', '候选', 'badge good'));
+      if (managed) {
+        badges.append(node('span', item.inApiPool ? '池内' : '池外', `badge ${item.inApiPool ? 'info' : 'outline'}`));
+        if (item.isApiKeyAccount) badges.append(node('span', 'API Key', 'badge outline'));
+      }
+      if (item.active && !managed) badges.append(node('span', item.activeViaSystemDefault ? '当前 · System' : '当前', 'badge good'));
+      if (item.id === state.nextId && !managed) badges.append(node('span', '候选', 'badge good'));
       for (const text of planWorkspaceBadge(item.planType, item.workspaceLabel)) {
         badges.append(node('span', text, 'badge'));
+      }
+      if (item.iq) {
+        const iq = item.iq;
+        const iqTip = formatIqTooltip(iq);
+        const lr = iq.lastResult;
+        let iqBadge = null;
+        if (iq.status === 'quarantined') {
+          const left = iq.quarantineUntil > now ? resetCountdown(iq.quarantineUntil, now) : '即将复活';
+          iqBadge = node('span', `隔离剩 ${left}`, 'badge danger');
+        } else if (iq.status === 'retesting') {
+          iqBadge = node('span', `复测中 ${iq.degradedStreak}/${state.iq?.config?.confirmDegradedStreak ?? 2}`, 'badge warn');
+        } else if (iq.status === 'reviving') {
+          iqBadge = node('span', `复活中 ${iq.passStreak}/${state.iq?.config?.recoveryRequiredStreak ?? 3}`, 'badge info');
+        } else if (lr?.verdict === 'pass') {
+          const shortModel = String(lr.detectedModel || 'astra').replace(/^gpt-[\d.]+-/i, '');
+          const pct = Number.isFinite(lr.confidence) ? ` · ${Math.round(lr.confidence * 100)}%` : '';
+          const ttft = Number.isFinite(lr.medianTtftMs) ? ` · ${(lr.medianTtftMs / 1000).toFixed(1)}s` : '';
+          iqBadge = node('span', `真 ${shortModel}${pct}${ttft}`, 'badge good');
+        } else if (lr?.verdict === 'degraded') {
+          iqBadge = node('span', `疑似降智 · ${lr.detectedModel || lr.status}`, 'badge warn');
+        }
+        if (iqBadge) {
+          if (iqTip) iqBadge.title = iqTip;
+          badges.append(iqBadge);
+        }
+        if (iq.frequentOffender) {
+          const fo = node('span', '惯犯', 'badge danger');
+          fo.title = `近 7 天已隔离 ${iq.quarantineCount} 次`;
+          badges.append(fo);
+        }
+      }
+      if (Array.isArray(item.tags)) {
+        for (const t of item.tags) {
+          badges.append(node('span', t, t.includes('隔离') || t.includes('弱智') ? 'badge danger' : 'badge outline'));
+        }
       }
       if (item.resetCredits?.availableCount > 0) {
         const expAt = item.resetCredits.nextExpiresAt;
@@ -2062,7 +2485,10 @@
     showCodexMessage('');
     renderCodex();
     try {
-      const result = await host.request(method, payload, { timeoutMs: 45_000 });
+      const timeoutMs = (method === 'codex.q1TestNow' || method === 'codex.iqTestAccount' || method === 'codex.iqReviveNow')
+        ? 180_000
+        : 45_000;
+      const result = await host.request(method, payload, { timeoutMs });
       if (method === 'codex.refresh') receiveCodex(result);
       else if (!result?.success) showCodexMessage(result?.reason ?? '操作未完成。', true);
       else if (result?.message) showCodexMessage(result.message);
@@ -3085,8 +3511,68 @@
   }
 
   // Antigravity
-  $('agy-sync-cockpit').addEventListener('click', () => { void openSyncModal('antigravity'); });
-  $('codex-sync-cockpit').addEventListener('click', () => { void openSyncModal('codex'); });
+  $('agy-sync-cockpit').addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    void openSyncModal('antigravity');
+  });
+  $('codex-sync-cockpit').addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    void openSyncModal('codex');
+  });
+  for (const [btnId, mode] of [['codex-filter-all', 'all'], ['codex-filter-in', 'in'], ['codex-filter-out', 'out'], ['codex-filter-quarantined', 'quarantined']]) {
+    $(btnId).addEventListener('click', () => {
+      codexPoolFilter = mode;
+      renderCodex();
+    });
+  }
+  $('codex-q1-copy-proxy').addEventListener('click', async (event) => {
+    const url = $('codex-q1-proxy-url').textContent;
+    try {
+      await navigator.clipboard.writeText(url);
+      showCtxToast(event.currentTarget, `已复制 ${url}`, 'good');
+    } catch {
+      showCtxToast(event.currentTarget, `请手动复制：${url}`, 'warn');
+    }
+  });
+  $('codex-q1-test').addEventListener('click', () => { void codexAction('codex.q1TestNow', undefined, '已完成 q1 检测。'); });
+  $('codex-q1-toggle-block').addEventListener('click', () => {
+    const nextBlocked = !(codexState?.q1?.gptBlocked);
+    void codexAction('codex.q1SetBlocked', { blocked: nextBlocked }, nextBlocked ? '已手动熔断 q1 gpt-*。' : '已手动恢复 q1 gpt-*。');
+  });
+  $('codex-iq-clear-logs').addEventListener('click', () => { void codexAction('codex.iqClearLogs'); });
+  $('codex-iq-save-cfg').addEventListener('click', () => {
+    void codexAction('codex.iqConfigSet', {
+      enabled: $('codex-iq-enabled').checked,
+      model: $('codex-iq-model').value.trim(),
+      lowQuotaSkipPercent: Number($('codex-iq-low-skip').value),
+      intervalMinMinutes: Number($('codex-iq-int-min').value),
+      intervalMaxMinutes: Number($('codex-iq-int-max').value),
+      retestDelayMinutes: Number($('codex-iq-retest-delay').value),
+      confirmDegradedStreak: Number($('codex-iq-confirm-streak').value),
+      recoveryRequiredStreak: Number($('codex-iq-recover-streak').value),
+      quarantineDays: Number($('codex-iq-quarantine-days').value),
+      degradedTag: $('codex-iq-tag-degraded').value.trim(),
+      quarantineTag: $('codex-iq-tag-quarantine').value.trim(),
+      quarantineGroup: $('codex-iq-group').value.trim(),
+    }, '测智设置已保存。');
+  });
+  $('codex-q1-save-cfg').addEventListener('click', () => {
+    void codexAction('codex.q1ConfigSet', {
+      enabled: $('codex-q1-enabled').checked,
+      model: $('codex-q1-model').value.trim(),
+      proxyPort: Number($('codex-q1-port').value),
+      upstreamBaseUrl: $('codex-q1-upstream').value.trim(),
+      samplesPerRound: Number($('codex-q1-samples').value),
+      normalRounds: Number($('codex-q1-rounds').value),
+      intervalMinMinutes: Number($('codex-q1-int-min').value),
+      intervalMaxMinutes: Number($('codex-q1-int-max').value),
+      blockedRetryMinMinutes: Number($('codex-q1-blk-min').value),
+      blockedRetryMaxMinutes: Number($('codex-q1-blk-max').value),
+      blockedModelPatterns: $('codex-q1-patterns').value.split(',').map((s) => s.trim()).filter(Boolean),
+    }, 'q1 设置已保存。');
+  });
   $('cockpit-sync-cancel').addEventListener('click', closeSyncModal);
   $('cockpit-sync-modal').addEventListener('click', (event) => {
     if (event.target === $('cockpit-sync-modal')) closeSyncModal();

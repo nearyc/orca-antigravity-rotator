@@ -1,0 +1,621 @@
+import { execFile } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { cleanText } from '../../core/switch-history.mjs';
+import { defaultCockpitProvidersPath } from './cockpit-local-access.mjs';
+import { DEFAULT_BLOCKED_PATTERNS, DEFAULT_Q1_PROXY_PORT, DEFAULT_Q1_UPSTREAM_URL, normalizeBlockedPatterns } from './q1-proxy.mjs';
+
+const MINUTE = 60_000;
+const STORAGE_KEY = 'codex-q1-state';
+const RUNNER_PATH = fileURLToPath(new URL('./lmfpd-batch-runner.mjs', import.meta.url));
+const NOT_MODEL_RE = /\bnot_model\b/i;
+
+export const DEFAULT_Q1_CONFIG = Object.freeze({
+  enabled: true,
+  model: 'gpt-6.3-astra',
+  upstreamBaseUrl: DEFAULT_Q1_UPSTREAM_URL,
+  proxyPort: DEFAULT_Q1_PROXY_PORT,
+  samplesPerRound: 5,
+  normalRounds: 2,
+  intervalMinMinutes: 30,
+  intervalMaxMinutes: 60,
+  blockedRetryMinMinutes: 120,
+  blockedRetryMaxMinutes: 180,
+  blockedModelPatterns: [...DEFAULT_BLOCKED_PATTERNS],
+});
+
+function clampInt(value, min, max, fallback) {
+  const num = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(num)));
+}
+
+export function sanitizeQ1Config(input, prev = DEFAULT_Q1_CONFIG) {
+  const base = { ...DEFAULT_Q1_CONFIG, ...(prev && typeof prev === 'object' ? prev : {}) };
+  if (!input || typeof input !== 'object') return base;
+  const next = { ...base };
+  if (typeof input.enabled === 'boolean') next.enabled = input.enabled;
+  if (typeof input.model === 'string' && cleanText(input.model)) next.model = cleanText(input.model);
+  if (typeof input.upstreamBaseUrl === 'string' && /^https?:\/\//i.test(input.upstreamBaseUrl.trim())) {
+    next.upstreamBaseUrl = input.upstreamBaseUrl.trim();
+  }
+  if (input.proxyPort !== undefined) next.proxyPort = clampInt(input.proxyPort, 1024, 65535, next.proxyPort);
+  if (input.samplesPerRound !== undefined) next.samplesPerRound = clampInt(input.samplesPerRound, 1, 10, next.samplesPerRound);
+  if (input.normalRounds !== undefined) next.normalRounds = clampInt(input.normalRounds, 1, 5, next.normalRounds);
+  if (input.intervalMinMinutes !== undefined) next.intervalMinMinutes = clampInt(input.intervalMinMinutes, 5, 1440, next.intervalMinMinutes);
+  if (input.intervalMaxMinutes !== undefined) next.intervalMaxMinutes = clampInt(input.intervalMaxMinutes, 5, 1440, next.intervalMaxMinutes);
+  if (next.intervalMaxMinutes < next.intervalMinMinutes) next.intervalMaxMinutes = next.intervalMinMinutes;
+  if (input.blockedRetryMinMinutes !== undefined) next.blockedRetryMinMinutes = clampInt(input.blockedRetryMinMinutes, 5, 1440, next.blockedRetryMinMinutes);
+  if (input.blockedRetryMaxMinutes !== undefined) next.blockedRetryMaxMinutes = clampInt(input.blockedRetryMaxMinutes, 5, 1440, next.blockedRetryMaxMinutes);
+  if (next.blockedRetryMaxMinutes < next.blockedRetryMinMinutes) next.blockedRetryMaxMinutes = next.blockedRetryMinMinutes;
+  if (input.blockedModelPatterns !== undefined) {
+    next.blockedModelPatterns = normalizeBlockedPatterns(input.blockedModelPatterns);
+  }
+  return next;
+}
+
+/**
+ * Reads the q1 API key strictly in memory (never logged, serialized, or persisted):
+ * 1. env.ANTHROPIC_API_KEY
+ * 2. env.Q1_API_KEY
+ * 3. First non-empty apiKeys[].apiKey of provider name === 'q1' in codex_model_providers.json
+ */
+export function readQ1ApiKey({ env = process.env, providersPath = defaultCockpitProvidersPath({ env }) } = {}) {
+  const fromAnthropic = typeof env?.ANTHROPIC_API_KEY === 'string' ? env.ANTHROPIC_API_KEY.trim() : '';
+  if (fromAnthropic) return fromAnthropic;
+  const fromQ1 = typeof env?.Q1_API_KEY === 'string' ? env.Q1_API_KEY.trim() : '';
+  if (fromQ1) return fromQ1;
+  if (!providersPath) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(providersPath, 'utf8'));
+    if (!Array.isArray(parsed)) return null;
+    const provider = parsed.find((p) =>
+      p && typeof p === 'object' &&
+      !p.deletedAt &&
+      typeof p.name === 'string' &&
+      p.name.trim().toLowerCase() === 'q1');
+    if (!provider || !Array.isArray(provider.apiKeys)) return null;
+    for (const entry of provider.apiKeys) {
+      const candidate = typeof entry === 'string'
+        ? entry.trim()
+        : typeof entry?.apiKey === 'string'
+          ? entry.apiKey.trim()
+          : '';
+      if (candidate) return candidate;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function classifyLmfpdSample(sample, targetModel = DEFAULT_Q1_CONFIG.model) {
+  const target = String(targetModel || '').trim().toLowerCase();
+  if (!sample || typeof sample !== 'object') return 'error';
+  const reason = typeof sample.reason === 'string' ? sample.reason.trim() : '';
+  const prediction = typeof sample.prediction === 'string' ? sample.prediction.trim() : '';
+  if (NOT_MODEL_RE.test(reason)) return 'degraded';
+  if (prediction) {
+    return prediction.toLowerCase() === target ? 'pass' : 'degraded';
+  }
+  return 'error';
+}
+
+export function evaluateQ1Round(results, targetModel = DEFAULT_Q1_CONFIG.model) {
+  const rows = Array.isArray(results) ? results : [];
+  let passCount = 0;
+  let degradedCount = 0;
+  let errorCount = 0;
+  const degradedModels = [];
+  const ttfts = [];
+
+  for (const row of rows) {
+    const verdict = classifyLmfpdSample(row, targetModel);
+    if (verdict === 'pass') passCount += 1;
+    else if (verdict === 'degraded') {
+      degradedCount += 1;
+      if (row?.prediction) degradedModels.push(String(row.prediction));
+    } else {
+      errorCount += 1;
+    }
+    if (Number.isFinite(row?.firstByteMs)) ttfts.push(Number(row.firstByteMs));
+  }
+
+  const validCount = passCount + degradedCount;
+  const avgTtftMs = ttfts.length ? Math.round(ttfts.reduce((a, b) => a + b, 0) / ttfts.length) : null;
+  return {
+    total: rows.length,
+    validCount,
+    passCount,
+    degradedCount,
+    errorCount,
+    inconclusive: validCount === 0,
+    hitRate: validCount > 0 ? Math.round((passCount / validCount) * 1000) / 1000 : null,
+    degradedModels: Array.from(new Set(degradedModels)),
+    avgTtftMs,
+  };
+}
+
+function hasCachedLmfpd() {
+  try {
+    const root = tmpdir();
+    for (const name of readdirSync(root)) {
+      if (!/^bunx-.*-lmfpd/i.test(name)) continue;
+      if (existsSync(join(root, name, 'node_modules', 'lmfpd', 'data', 'unified_bank.json'))) {
+        return true;
+      }
+    }
+  } catch { /* ignore */ }
+  return false;
+}
+
+function execFilePromise(cmd, args, opts) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { windowsHide: true, maxBuffer: 4 * 1024 * 1024, ...opts }, (err, stdout, stderr) => {
+      if (err) {
+        const msg = String(stderr || stdout || err.message || 'EXEC_ERROR').slice(0, 400);
+        reject(new Error(msg));
+        return;
+      }
+      resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
+    });
+  });
+}
+
+export async function defaultRunLmfpdBatch({ endpoint, model, samples, apiKey, env = process.env }) {
+  if (!apiKey) throw new Error('未找到 q1 API Key（ANTHROPIC_API_KEY / Q1_API_KEY / codex_model_providers.json）');
+  const scrub = (text) => String(text ?? '').replaceAll(apiKey, '[redacted]');
+  if (!hasCachedLmfpd()) {
+    try {
+      await execFilePromise('bunx', ['lmfpd@latest', '--version'], { env, timeout: 120_000 });
+    } catch (err) {
+      throw new Error(`初始化 lmfpd 缓存失败：${scrub(err?.message)}`);
+    }
+  }
+  const childEnv = {
+    ...env,
+    API_KEY: apiKey,
+    LMFPD_ENDPOINT: endpoint,
+    LMFPD_MODEL: model,
+    LMFPD_SAMPLES: String(samples),
+    LMFPD_EFFORT: 'medium',
+  };
+  let out;
+  try {
+    out = await execFilePromise('bun', [RUNNER_PATH], { env: childEnv, timeout: 240_000 });
+  } catch (err) {
+    throw new Error(`lmfpd 批测执行失败：${scrub(err?.message)}`);
+  }
+  const lastLine = out.stdout.trim().split(/\r?\n/).filter(Boolean).at(-1) || '';
+  let parsed;
+  try {
+    parsed = JSON.parse(lastLine);
+  } catch {
+    throw new Error(`lmfpd 批测返回无效 JSON：${scrub(lastLine.slice(0, 160))}`);
+  }
+  if (!parsed?.ok) {
+    throw new Error(scrub(parsed?.error || 'lmfpd 批测失败'));
+  }
+  return Array.isArray(parsed.results) ? parsed.results : [];
+}
+
+export function createQ1Monitor({
+  storage,
+  proxy,
+  runBatch = defaultRunLmfpdBatch,
+  resolveApiKey = null,
+  env = process.env,
+  providersPath = undefined,
+  now = Date.now,
+  random = Math.random,
+  scheduleOnce = setTimeout,
+  cancelOnce = clearTimeout,
+  onChanged = () => {},
+  onLog = () => {},
+  notify = () => {},
+} = {}) {
+  let config = { ...DEFAULT_Q1_CONFIG };
+  let status = 'healthy'; // 'healthy' | 'blocked'
+  let blockedAt = null;
+  let nextCheckAt = null;
+  let lastCheckedAt = null;
+  let lastSummary = null;
+  let lastError = null;
+  let inFlight = false;
+  let disposed = false;
+  let timerId = null;
+  let loaded = false;
+
+  const ready = Promise.resolve()
+    .then(() => storage?.get?.(STORAGE_KEY))
+    .catch(() => null)
+    .then((saved) => {
+      if (saved && typeof saved === 'object') {
+        config = sanitizeQ1Config(saved.config, DEFAULT_Q1_CONFIG);
+        status = saved.status === 'blocked' ? 'blocked' : 'healthy';
+        blockedAt = Number.isFinite(saved.blockedAt) && saved.blockedAt > 0 ? saved.blockedAt : null;
+        nextCheckAt = Number.isFinite(saved.nextCheckAt) && saved.nextCheckAt > 0 ? saved.nextCheckAt : null;
+        lastCheckedAt = Number.isFinite(saved.lastCheckedAt) && saved.lastCheckedAt > 0 ? saved.lastCheckedAt : null;
+        lastSummary = saved.lastSummary && typeof saved.lastSummary === 'object' ? saved.lastSummary : null;
+        lastError = typeof saved.lastError === 'string' ? saved.lastError : null;
+      }
+      if (proxy?.setConfig) {
+        proxy.setConfig({
+          upstreamBaseUrl: config.upstreamBaseUrl,
+          blockedModelPatterns: config.blockedModelPatterns,
+        });
+      }
+      if (proxy?.setGptBlocked) {
+        proxy.setGptBlocked(status === 'blocked');
+      }
+      loaded = true;
+    });
+
+  async function persist() {
+    if (!storage?.set) return;
+    try {
+      await storage.set(STORAGE_KEY, {
+        config,
+        status,
+        blockedAt,
+        nextCheckAt,
+        lastCheckedAt,
+        lastSummary,
+        lastError,
+      });
+    } catch { /* Non-fatal; never stores API keys. */ }
+  }
+
+  function randomRangeMs(minMinutes, maxMinutes) {
+    const min = minMinutes * MINUTE;
+    const max = Math.max(min, maxMinutes * MINUTE);
+    return Math.round(min + random() * (max - min));
+  }
+
+  function emitLog(kind, message, meta = {}) {
+    onLog({
+      source: 'q1',
+      kind,
+      accountId: 'q1',
+      message,
+      at: now(),
+      ...meta,
+    });
+  }
+
+  async function runOneRound(roundIndex, apiKey) {
+    const results = await runBatch({
+      endpoint: config.upstreamBaseUrl,
+      model: config.model,
+      samples: config.samplesPerRound,
+      round: roundIndex,
+      apiKey,
+      env,
+    });
+    return evaluateQ1Round(results, config.model);
+  }
+
+  async function executeCheck({ manual = false } = {}) {
+    await ready;
+    if (disposed || inFlight) return { ran: false, reason: inFlight ? 'busy' : 'disposed' };
+    const at = now();
+    const apiKey = resolveApiKey ? resolveApiKey() : readQ1ApiKey({ env, providersPath });
+    if (!apiKey) {
+      lastError = '未检测到 q1 API Key（仅从环境变量或 codex_model_providers.json 读取）';
+      nextCheckAt = at + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
+      await persist();
+      emitLog('inconclusive', `q1 测智跳过：${lastError}`);
+      onChanged();
+      return { ran: false, reason: 'missing_api_key' };
+    }
+
+    inFlight = true;
+    lastError = null;
+    onChanged();
+    try {
+      const rounds = [];
+      for (let i = 1; i <= config.normalRounds; i++) {
+        rounds.push(await runOneRound(i, apiKey));
+      }
+
+      const totalValid = rounds.reduce((s, r) => s + r.validCount, 0);
+      const totalPass = rounds.reduce((s, r) => s + r.passCount, 0);
+      const totalDegraded = rounds.reduce((s, r) => s + r.degradedCount, 0);
+      const totalErrors = rounds.reduce((s, r) => s + r.errorCount, 0);
+      const degradedModels = Array.from(new Set(rounds.flatMap((r) => r.degradedModels)));
+      const endAt = now();
+      lastCheckedAt = endAt;
+
+      if (status === 'healthy') {
+        if (totalValid === 0) {
+          lastSummary = {
+            outcome: 'inconclusive',
+            rounds: rounds.length,
+            totalValid,
+            totalPass,
+            totalDegraded,
+            totalErrors,
+            hitRate: null,
+            degradedModels: [],
+            at: endAt,
+          };
+          nextCheckAt = endAt + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
+          emitLog('inconclusive', `q1 ${manual ? '手动' : '常规'}测智无有效样本（错误 ${totalErrors}），维持正常状态不误封`);
+          await persist();
+          return { ran: true, outcome: 'inconclusive', status };
+        }
+
+        if (totalDegraded === 0) {
+          lastSummary = {
+            outcome: 'pass',
+            rounds: rounds.length,
+            totalValid,
+            totalPass,
+            totalDegraded,
+            totalErrors,
+            hitRate: 1,
+            degradedModels: [],
+            at: endAt,
+          };
+          nextCheckAt = endAt + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
+          emitLog('pass', `q1 测智全真（${rounds.length} 轮 ${totalPass}/${totalValid} 命中 ${config.model}）`);
+          await persist();
+          return { ran: true, outcome: 'pass', status };
+        }
+
+        // At least 1 degradation detected in the first 2 rounds -> immediately run confirmation round 3!
+        const confirmRound = await runOneRound(config.normalRounds + 1, apiKey);
+        rounds.push(confirmRound);
+        const allValid = totalValid + confirmRound.validCount;
+        const allPass = totalPass + confirmRound.passCount;
+        const allDegraded = totalDegraded + confirmRound.degradedCount;
+        const allErrors = totalErrors + confirmRound.errorCount;
+        const allDegModels = Array.from(new Set([...degradedModels, ...confirmRound.degradedModels]));
+        const confirmAt = now();
+        lastCheckedAt = confirmAt;
+
+        if (confirmRound.inconclusive) {
+          lastSummary = {
+            outcome: 'inconclusive',
+            rounds: rounds.length,
+            totalValid: allValid,
+            totalPass: allPass,
+            totalDegraded: allDegraded,
+            totalErrors: allErrors,
+            hitRate: allValid > 0 ? Math.round((allPass / allValid) * 1000) / 1000 : null,
+            degradedModels: allDegModels,
+            at: confirmAt,
+          };
+          nextCheckAt = confirmAt + Math.max(5, Math.min(config.intervalMinMinutes, 10)) * MINUTE;
+          emitLog('inconclusive', `q1 前两轮出现 ${totalDegraded} 次降智，但第 3 轮补测全错无定论，暂不熔断并延后重试`);
+          await persist();
+          return { ran: true, outcome: 'inconclusive', status };
+        }
+
+        if (confirmRound.degradedCount >= 1) {
+          status = 'blocked';
+          blockedAt = confirmAt;
+          proxy?.setGptBlocked?.(true);
+          nextCheckAt = confirmAt + randomRangeMs(config.blockedRetryMinMinutes, config.blockedRetryMaxMinutes);
+          lastSummary = {
+            outcome: 'blocked',
+            rounds: rounds.length,
+            totalValid: allValid,
+            totalPass: allPass,
+            totalDegraded: allDegraded,
+            totalErrors: allErrors,
+            hitRate: allValid > 0 ? Math.round((allPass / allValid) * 1000) / 1000 : null,
+            degradedModels: allDegModels,
+            at: confirmAt,
+          };
+          emitLog('block', `q1 补测第 3 轮仍检出降智（${confirmRound.degradedCount}/${confirmRound.validCount}），已熔断 gpt-*（2~3h 后复测）`);
+          notify('q1 已熔断 gpt-* 模型', `检测到持续降智（${allDegModels.join(' / ') || '异常'}），本地代理已拦截 gpt-* 并保留非 gpt 模型透传。`);
+          await persist();
+          return { ran: true, outcome: 'blocked', status };
+        }
+
+        // Round 3 was 0 degraded (all true) -> do NOT block!
+        lastSummary = {
+          outcome: 'near_miss',
+          rounds: rounds.length,
+          totalValid: allValid,
+          totalPass: allPass,
+          totalDegraded: allDegraded,
+          totalErrors: allErrors,
+          hitRate: allValid > 0 ? Math.round((allPass / allValid) * 1000) / 1000 : null,
+          degradedModels: allDegModels,
+          at: confirmAt,
+        };
+        nextCheckAt = confirmAt + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
+        emitLog('near_miss', `q1 复测通过（惊险告警）：前 ${config.normalRounds} 轮降智 ${totalDegraded} 次，第 3 轮全真（${confirmRound.passCount}/${confirmRound.validCount}），未熔断`);
+        await persist();
+        return { ran: true, outcome: 'near_miss', status };
+      }
+
+      // Blocked recovery check: requires 2 rounds with 0 degradation (and at least 1 valid sample).
+      if (totalValid === 0) {
+        lastSummary = {
+          outcome: 'blocked_inconclusive',
+          rounds: rounds.length,
+          totalValid,
+          totalPass,
+          totalDegraded,
+          totalErrors,
+          hitRate: null,
+          degradedModels: [],
+          at: endAt,
+        };
+        nextCheckAt = endAt + randomRangeMs(config.blockedRetryMinMinutes, config.blockedRetryMaxMinutes);
+        emitLog('inconclusive', `q1 熔断复测无有效样本（错误 ${totalErrors}），继续保持熔断`);
+        await persist();
+        return { ran: true, outcome: 'blocked_inconclusive', status };
+      }
+
+      if (totalDegraded === 0) {
+        status = 'healthy';
+        blockedAt = null;
+        proxy?.setGptBlocked?.(false);
+        nextCheckAt = endAt + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
+        lastSummary = {
+          outcome: 'recover',
+          rounds: rounds.length,
+          totalValid,
+          totalPass,
+          totalDegraded,
+          totalErrors,
+          hitRate: 1,
+          degradedModels: [],
+          at: endAt,
+        };
+        emitLog('recover', `q1 复测连续 ${rounds.length} 轮全真（${totalPass}/${totalValid}），已解除 gpt-* 熔断`);
+        notify('q1 已恢复 gpt-* 模型', `连续 ${rounds.length} 轮检测均命中 ${config.model}，本地代理已恢复透传。`);
+        await persist();
+        return { ran: true, outcome: 'recover', status };
+      }
+
+      nextCheckAt = endAt + randomRangeMs(config.blockedRetryMinMinutes, config.blockedRetryMaxMinutes);
+      lastSummary = {
+        outcome: 'still_blocked',
+        rounds: rounds.length,
+        totalValid,
+        totalPass,
+        totalDegraded,
+        totalErrors,
+        hitRate: totalValid > 0 ? Math.round((totalPass / totalValid) * 1000) / 1000 : null,
+        degradedModels,
+        at: endAt,
+      };
+      emitLog('block', `q1 熔断复测仍检出降智（${totalDegraded}/${totalValid}），继续熔断 2~3h`);
+      await persist();
+      return { ran: true, outcome: 'still_blocked', status };
+    } catch (err) {
+      const safeErr = String(err?.message || 'ERROR').replaceAll(apiKey, '[redacted]');
+      lastError = safeErr;
+      nextCheckAt = now() + randomRangeMs(
+        status === 'blocked' ? config.blockedRetryMinMinutes : config.intervalMinMinutes,
+        status === 'blocked' ? config.blockedRetryMaxMinutes : config.intervalMaxMinutes,
+      );
+      emitLog('inconclusive', `q1 测智异常（不误封）：${safeErr}`);
+      await persist();
+      return { ran: false, reason: 'batch_error', error: safeErr };
+    } finally {
+      inFlight = false;
+      onChanged();
+    }
+  }
+
+  async function runTick() {
+    await ready;
+    if (disposed || inFlight || !config.enabled) return { ran: false, reason: 'idle' };
+    const at = now();
+    if (nextCheckAt === null) {
+      nextCheckAt = at + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
+      await persist();
+      return { ran: false, reason: 'scheduled_initial' };
+    }
+    if (at < nextCheckAt) return { ran: false, reason: 'not_due' };
+    return executeCheck({ manual: false });
+  }
+
+  function scheduleLoop() {
+    if (disposed || timerId !== null) return;
+    timerId = scheduleOnce(async () => {
+      timerId = null;
+      if (disposed) return;
+      try { await runTick(); } catch { /* Loop must stay alive. */ }
+      scheduleLoop();
+    }, 60_000);
+    if (typeof timerId?.unref === 'function') timerId.unref();
+  }
+
+  async function testNow() {
+    const res = await executeCheck({ manual: true });
+    if (res.ran) {
+      return { success: true, ...res };
+    }
+    if (res.reason === 'busy') {
+      return { success: false, ...res, reason: 'q1 检测正在进行中，请稍候。' };
+    }
+    return {
+      success: false,
+      ...res,
+      reason: res.error || (res.reason === 'missing_api_key' ? '未检测到 q1 API Key。' : 'q1 检测未能执行。'),
+    };
+  }
+
+  async function setBlocked(blocked, reason = null) {
+    await ready;
+    const at = now();
+    const nextBlocked = Boolean(blocked);
+    status = nextBlocked ? 'blocked' : 'healthy';
+    blockedAt = nextBlocked ? at : null;
+    proxy?.setGptBlocked?.(nextBlocked);
+    nextCheckAt = at + randomRangeMs(
+      nextBlocked ? config.blockedRetryMinMinutes : config.intervalMinMinutes,
+      nextBlocked ? config.blockedRetryMaxMinutes : config.intervalMaxMinutes,
+    );
+    await persist();
+    emitLog(nextBlocked ? 'block' : 'recover', reason || (nextBlocked ? '手动熔断 q1 gpt-* 模型' : '手动恢复 q1 gpt-* 模型'));
+    onChanged();
+    return { success: true, status, gptBlocked: nextBlocked };
+  }
+
+  async function setConfig(patch) {
+    await ready;
+    config = sanitizeQ1Config(patch, config);
+    if (proxy?.setConfig) {
+      proxy.setConfig({
+        upstreamBaseUrl: config.upstreamBaseUrl,
+        blockedModelPatterns: config.blockedModelPatterns,
+      });
+    }
+    await persist();
+    onChanged();
+    return { success: true, config: { ...config } };
+  }
+
+  function snapshot() {
+    const proxyStatus = proxy?.status?.() ?? {
+      running: false,
+      port: config.proxyPort,
+      localBaseUrl: `http://127.0.0.1:${config.proxyPort}/v1`,
+      upstreamBaseUrl: config.upstreamBaseUrl,
+      gptBlocked: status === 'blocked',
+      blockedCount: 0,
+      passedCount: 0,
+      blockedModelPatterns: [...config.blockedModelPatterns],
+    };
+    return {
+      loaded,
+      status,
+      gptBlocked: status === 'blocked',
+      running: inFlight,
+      blockedAt,
+      nextCheckAt,
+      lastCheckedAt,
+      lastSummary,
+      lastError,
+      config: { ...config },
+      proxy: proxyStatus,
+    };
+  }
+
+  return {
+    ready,
+    start: scheduleLoop,
+    runTick,
+    testNow,
+    setBlocked,
+    setConfig,
+    snapshot,
+    dispose() {
+      disposed = true;
+      if (timerId !== null) {
+        cancelOnce(timerId);
+        timerId = null;
+      }
+    },
+  };
+}

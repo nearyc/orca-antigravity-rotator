@@ -4,6 +4,35 @@ import { cleanText } from '../../core/switch-history.mjs';
 
 const HOST_SYSTEM_DEFAULT_ID = 'codex-system-default';
 
+export function isCodexApiKeyAccount(account) {
+  if (!account || typeof account !== 'object') return false;
+  const id = String(account.id || '');
+  const plan = String(account.planType || '').toUpperCase();
+  return Boolean(
+    account.isApiKeyAccount ||
+    account.usage?.isApiKeyAccount ||
+    plan === 'API_KEY' ||
+    id.startsWith('api-key-') ||
+    id.startsWith('codex_apikey_'),
+  );
+}
+
+export function annotateCodexManagedAccounts(accounts, localAccess, cockpitManaged) {
+  const poolIds = new Set(Array.isArray(localAccess?.accountIds) ? localAccess.accountIds : []);
+  return (Array.isArray(accounts) ? accounts : []).map((account) => {
+    const isApiKeyAccount = isCodexApiKeyAccount(account);
+    const inApiPool = Boolean(account?.id && poolIds.has(account.id));
+    const tags = Array.isArray(account?.tags) ? account.tags : [];
+    return {
+      ...account,
+      inApiPool,
+      isApiKeyAccount,
+      tags,
+      cockpitManaged: Boolean(cockpitManaged),
+    };
+  });
+}
+
 function normalizeWindow(rawWindow, fallbackMinutes) {
   if (!rawWindow || typeof rawWindow !== 'object') return null;
   if (!Number.isFinite(rawWindow.usedPercent) || rawWindow.usedPercent < 0 || rawWindow.usedPercent > 100) return null;
@@ -174,6 +203,8 @@ export function parseCodexOrcaSnapshot(result) {
       activeViaSystemDefault: isDup && activeHostId === null,
       switchable: true,
       unswitchableReason: null,
+      isApiKeyAccount: false,
+      tags: [],
       usage: mergedUsage,
     };
   });
@@ -278,11 +309,7 @@ export function withCodexOrcaIdentity(cockpit, orca) {
     let matchedOrca = null;
     let unswitchableReason = null;
 
-    const isApiKeyAccount = Boolean(
-      account.usage?.isApiKeyAccount ||
-      String(account.planType || '').toUpperCase() === 'API_KEY' ||
-      String(account.id || '').startsWith('api-key-'),
-    );
+    const isApiKeyAccount = isCodexApiKeyAccount(account);
 
     if (isApiKeyAccount) {
       unswitchableReason = 'api_key_account';
@@ -346,6 +373,8 @@ export function withCodexOrcaIdentity(cockpit, orca) {
         id: account.id,
       }),
       planType: account.planType || matchedOrca?.planType || null,
+      tags: Array.isArray(account.tags) ? account.tags : [],
+      isApiKeyAccount,
       resetCredits,
       isSystemDefault: Boolean(matchedOrca?.isSystemDefault),
       active,

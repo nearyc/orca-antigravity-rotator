@@ -1,3 +1,4 @@
+import { createCockpitCli, resolveCockpitCliPath } from './clients/cockpit-cli.mjs';
 import { createCockpitCodexSource, createCockpitSource } from './clients/cockpit-client.mjs';
 import {
   decryptCockpitAccountFile,
@@ -15,8 +16,23 @@ import { createControlServer, DEFAULT_CONTROL_PORT } from './core/control-server
 import { parseAccountResult } from './providers/antigravity/accounts.mjs';
 import { createAntigravityController } from './providers/antigravity/controller.mjs';
 import { defaultAgySettingsPath, readProviderState, writeProviderMode } from './providers/antigravity/fallback.mjs';
-import { parseCodexOrcaSnapshot, parseCodexSelectResult, withCodexOrcaIdentity } from './providers/codex/accounts.mjs';
+import {
+  annotateCodexManagedAccounts,
+  isCodexApiKeyAccount,
+  parseCodexOrcaSnapshot,
+  parseCodexSelectResult,
+  withCodexOrcaIdentity,
+} from './providers/codex/accounts.mjs';
+import {
+  defaultCockpitLocalAccessPath,
+  defaultCockpitProvidersPath,
+  detectCockpitManagedMode,
+  readCockpitLocalAccess,
+} from './providers/codex/cockpit-local-access.mjs';
 import { createCodexController } from './providers/codex/controller.mjs';
+import { classifyPelicanItem, createCodexIqMonitor, DEFAULT_IQ_CONFIG, sanitizeIqConfig } from './providers/codex/iq-monitor.mjs';
+import { classifyLmfpdSample, createQ1Monitor, DEFAULT_Q1_CONFIG, evaluateQ1Round, readQ1ApiKey, sanitizeQ1Config } from './providers/codex/q1-monitor.mjs';
+import { compileModelPattern, createQ1Proxy, DEFAULT_Q1_PROXY_PORT, DEFAULT_Q1_UPSTREAM_URL, matchesBlockedModel } from './providers/codex/q1-proxy.mjs';
 import { createDeepSeekController } from './providers/deepseek/controller.mjs';
 import { createProxyMonitorController } from './providers/proxy-monitor/controller.mjs';
 import {
@@ -57,28 +73,46 @@ import {
 import { createCodexSseRelay } from './providers/codex/sse-relay.mjs';
 
 export {
+  annotateCodexManagedAccounts,
   applyCustomProviderFallback,
   applyOpenAiRelayFallback,
   AUTO_REDEEM_WINDOW_MS,
   captureDshSnapshot,
+  classifyLmfpdSample,
+  classifyPelicanItem,
   codexAuthPaths,
+  compileModelPattern,
   consumeCodexResetCredit,
   createAutoContinueRunner,
+  createCockpitCli,
   createCodexController,
+  createCodexIqMonitor,
   createCodexSseRelay,
   createControlServer,
   createDeepSeekController,
+  createQ1Monitor,
+  createQ1Proxy,
   decryptCockpitAccountFile,
   DEFAULT_CONTROL_PORT,
+  DEFAULT_IQ_CONFIG,
+  DEFAULT_Q1_CONFIG,
+  DEFAULT_Q1_PROXY_PORT,
+  DEFAULT_Q1_UPSTREAM_URL,
   defaultAgySettingsPath,
+  defaultCockpitLocalAccessPath,
+  defaultCockpitProvidersPath,
   defaultCodexConfigPath,
   defaultDshProfilesDir,
   deleteDshModel,
+  detectCockpitManagedMode,
+  evaluateQ1Round,
   executeAntigravityCockpitSync,
   executeCodexCockpitSync,
   executeDshSync,
   findExpiringResetCreditCandidate,
+  isCodexApiKeyAccount,
   isRateLimitPausedTurn,
+  matchesBlockedModel,
   mergeCordisPatchEntries,
   mergeProfilePackageJson,
   orcaCommandEnv,
@@ -93,15 +127,20 @@ export {
   previewAntigravityCockpitSync,
   previewCodexCockpitSync,
   probeDshModel,
+  readCockpitLocalAccess,
   readCodexConfigState,
   readDshProfileSnapshot,
   readProviderState,
+  readQ1ApiKey,
+  resolveCockpitCliPath,
   resolveCodexAccountHome,
   resolveCodexCliCommand,
   resolveOrcaBinary,
   restoreCustomProviderFallback,
   restoreDshSnapshot,
   restoreOpenAiRelayFallback,
+  sanitizeIqConfig,
+  sanitizeQ1Config,
   serializeCordisPatchYaml,
   setDshDefaultModel,
   toggleDshModel,
@@ -124,6 +163,17 @@ export function createWorker(orca, {
   readCockpitCodex = undefined,
   settingsPath = defaultAgySettingsPath(),
   codexConfigPath = defaultCodexConfigPath(),
+  cockpitLocalAccessPath = undefined,
+  readLocalAccess = undefined,
+  cockpitCli = undefined,
+  iqMonitor = undefined,
+  q1Proxy = undefined,
+  q1Monitor = undefined,
+  q1RunBatch = undefined,
+  q1ApiKey = undefined,
+  q1ProvidersPath = undefined,
+  enableIqMonitor = undefined,
+  enableQ1Monitor = undefined,
   env = process.env,
   enableCodex = undefined,
   redeemResetCredit = undefined,
@@ -150,10 +200,21 @@ export function createWorker(orca, {
     now,
     readCockpit: readCockpitCodex ?? createCockpitCodexSource({ now }),
     codexConfigPath,
+    ...(cockpitLocalAccessPath !== undefined ? { localAccessPath: cockpitLocalAccessPath } : {}),
+    ...(readLocalAccess !== undefined ? { readLocalAccess } : {}),
     env,
     ...(redeemResetCredit ? { redeemResetCredit } : {}),
     ...(resolveAccountHome ? { resolveAccountHome } : {}),
     ...(codexSseRelay ? { sseRelay: codexSseRelay } : {}),
+    ...(cockpitCli ? { cockpitCli } : {}),
+    ...(iqMonitor ? { iqMonitor } : {}),
+    ...(q1Proxy ? { q1Proxy } : {}),
+    ...(q1Monitor ? { q1Monitor } : {}),
+    ...(q1RunBatch ? { q1RunBatch } : {}),
+    ...(q1ApiKey !== undefined ? { q1ApiKey } : {}),
+    ...(q1ProvidersPath !== undefined ? { q1ProvidersPath } : {}),
+    enableIqMonitor: enableIqMonitor ?? (run === runOrca),
+    enableQ1Monitor: enableQ1Monitor ?? (run === runOrca),
   });
 
   const deepseek = createDeepSeekController(orca, {
@@ -210,6 +271,14 @@ export function createWorker(orca, {
     orca.panels.handle('codex.resumePausedChats', () => codex.resumePausedChats()),
     orca.panels.handle('codex.preferencesSet', (input) => codex.setPreferences(input)),
     orca.panels.handle('codex.historyClear', () => codex.clearSwitchHistory()),
+    orca.panels.handle('codex.iqTestAccount', (input) => codex.iqTestAccount(input?.id)),
+    orca.panels.handle('codex.iqTogglePool', (input) => codex.iqTogglePool(input?.id, input?.inPool)),
+    orca.panels.handle('codex.iqReviveNow', (input) => codex.iqReviveNow(input?.id)),
+    orca.panels.handle('codex.iqConfigSet', (input) => codex.iqSetConfig(input)),
+    orca.panels.handle('codex.iqClearLogs', () => codex.iqClearLogs()),
+    orca.panels.handle('codex.q1TestNow', () => codex.q1TestNow()),
+    orca.panels.handle('codex.q1SetBlocked', (input) => codex.q1SetBlocked(input?.blocked)),
+    orca.panels.handle('codex.q1ConfigSet', (input) => codex.q1SetConfig(input)),
     orca.panels.handle('deepseek.read', () => deepseek.read()),
     orca.panels.handle('deepseek.refresh', () => deepseek.refresh()),
     orca.panels.handle('deepseek.toggleModel', (input) => deepseek.toggleModel(input?.providerId, input?.modelId, input?.enabled)),

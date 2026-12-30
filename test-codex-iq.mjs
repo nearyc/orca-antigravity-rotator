@@ -1,0 +1,475 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
+import {
+  classifyPelicanItem,
+  createCockpitCli,
+  createCodexController,
+  createCodexIqMonitor,
+  createWorker,
+  detectCockpitManagedMode,
+  readCockpitLocalAccess,
+  resolveCockpitCliPath,
+} from './src/worker.mjs';
+
+const NOW = 1_800_000_000_000;
+const MIN = 60_000;
+const DAY = 86_400_000;
+
+function makeMemoryStorage(initial = {}) {
+  const map = new Map(Object.entries(initial));
+  return {
+    map,
+    async get(k) { return map.get(k); },
+    async set(k, v) { map.set(k, v); },
+  };
+}
+
+function makeOrcaMock(storage) {
+  const notifications = [];
+  const logs = [];
+  const posts = [];
+  const handlers = new Map();
+  const sub = () => ({ dispose() {} });
+  return {
+    notifications,
+    logs,
+    posts,
+    handlers,
+    orca: {
+      commands: { register: sub },
+      events: { on: sub },
+      storage,
+      panels: {
+        handle: (name, fn) => { handlers.set(name, fn); return sub(); },
+        post: (name, state) => posts.push({ name, state }),
+      },
+      host: {
+        call: async (method, params) => {
+          if (method === 'notifications.show') notifications.push(params);
+        },
+      },
+      log: (msg) => logs.push(msg),
+    },
+  };
+}
+
+function scoredItem(accountId, { verdict = 'match', modelId = 'gpt-6.3-astra', probability = 0.99, tps = 40, ttftMs = 2600, error = null, second = null, samples = [], usedOutputs = 3 } = {}) {
+  return {
+    accountId,
+    error,
+    finishedAt: NOW,
+    fingerprint: {
+      matchVerdict: verdict,
+      decision: verdict === 'unscorable' ? 'unscorable' : (verdict === 'low_confidence' ? 'partial' : 'scored'),
+      probability,
+      medianTokensPerSecond: tps,
+      medianTtftMs: ttftMs,
+      usedOutputs,
+      candidates: modelId
+        ? [
+            { modelId, name: modelId, probability, score: 4.1 },
+            ...(second ? [second] : []),
+          ]
+        : [],
+      samples,
+    },
+  };
+}
+
+test('readCockpitLocalAccess strips secrets and detectCockpitManagedMode validates provider/port', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-local-access-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const laPath = join(dir, 'codex_local_access.json');
+  writeFileSync(laPath, JSON.stringify({
+    enabled: true,
+    port: 2945,
+    accountIds: ['codex_1', 'codex_2', 'codex_1'],
+    customRoutingRules: [{ accountId: 'codex_apikey_x', isBackup: true, priority: 0, weight: 1 }],
+    accountModelRules: [{ accountId: 'codex_1', model: 'gpt-6.3-astra' }],
+    apiKey: 'SUPER_SECRET_KEY',
+    apiKeys: [{ apiKey: 'ANOTHER_SECRET' }],
+  }), 'utf8');
+
+  const parsed = readCockpitLocalAccess(laPath);
+  assert.equal(parsed.enabled, true);
+  assert.equal(parsed.port, 2945);
+  assert.deepEqual(parsed.accountIds, ['codex_1', 'codex_2']);
+  assert.equal(parsed.customRoutingRules.length, 1);
+  assert.equal(parsed.accountModelRules.length, 1);
+  assert.equal('apiKey' in parsed, false);
+  assert.equal('apiKeys' in parsed, false);
+  assert.doesNotMatch(JSON.stringify(parsed), /SECRET/);
+
+  assert.equal(detectCockpitManagedMode({ modelProvider: 'codex_local_access', error: null }, parsed), true);
+  assert.equal(detectCockpitManagedMode({
+    modelProvider: 'my_local_gw',
+    customProviders: [{ id: 'my_local_gw', baseUrl: 'http://localhost:2945/v1' }],
+    error: null,
+  }, parsed), true);
+  assert.equal(detectCockpitManagedMode({
+    modelProvider: 'my_local_gw',
+    customProviders: [{ id: 'my_local_gw', baseUrl: 'http://127.0.0.1:9999/v1' }],
+    error: null,
+  }, parsed), false);
+  assert.equal(detectCockpitManagedMode({ modelProvider: 'codex_local_access', error: null }, { ...parsed, enabled: false }), false);
+});
+
+test('managed mode suppresses warnings, hides unsynced alert, computes pool-only summary, and alerts on low capacity without q1', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-managed-ctrl-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cfgPath = join(dir, 'config.toml');
+  const laPath = join(dir, 'codex_local_access.json');
+  writeFileSync(cfgPath, 'model_provider = "codex_local_access"\n', 'utf8');
+  writeFileSync(laPath, JSON.stringify({
+    enabled: true,
+    port: 2945,
+    accountIds: ['codex_a', 'codex_b', 'codex_apikey_1'],
+    customRoutingRules: [],
+    accountModelRules: [],
+    apiKey: 'sk-never-expose',
+  }), 'utf8');
+
+  const storage = makeMemoryStorage({
+    'codex-panel-preferences': { auto: true, automationMode: 'plugin', source: 'cockpit' },
+    'codex-q1-state': { status: 'blocked', config: { enabled: true } },
+  });
+  const mock = makeOrcaMock(storage);
+  let clock = NOW;
+
+  const ctrl = createCodexController(mock.orca, {
+    codexConfigPath: cfgPath,
+    localAccessPath: laPath,
+    now: () => clock,
+    q1ApiKey: 'mock-key-never-logged',
+    q1RunBatch: async () => [],
+    run: async () => ({
+      codex: { accounts: [], activeAccountId: null, systemDefault: { hasAuth: false, authKind: 'none' } },
+      rateLimits: {},
+    }),
+    readCockpit: async () => ({
+      activeAccountId: null,
+      accounts: [
+        {
+          id: 'codex_a', email: 'a@example.test', planType: 'plus', tags: ['主力'],
+          usage: { status: 'ok', updatedAt: clock, session: { usedPercent: 30, resetsAt: clock + DAY }, weekly: { usedPercent: 20, resetsAt: clock + DAY } },
+        },
+        {
+          id: 'codex_b', email: 'b@example.test', planType: 'plus', tags: [],
+          usage: { status: 'ok', updatedAt: clock, session: { usedPercent: 60, resetsAt: clock + DAY }, weekly: { usedPercent: 50, resetsAt: clock + DAY } },
+        },
+        {
+          id: 'codex_out', email: 'out@example.test', planType: 'plus', tags: [],
+          usage: { status: 'ok', updatedAt: clock, session: { usedPercent: 0, resetsAt: clock + DAY }, weekly: { usedPercent: 0, resetsAt: clock + DAY } },
+        },
+        {
+          id: 'codex_apikey_1', email: '', workspaceLabel: 'q1', planType: 'API_KEY', tags: [], usage: null,
+        },
+      ],
+    }),
+  });
+  t.after(() => ctrl.dispose());
+
+  const st = await ctrl.refresh(true, false);
+  assert.equal(st.cockpitManaged, true);
+  assert.equal(st.cockpitManagedPort, 2945);
+  assert.equal(st.unsyncedCockpitCount, 0);
+  assert.ok(!st.diagnostics.some((d) => d.title.includes('外部固定')));
+  assert.doesNotMatch(JSON.stringify(st), /sk-never-expose|mock-key-never-logged/);
+
+  // Only codex_a (70% 5h, 80% wk) + codex_b (40% 5h, 50% wk) count in managed quota sum!
+  assert.equal(st.poolSummary.validCount, 2);
+  assert.equal(st.poolSummary.fiveHourTotal, 110);
+  assert.equal(st.poolSummary.weeklyTotal, 130);
+  assert.equal(st.poolSummary.poolAvailableOAuthCount, 2);
+  assert.equal(st.poolSummary.poolTotalCount, 3);
+  assert.equal(st.accounts.find((a) => a.id === 'codex_apikey_1').isApiKeyAccount, true);
+  assert.equal(st.accounts.find((a) => a.id === 'codex_out').inApiPool, false);
+  assert.deepEqual(st.accounts.find((a) => a.id === 'codex_a').tags, ['主力']);
+
+  // q1 is blocked AND fiveHourTotal (110 < 150) & poolAvailableOAuthCount (2 <= 2) -> strong alert + deduped notification!
+  assert.equal(st.noFallbackLowAlert?.active, true);
+  const notifCountAfterFirst = mock.notifications.length;
+  assert.ok(notifCountAfterFirst >= 1);
+  await ctrl.read();
+  assert.equal(mock.notifications.length, notifCountAfterFirst);
+
+  // Manual rotate / providerSet gracefully degrade in managed mode.
+  const selRes = await ctrl.manualSelect('recommended');
+  assert.equal(selRes.success, false);
+  assert.match(selRes.reason, /Cockpit 托管/);
+  const provRes = await ctrl.manualSetProvider('api');
+  assert.equal(provRes.success, false);
+  assert.match(provRes.reason, /Cockpit 托管/);
+});
+
+test('createCockpitCli wraps JSON commands, handles null active, validates IDs, and degrades safely on group errors', async () => {
+  const calls = [];
+  const cli = createCockpitCli({
+    cliPath: 'mock-cockpit-cli.exe',
+    execCli: async (_bin, args) => {
+      calls.push(args);
+      if (args[0] === 'pelican' && args[1] === 'active') return { stdout: 'null' };
+      if (args[0] === 'pelican' && args[1] === 'start') return { stdout: JSON.stringify({ id: 'b-1', status: 'running' }) };
+      if (args[0] === 'pelican' && args[1] === 'get') return { stdout: JSON.stringify({ id: 'b-1', finishedAt: NOW, items: [] }) };
+      if (args[0] === 'api-service' && args[1] === 'members') return { stdout: JSON.stringify([{ accountId: 'codex_1' }]) };
+      if (args[0] === 'api-service') return { stdout: '{}' };
+      if (args[0] === 'account' && args[1] === 'tags') return { stdout: '{}' };
+      if (args[0] === 'account' && args[1] === 'groups') throw new Error('unsupported');
+      if (args[0] === 'account' && args[1] === 'group') throw new Error('group not found');
+      return { stdout: '{}' };
+    },
+  });
+
+  assert.equal(await cli.pelicanActive(), null);
+  assert.equal((await cli.pelicanStartFingerprint('codex_1', { model: 'gpt-6.3-astra', concurrency: 1 })).id, 'b-1');
+  assert.equal((await cli.pelicanGet('b-1')).id, 'b-1');
+  assert.equal((await cli.apiServiceMembers())[0].accountId, 'codex_1');
+  await cli.apiServiceAdd(['codex_1']);
+  await cli.apiServiceRemove(['codex_1']);
+  await cli.accountTagsUpdate(['codex_1'], { add: ['弱智'], remove: ['隔离3天'] });
+  const groups = await cli.accountGroupsList();
+  assert.equal(groups.supported, false);
+  const gAdd = await cli.accountGroupAdd('降智隔离', ['codex_1']);
+  assert.equal(gAdd.ok, false);
+  assert.equal(gAdd.skipped, true);
+  const gRem = await cli.accountGroupRemove('降智隔离', ['codex_1']);
+  assert.equal(gRem.ok, false);
+
+  await assert.rejects(() => cli.apiServiceAdd(['--evil']), /无效的账号 ID/);
+  assert.equal(resolveCockpitCliPath({ env: { LOCALAPPDATA: 'C:\\X' }, exists: (p) => p.endsWith('cockpit-cli-bundled.exe') }), 'C:\\X\\Cockpit Tools\\cockpit-cli-bundled.exe');
+  assert.ok(calls.some((c) => c[0] === 'pelican' && c.includes('fingerprint')));
+});
+
+test('classifyPelicanItem classifies match, degraded, low_confidence luna/TTFT, and never mislabels 429/unscorable', () => {
+  assert.equal(classifyPelicanItem(scoredItem('a', { verdict: 'match', modelId: 'gpt-6.3-astra' }), 'gpt-6.3-astra').verdict, 'pass');
+  assert.equal(classifyPelicanItem(scoredItem('a', { verdict: 'same_family', modelId: 'gpt-5.6-luna' }), 'gpt-6.3-astra').verdict, 'degraded');
+  assert.equal(classifyPelicanItem(scoredItem('a', { verdict: 'mismatch', modelId: 'claude-sonnet' }), 'gpt-6.3-astra').verdict, 'degraded');
+  assert.equal(classifyPelicanItem(scoredItem('a', {
+    verdict: 'low_confidence',
+    modelId: 'gpt-5.6-luna',
+    second: { modelId: 'gpt-6-luna', score: 2.1, probability: 0 },
+  }), 'gpt-6.3-astra').verdict, 'degraded');
+  // Tiny lead gap without slow TTFT stays inconclusive
+  assert.equal(classifyPelicanItem(scoredItem('a', {
+    verdict: 'low_confidence',
+    modelId: 'gpt-5.6-luna',
+    second: { modelId: 'gpt-6.3-astra', score: 3.9, probability: 0.4 },
+  }), 'gpt-6.3-astra').verdict, 'inconclusive');
+  // Slow single sample TTFT > 15s on low_confidence non-target -> degraded
+  assert.equal(classifyPelicanItem(scoredItem('a', {
+    verdict: 'low_confidence',
+    modelId: 'gpt-5.6-luna',
+    second: { modelId: 'gpt-6.3-astra', score: 3.9, probability: 0.4 },
+    samples: [{ ttftMs: 16_200 }],
+  }), 'gpt-6.3-astra').verdict, 'degraded');
+  // 429 / 401 / unscorable -> inconclusive
+  assert.equal(classifyPelicanItem(scoredItem('a', { verdict: 'unscorable', modelId: null, usedOutputs: 0, error: 'HTTP 429: usage limit' }), 'gpt-6.3-astra').verdict, 'inconclusive');
+  assert.equal(classifyPelicanItem(scoredItem('a', { verdict: 'unscorable', modelId: null, usedOutputs: 0, error: 'HTTP 401: unauthorized' }), 'gpt-6.3-astra').verdict, 'inconclusive');
+});
+
+test('IQ monitor state machine: delay, low-quota skip, collision backoff, 2m retest, 2-streak 3d quarantine, 3-pass recovery, revive, and frequentOffender', async (t) => {
+  let clock = NOW;
+  const ops = [];
+  const logs = [];
+  const notifs = [];
+  const storage = makeMemoryStorage();
+  const verdicts = new Map(); // accountId -> queue of scoredItems
+  let activeBatch = null;
+  let startError = null;
+  const pool = new Set(['acc1', 'accLow']);
+  const accountsList = () => [
+    { id: 'acc1', label: 'acc1', inApiPool: pool.has('acc1'), isApiKeyAccount: false, excluded: false, fiveHour: { valid: true, remaining: 80 } },
+    { id: 'accLow', label: 'accLow', inApiPool: pool.has('accLow'), isApiKeyAccount: false, excluded: false, fiveHour: { valid: true, remaining: 10 } },
+  ];
+
+  const cli = {
+    isAvailable: () => true,
+    pelicanActive: async () => activeBatch,
+    pelicanStartFingerprint: async (id) => {
+      if (startError) { const e = startError; startError = null; throw e; }
+      ops.push(`start:${id}`);
+      const q = verdicts.get(id) || [];
+      const item = q.shift() || scoredItem(id);
+      return { id: `batch-${ops.length}`, finishedAt: clock, items: [item] };
+    },
+    pelicanGet: async () => null,
+    apiServiceRemove: async (ids) => { for (const id of ids) pool.delete(id); ops.push(`rm:${ids.join(',')}`); },
+    apiServiceAdd: async (ids) => { for (const id of ids) pool.add(id); ops.push(`add:${ids.join(',')}`); },
+    accountTagsUpdate: async (ids, { add = [], remove = [] }) => { ops.push(`tag:${ids.join(',')}:+${add.join('|')}:-${remove.join('|')}`); },
+    accountGroupAdd: async (g, ids) => { ops.push(`gadd:${g}:${ids.join(',')}`); return { ok: false, skipped: true, reason: 'no group' }; },
+    accountGroupRemove: async (g, ids) => { ops.push(`grm:${g}:${ids.join(',')}`); return { ok: true }; },
+  };
+
+  const iq = createCodexIqMonitor({
+    storage,
+    cli,
+    now: () => clock,
+    random: () => 0, // always picks min interval (30m)
+    pollBatchMs: 0,
+    getAccounts: accountsList,
+    isManaged: () => true,
+    onLog: (e) => logs.push(e),
+    notify: (title, body) => notifs.push({ title, body }),
+  });
+  t.after(() => iq.dispose());
+
+  // 1. First tick only staggers initial delay (30m); nothing starts immediately.
+  assert.equal((await iq.runTick()).reason, 'idle');
+  assert.equal(ops.length, 0);
+
+  // 2. Collision backoff: running pelicanActive() backs off 2m without starting.
+  clock += 30 * MIN;
+  activeBatch = { id: 'user-batch', status: 'running', finishedAt: null, items: [] };
+  assert.equal((await iq.runTick()).reason, 'pelican_busy');
+  assert.equal(ops.length, 0);
+
+  // Finished un-dismissed batch must NOT block us.
+  activeBatch = { id: 'old-batch', status: 'finished', finishedAt: clock - 1000, items: [] };
+  // pelican_already_running error from start also backs off silently.
+  clock += 2 * MIN;
+  startError = new Error('pelican_already_running');
+  assert.equal((await iq.runTick()).reason, 'pelican_already_running');
+
+  // 3. Low quota account (10% < 15%) is skipped; acc1 runs and hits initial degraded -> removed from pool + tagged 弱智 -> retesting.
+  clock += 2 * MIN;
+  verdicts.set('acc1', [
+    scoredItem('acc1', { verdict: 'same_family', modelId: 'gpt-5.6-luna' }),
+    // Retest inconclusive (429) must NOT change streak
+    scoredItem('acc1', { verdict: 'unscorable', modelId: null, usedOutputs: 0, error: 'HTTP 429' }),
+    // Retest pass 1, pass 2, pass 3 -> must require ALL 3 passes to return to pool!
+    scoredItem('acc1', { verdict: 'match', modelId: 'gpt-6.3-astra' }),
+    scoredItem('acc1', { verdict: 'match', modelId: 'gpt-6.3-astra' }),
+    scoredItem('acc1', { verdict: 'match', modelId: 'gpt-6.3-astra' }),
+  ]);
+  const r1 = await iq.runTick();
+  assert.equal(r1.accountId, 'acc1');
+  assert.equal(r1.verdict, 'degraded');
+  assert.equal(pool.has('acc1'), false);
+  assert.equal(iq.snapshot().accounts.acc1.status, 'retesting');
+  assert.ok(ops.includes('tag:acc1:+弱智:-'));
+
+  // 4. Retest 429 inconclusive -> stays retesting, streaks 0/0.
+  clock += 2 * MIN;
+  await iq.runTick();
+  assert.equal(iq.snapshot().accounts.acc1.status, 'retesting');
+  assert.equal(iq.snapshot().accounts.acc1.degradedStreak, 0);
+  assert.equal(iq.snapshot().accounts.acc1.passStreak, 0);
+
+  // 5. Passes 1 and 2 stay in retesting; pass 3 restores to healthy and back into pool!
+  clock += 2 * MIN; await iq.runTick();
+  assert.equal(iq.snapshot().accounts.acc1.passStreak, 1);
+  assert.equal(pool.has('acc1'), false);
+  clock += 2 * MIN; await iq.runTick();
+  assert.equal(iq.snapshot().accounts.acc1.passStreak, 2);
+  assert.equal(pool.has('acc1'), false);
+  clock += 2 * MIN; await iq.runTick();
+  assert.equal(iq.snapshot().accounts.acc1.status, 'healthy');
+  assert.equal(pool.has('acc1'), true);
+
+  // 6. Degrade -> 2 consecutive retest degradations -> quarantine 3 days (even though groupAdd returned ok:false!).
+  verdicts.set('acc1', [
+    scoredItem('acc1', { verdict: 'mismatch', modelId: 'gpt-5.6-luna' }),
+    scoredItem('acc1', { verdict: 'mismatch', modelId: 'gpt-5.6-luna' }),
+    scoredItem('acc1', { verdict: 'mismatch', modelId: 'gpt-5.6-luna' }),
+  ]);
+  clock += 30 * MIN; await iq.runTick(); // initial -> retesting
+  clock += 2 * MIN; await iq.runTick(); // streak 1
+  assert.equal(iq.snapshot().accounts.acc1.status, 'retesting');
+  assert.equal(iq.snapshot().accounts.acc1.degradedStreak, 1);
+  clock += 2 * MIN; await iq.runTick(); // streak 2 -> quarantined!
+  assert.equal(iq.snapshot().accounts.acc1.status, 'quarantined');
+  assert.equal(iq.snapshot().accounts.acc1.quarantineCount, 1);
+  assert.equal(iq.snapshot().accounts.acc1.frequentOffender, false);
+
+  // 7. After 3 days -> reviving; 1 degraded in reviving -> re-quarantines immediately and marks frequentOffender=true!
+  verdicts.set('acc1', [scoredItem('acc1', { verdict: 'same_family', modelId: 'gpt-5.6-luna' })]);
+  clock += 3 * DAY;
+  await iq.runTick();
+  assert.equal(iq.snapshot().accounts.acc1.status, 'quarantined');
+  assert.equal(iq.snapshot().accounts.acc1.quarantineCount, 2);
+  assert.equal(iq.snapshot().accounts.acc1.frequentOffender, true);
+
+  // 8. Manual reviveNow bypasses 3-day wait and enters reviving; 3 consecutive passes restore to pool.
+  verdicts.set('acc1', [
+    scoredItem('acc1', { verdict: 'match', modelId: 'gpt-6.3-astra' }),
+    scoredItem('acc1', { verdict: 'match', modelId: 'gpt-6.3-astra' }),
+    scoredItem('acc1', { verdict: 'match', modelId: 'gpt-6.3-astra' }),
+  ]);
+  const rev = await iq.reviveNow('acc1');
+  assert.equal(rev.success, true);
+  assert.equal(iq.snapshot().accounts.acc1.status, 'reviving');
+  assert.equal(iq.snapshot().accounts.acc1.passStreak, 1);
+  clock += 2 * MIN; await iq.runTick();
+  assert.equal(iq.snapshot().accounts.acc1.passStreak, 2);
+  clock += 2 * MIN; await iq.runTick();
+  assert.equal(iq.snapshot().accounts.acc1.status, 'healthy');
+  assert.equal(pool.has('acc1'), true);
+
+  // 9. Manual testAccountNow bypasses lowQuotaSkip on accLow.
+  verdicts.set('accLow', [scoredItem('accLow', { verdict: 'match', modelId: 'gpt-6.3-astra' })]);
+  const mRes = await iq.testAccountNow('accLow');
+  assert.equal(mRes.success, true);
+  assert.equal(mRes.accountId, 'accLow');
+  assert.ok(notifs.length >= 3);
+});
+
+test('panel/index.html inline script parses cleanly, has unique IDs, and includes all managed/IQ/q1 UI hooks', () => {
+  const html = readFileSync(new URL('./panel/index.html', import.meta.url), 'utf8');
+  const scriptMatches = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)];
+  assert.ok(scriptMatches.length >= 1);
+  for (const [, code] of scriptMatches) {
+    new vm.Script(code, { filename: 'panel/index.html' });
+  }
+
+  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+  const seen = new Set();
+  const dups = [];
+  for (const id of ids) {
+    if (seen.has(id)) dups.push(id);
+    seen.add(id);
+  }
+  assert.deepEqual(dups, [], `Duplicate DOM IDs found: ${dups.join(', ')}`);
+
+  for (const requiredId of [
+    'agy-accounts-card',
+    'codex-accounts-card',
+    'codex-quota-sum',
+    'codex-pool-filters',
+    'codex-q1-card',
+    'codex-no-fallback-alert',
+    'codex-iq-settings',
+    'codex-iq-logs-card',
+  ]) {
+    assert.ok(seen.has(requiredId), `Missing required element #${requiredId}`);
+  }
+});
+
+test('createWorker registers all Codex IQ & q1 IPC handlers cleanly', async (t) => {
+  const storage = makeMemoryStorage();
+  const mock = makeOrcaMock(storage);
+  const worker = createWorker(mock.orca, {
+    run: async () => ({ accounts: [], activeAccountId: null }),
+    enableCodex: false,
+    enableIqMonitor: false,
+    enableQ1Monitor: false,
+    schedule: () => 1,
+    cancel: () => {},
+  });
+  t.after(() => worker.dispose());
+  for (const name of [
+    'codex.iqTestAccount',
+    'codex.iqTogglePool',
+    'codex.iqReviveNow',
+    'codex.iqConfigSet',
+    'codex.iqClearLogs',
+    'codex.q1TestNow',
+    'codex.q1SetBlocked',
+    'codex.q1ConfigSet',
+  ]) {
+    assert.ok(mock.handlers.has(name), `Missing IPC handler ${name}`);
+  }
+});
