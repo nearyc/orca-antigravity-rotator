@@ -11,10 +11,11 @@ const GITHUB_TOKEN_RE = /\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_
 const SLACK_TOKEN_RE = /\bxox[baprs]-[A-Za-z0-9-]{8,}/g;
 const SENSITIVE_KEYS_GROUP = '(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|session[_-]?token|auth[_-]?token|cookie|token|secret|password|passwd|authorization)';
 const SENSITIVE_KEY_NAME_RE = new RegExp(`^${SENSITIVE_KEYS_GROUP}$`, 'i');
-const KV_PREFIX_RE = new RegExp(`(?<![A-Za-z0-9_])(["']?${SENSITIVE_KEYS_GROUP}["']?[ \\t]*[:=][ \\t]*)`, 'gi');
-const SENSITIVE_ASSIGN_START_RE = new RegExp(`^["']?${SENSITIVE_KEYS_GROUP}["']?[ \\t]*[:=]`, 'i');
+const BALANCED_SENSITIVE_KEY_PATTERN = `(?:\\\\"${SENSITIVE_KEYS_GROUP}\\\\"|"${SENSITIVE_KEYS_GROUP}"|\\\\'${SENSITIVE_KEYS_GROUP}\\\\'|'${SENSITIVE_KEYS_GROUP}'|${SENSITIVE_KEYS_GROUP})`;
+const KV_PREFIX_RE = new RegExp(`(?<![A-Za-z0-9_])(${BALANCED_SENSITIVE_KEY_PATTERN}[ \\t]*[:=][ \\t]*)`, 'gi');
+const SENSITIVE_ASSIGN_START_RE = new RegExp(`^${BALANCED_SENSITIVE_KEY_PATTERN}[ \\t]*[:=]`, 'i');
 const COOKIE_KEY_PREFIX_RE = /\bcookie\b/i;
-const REDACTED_MARKER_RE = /^(?:"\[REDACTED\]"|'\[REDACTED\]'|\[REDACTED\](?=$|[\s,;<>\]})"']))/;
+const REDACTED_MARKER_RE = /^(?:\\"\[REDACTED\]\\"|"\[REDACTED\]"|\\'\[REDACTED\]\\'|'\[REDACTED\]'|\[REDACTED\](?=$|[\s,;<>\]})"']))/;
 const KV_DELIM_SET = new Set([',', ';', '}', ']', ')', '>', '<']);
 const UNQUOTED_STOP_RE = /[\s,;<>\]})"']/;
 const SENSITIVE_PATH_RE = /\/(?:token|tokens|secret|secrets|apikey|api[_-]?key|auth|oauth|credentials?|password|passwd|session|cookie)(?:\/|$)/i;
@@ -129,8 +130,27 @@ function isPairedOuterCookieTerminator(ch, state) {
   return false;
 }
 
-const COOKIE_QUOTED_MARKER_RE = /^(?:"\[REDACTED\]"|'\[REDACTED\]')/;
-const TRAILING_EMPTY_SENSITIVE_KV_RE = new RegExp(`(?<![A-Za-z0-9_])(["']?${SENSITIVE_KEYS_GROUP}["']?[ \\t]*[:=])$`, 'i');
+function findEscapedQuotedEnd(str, quoteChar, outerQuote = '') {
+  for (let i = 2; i < str.length; i += 1) {
+    if (str[i] !== quoteChar) continue;
+    let slashes = 0;
+    for (let j = i - 1; j >= 0 && str[j] === '\\'; j -= 1) slashes += 1;
+    if (slashes % 2 === 0) {
+      if (outerQuote && quoteChar === outerQuote) {
+        return { endIdx: i, closed: false };
+      }
+      continue;
+    }
+    if (slashes === 1) {
+      return { endIdx: i + 1, closed: true };
+    }
+  }
+  return { endIdx: str.length, closed: false };
+}
+
+const COOKIE_QUOTED_MARKER_RE = /^(?:\\"\[REDACTED\]\\"|"\[REDACTED\]"|\\'\[REDACTED\]\\'|'\[REDACTED\]')/;
+const TRAILING_EMPTY_SENSITIVE_KV_RE = new RegExp(`(?<![A-Za-z0-9_])(${BALANCED_SENSITIVE_KEY_PATTERN}[ \\t]*[:=])$`, 'i');
+const JSON_QUOTED_KEY_PREFIX_RE = /^(?:\\"[^"\r\n]+\\"|"[^"\r\n]+"|\\'[^'\r\n]+\\'|'[^'\r\n]+')/;
 const COOKIE_UNFOLD_LINE_RE = /(?<![A-Za-z0-9_])cookie[ \t]*[:=]/i;
 const CONTAINER_CLOSE_LINE_RE = /^[ \t]*[}\])]/;
 const JSON_PROP_KEY_LINE_RE = /^[ \t]*["'][^"'\r\n]+["'][ \t]*:/;
@@ -257,14 +277,43 @@ function consumeBalancedContainer(text, startIdx, outerQuote = '') {
   const stack = [];
   let inString = false;
   let quoteChar = '';
+  let stringEscaped = false;
   for (let i = startIdx; i < text.length; i += 1) {
     const ch = text[i];
-    if (inString) {
-      if (ch === '\\') {
-        if (i + 1 < text.length) i += 1;
+    if (ch === '\\') {
+      let slashes = 1;
+      while (i + slashes < text.length && text[i + slashes] === '\\') slashes += 1;
+      const next = text[i + slashes];
+      if (outerQuote && next === outerQuote) {
+        if (slashes % 2 === 0) {
+          return { endIdx: i + slashes, closed: false };
+        }
+        if (slashes === 1) {
+          if (!inString) {
+            inString = true;
+            quoteChar = outerQuote;
+            stringEscaped = true;
+          } else if (stringEscaped && quoteChar === outerQuote) {
+            inString = false;
+            quoteChar = '';
+            stringEscaped = false;
+          }
+        }
+        i += slashes;
         continue;
       }
-      if (ch === quoteChar) {
+      if (inString) {
+        i += slashes > 1 ? slashes - 1 : (i + 1 < text.length ? 1 : 0);
+        continue;
+      }
+      i += slashes - 1;
+      continue;
+    }
+    if (inString) {
+      if (stringEscaped && outerQuote && ch === outerQuote) {
+        return { endIdx: i, closed: false };
+      }
+      if (!stringEscaped && ch === quoteChar) {
         inString = false;
         quoteChar = '';
       }
@@ -276,6 +325,7 @@ function consumeBalancedContainer(text, startIdx, outerQuote = '') {
     if (ch === '"' || ch === "'") {
       inString = true;
       quoteChar = ch;
+      stringEscaped = false;
       continue;
     }
     if (ch === '{') {
@@ -391,7 +441,7 @@ function redactKvUnified(text) {
     const inQuote = scanState.inDouble || scanState.inSingle;
     const outerQuote = scanState.inDouble ? '"' : (scanState.inSingle ? "'" : '');
     const isCookie = COOKIE_KEY_PREFIX_RE.test(prefix);
-    const isJsonQuotedKey = /^["']/.test(prefix);
+    const isJsonQuotedKey = JSON_QUOTED_KEY_PREFIX_RE.test(prefix);
     const isJsonColonKey = isJsonQuotedKey && prefix.trimEnd().endsWith(':');
 
     // Branch 1: Cookie takes highest priority and owns its whole span (never split by inner token=[...]).
@@ -442,10 +492,18 @@ function redactKvUnified(text) {
           cursor = keyEnd + qm[0].length;
           continue;
         }
-      } else if (restOfLine.startsWith('[REDACTED]') && (restOfLine[10] ?? '') === outerQuote) {
-        out += '[REDACTED]';
-        cursor = keyEnd + 10;
-        continue;
+      } else {
+        const qm = COOKIE_QUOTED_MARKER_RE.exec(restOfLine);
+        if (qm && qm[0].startsWith('\\') && isCookieStandaloneEnd(restOfLine, qm[0].length, scanState)) {
+          out += qm[0];
+          cursor = keyEnd + qm[0].length;
+          continue;
+        }
+        if (restOfLine.startsWith('[REDACTED]') && (restOfLine[10] ?? '') === outerQuote) {
+          out += '[REDACTED]';
+          cursor = keyEnd + 10;
+          continue;
+        }
       }
       // (1d) Same-line JSON quoted-key container value (non-JSON Cookie like `Cookie: [1]; sid=...` falls through to 1f)
       if (!inQuote && isJsonQuotedKey && (restOfLine[0] === '{' || restOfLine[0] === '[') && !restOfLine.startsWith('[REDACTED]')) {
@@ -454,7 +512,16 @@ function redactKvUnified(text) {
         cursor = endIdx;
         continue;
       }
-      // (1e) Same-line standalone quoted Cookie; ';' after optional hws falls through to (1f)
+      // (1e) Same-line standalone (or escaped) quoted Cookie; ';' after optional hws falls through to (1f)
+      if (restOfLine[0] === '\\' && (restOfLine[1] === '"' || restOfLine[1] === "'")) {
+        const q = restOfLine[1];
+        const { endIdx, closed } = findEscapedQuotedEnd(restOfLine, q, outerQuote);
+        if (closed && isCookieStandaloneEnd(restOfLine, endIdx, scanState)) {
+          out += `\\${q}[REDACTED]\\${q}`;
+          cursor = keyEnd + endIdx;
+          continue;
+        }
+      }
       if (!inQuote && (restOfLine[0] === '"' || restOfLine[0] === "'")) {
         const closeIdx = findUnescapedQuote(restOfLine, restOfLine[0], 1);
         if (closeIdx > 0 && isCookieStandaloneEnd(restOfLine, closeIdx + 1, scanState)) {
@@ -520,8 +587,15 @@ function redactKvUnified(text) {
       cursor = keyEnd;
       continue;
     }
-    // (2d) Same-line quoted value (respect outer closing quote)
+    // (2d) Same-line quoted value (escaped quote inside outer quote, or standard quote respecting outer close)
     const first = restOfLine[0];
+    if (first === '\\' && (restOfLine[1] === '"' || restOfLine[1] === "'")) {
+      const q = restOfLine[1];
+      const { endIdx } = findEscapedQuotedEnd(restOfLine, q, outerQuote);
+      out += `\\${q}[REDACTED]\\${q}`;
+      cursor = keyEnd + endIdx;
+      continue;
+    }
     if (first === '"' || first === "'") {
       const nextCh = restOfLine[1] ?? '';
       const inOuterQuote = first === '"' ? scanState.inDouble : scanState.inSingle;

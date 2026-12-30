@@ -3244,6 +3244,13 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
     { name: 'cookie_in_quote_unclosed', input: 'note="Cookie: sid=DEMO_A;\n  session=DEMO_B\nS_CK_QUNCL_OK', leaks: ['DEMO_A', 'DEMO_B', 'sid=', 'session='], mustKeep: ['S_CK_QUNCL_OK'] },
     { name: 'token_in_quote_bracket', input: 'note="token=[MASKED] access_token=DEMO_C" S_INQ_BRK_OK', leaks: ['DEMO_C'], mustKeep: ['S_INQ_BRK_OK'] },
     { name: 'token_in_quote_unclosed', input: 'note="token=[unclosed" access_token="DEMO_D" S_INQ_UNCL_OK', leaks: ['DEMO_D'], mustKeep: ['S_INQ_UNCL_OK'] },
+    { name: 'esc_obj_in_quote', input: 'note="token={\\"k\\": \\"DEMO_A\\", \\"x\\": \\"DEMO_B\\"}" S_ESC_OBJ_OK', leaks: ['DEMO_A', 'DEMO_B'], mustKeep: ['S_ESC_OBJ_OK'] },
+    { name: 'esc_arr_in_quote', input: 'note="access_token=[\\"DEMO_A\\", \\"DEMO_B\\"]" S_ESC_ARR_OK', leaks: ['DEMO_A', 'DEMO_B'], mustKeep: ['S_ESC_ARR_OK'] },
+    { name: 'esc_scalar_in_quote', input: 'note="token=\\"DEMO_A\\"" S_ESC_SCAL_OK', leaks: ['DEMO_A'], mustKeep: ['S_ESC_SCAL_OK'] },
+    { name: 'esc_json_payload', input: 'payload="{\\"access_token\\":\\"DEMO_A\\",\\"safe\\":\\"S_ESC_JSON_OK\\"}"', leaks: ['DEMO_A'], mustKeep: ['S_ESC_JSON_OK'] },
+    { name: 'esc_cookie_json_payload', input: 'payload="{\\"cookie\\":\\"sid=DEMO_A; b=DEMO_B\\",\\"safe\\":\\"S_ESC_CK_OK\\"}"', leaks: ['DEMO_A', 'DEMO_B', 'sid='], mustKeep: ['S_ESC_CK_OK'] },
+    { name: 'esc_nl_arr_in_quote', input: 'note="token=\n  [\\"DEMO_A\\"]" S_ESC_NL_ARR_OK', leaks: ['DEMO_A'], mustKeep: ['S_ESC_NL_ARR_OK'] },
+    { name: 'cookie_space_nl_in_quote', input: 'note="Cookie: \nS_CK_SP_NL_OK', leaks: [], mustKeep: ['S_CK_SP_NL_OK'] },
   ];
   // Exact R13 regression output assertions
   assert.equal(cleanRedactedText('note="Cookie: token=[MASKED]; sid=DEMO_B"'), 'note="Cookie: [REDACTED]"');
