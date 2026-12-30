@@ -1078,7 +1078,7 @@
         </div>
       </div>
 
-      <p id="policy-rec-note" class="quiet rec-note">含 Bot 与 worker（子代理不计入，按需自调）· 仅软推荐，非卡死上限</p>
+      <p id="policy-rec-note" class="quiet rec-note">含对应模型 Bot、worker 与子代理 · 仅软推荐，非卡死上限</p>
       <p id="policy-rec-reason" class="rec-reason" hidden></p>
 
       <div id="policy-rec-editor" class="rec-editor" hidden>
@@ -2334,11 +2334,18 @@
     remSub.textContent = [`5h 可用 ${rem5}`, daysText].filter(Boolean).join(' · ');
 
     if (usage.available === true) {
+      const cacheHitPct = Number.isFinite(usage.todayCacheHitRate) ? `${(usage.todayCacheHitRate * 100).toFixed(1)}%` : '';
+      const cacheHitTip = cacheHitPct
+        ? (Number.isFinite(usage.todayCachedTokens) && Number.isFinite(usage.todayInputTokens)
+            ? `今日缓存命中 ${cacheHitPct}（${formatTokensCn(usage.todayCachedTokens)} / ${formatTokensCn(usage.todayInputTokens)}输入）`
+            : `今日缓存命中 ${cacheHitPct}`)
+        : '';
       usedMain.textContent = formatTokensCn(usage.todayTotalTokens);
       usedMain.title = [
         usage.stale === true
           ? (usage.staleReason ? `旧缓存回退（${usage.staleReason}，非最新实时读数）` : '旧缓存回退（非最新实时读数）')
           : '',
+        cacheHitTip,
         Number.isFinite(usage.todayRequests) ? `今日请求 ${usage.todayRequests} 次` : '',
         Number.isFinite(usage.todayFailures) ? `失败 ${usage.todayFailures} 次` : '',
         Number.isFinite(usage.avgDailyTokens) ? `日均 ${formatTokensCn(usage.avgDailyTokens)}` : '',
@@ -2346,6 +2353,7 @@
       const parts = [];
       if (Number.isFinite(usage.todayOauthTokens)) parts.push(`池 ${formatTokensCn(usage.todayOauthTokens)}`);
       if (Number.isFinite(usage.todayApiKeyTokens)) parts.push(`API ${formatTokensCn(usage.todayApiKeyTokens)}`);
+      if (cacheHitPct) parts.push(`缓存 ${cacheHitPct}`);
       if (Number.isFinite(usage.weekTotalTokens)) parts.push(`7日 ${formatTokensCn(usage.weekTotalTokens)}`);
       const subParts = [parts.join(' · ') || 'Cockpit 只读统计'];
       if (usage.partial === true) subParts.push('部分缓存未读');
@@ -2357,12 +2365,19 @@
     } else {
       usedMain.textContent = '—';
       if (usage.stale === true) {
-        const staleTip = usage.staleReason
-          ? `旧用量缓存已失效（${usage.staleReason}），请等待或点击刷新`
-          : '旧用量缓存已跨日失效，请等待或点击刷新';
-        usedMain.title = staleTip;
-        usedSub.textContent = '缓存已跨日过期，等待刷新';
-        usedSub.title = staleTip;
+        if (usage.staleReason === 'day_rollover') {
+          const staleTip = '旧用量缓存已跨日失效（day_rollover），请等待或点击刷新';
+          usedMain.title = staleTip;
+          usedSub.textContent = '缓存已跨日过期，等待刷新';
+          usedSub.title = staleTip;
+        } else {
+          const staleTip = usage.staleReason
+            ? `用量读取超时或暂不可用（${usage.staleReason}），请等待或点击刷新`
+            : '用量读取超时或暂不可用，请等待或点击刷新';
+          usedMain.title = staleTip;
+          usedSub.textContent = '用量读取超时或暂不可用，等待刷新';
+          usedSub.title = staleTip;
+        }
       } else {
         usedMain.title = '';
         usedSub.textContent = '仅 Cockpit 可统计';
@@ -2460,10 +2475,17 @@
       } else {
         usedMain.textContent = formatTokensCn(usage.todayTotalTokens);
       }
+      const cacheHitPct = Number.isFinite(usage.todayCacheHitRate) ? `${(usage.todayCacheHitRate * 100).toFixed(1)}%` : '';
+      const cacheHitTip = cacheHitPct
+        ? (Number.isFinite(usage.todayCacheReadTokens) && Number.isFinite(usage.todayInputTokens)
+            ? `今日缓存命中 ${cacheHitPct}（${formatTokensCn(usage.todayCacheReadTokens)} / ${formatTokensCn(usage.todayInputTokens)}输入）`
+            : `今日缓存命中 ${cacheHitPct}`)
+        : '';
       usedMain.title = [
         usage.stale === true
           ? (usage.staleReason ? `旧缓存回退（${usage.staleReason}，非最新实时读数）` : '旧缓存回退（非最新实时读数）')
           : '',
+        cacheHitTip,
         Number.isFinite(todayNeonEq) ? `今日折合 ${formatTokensCn(todayNeonEq)} Neon（按 Helium ${multText}×）` : '',
         Number.isFinite(weekNeonEq) ? `7日折合 ${formatTokensCn(weekNeonEq)} Neon` : '',
         Number.isFinite(usage.todayOtherTokens) && usage.todayOtherTokens > 0 ? `其他 ${formatTokensCn(usage.todayOtherTokens)}` : '',
@@ -2472,6 +2494,7 @@
       const parts = [];
       if (Number.isFinite(usage.todayNeonTokens)) parts.push(`Neon ${formatTokensCn(usage.todayNeonTokens)}`);
       if (Number.isFinite(usage.todayHeliumTokens)) parts.push(`Helium ${formatTokensCn(usage.todayHeliumTokens)}`);
+      if (cacheHitPct) parts.push(`缓存 ${cacheHitPct}`);
       if (Number.isFinite(usage.weekTotalTokens)) {
         const weekSuffix = Number.isFinite(weekNeonEq) && weekNeonEq > 0 ? `（≈${formatTokensCn(weekNeonEq)} Neon）` : '';
         parts.push(`7日 ${formatTokensCn(usage.weekTotalTokens)}${weekSuffix}`);
@@ -2486,12 +2509,19 @@
     } else {
       usedMain.replaceChildren('—');
       if (usage.stale === true) {
-        const staleTip = usage.staleReason
-          ? `旧用量缓存已失效（${usage.staleReason}），请等待或点击刷新`
-          : '旧用量缓存已跨日失效，请等待或点击刷新';
-        usedMain.title = staleTip;
-        usedSub.textContent = '缓存已跨日过期，等待刷新';
-        usedSub.title = staleTip;
+        if (usage.staleReason === 'day_rollover') {
+          const staleTip = '旧用量缓存已跨日失效（day_rollover），请等待或点击刷新';
+          usedMain.title = staleTip;
+          usedSub.textContent = '缓存已跨日过期，等待刷新';
+          usedSub.title = staleTip;
+        } else {
+          const staleTip = usage.staleReason
+            ? `用量读取超时或暂不可用（${usage.staleReason}），请等待或点击刷新`
+            : '用量读取超时或暂不可用，请等待或点击刷新';
+          usedMain.title = staleTip;
+          usedSub.textContent = '用量读取超时或暂不可用，等待刷新';
+          usedSub.title = staleTip;
+        }
       } else {
         usedMain.title = '';
         usedSub.textContent = '仅 Cockpit 可统计';
@@ -2734,7 +2764,7 @@
     $('policy-rec-val-webneon').textContent = formatRecValue(rec.webNeon);
 
     const noteEl = $('policy-rec-note');
-    noteEl.textContent = '含 Bot 与 worker（子代理不计入，按需自调）· 仅软推荐，非卡死上限';
+    noteEl.textContent = '含对应模型 Bot、worker 与子代理 · 仅软推荐，非卡死上限';
     noteEl.title = rec.scopeNote || '';
 
     const reasonEl = $('policy-rec-reason');
