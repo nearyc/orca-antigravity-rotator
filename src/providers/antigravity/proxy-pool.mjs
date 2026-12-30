@@ -153,29 +153,58 @@ export function syncActiveAgyProxy(
   }
 }
 
-export function checkTcpPort(proxyUrl, timeoutMs = 250) {
+function probeTcpOnce(port, timeoutMs) {
   return new Promise((resolve) => {
-    if (!proxyUrl) { resolve(true); return; }
-    let parsed;
-    try { parsed = new URL(proxyUrl); } catch { resolve(false); return; }
-    const host = parsed.hostname;
-    const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
-    if (!isLoopback) { resolve(true); return; }
-    const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
-    if (!Number.isFinite(port) || port <= 0) { resolve(false); return; }
-    const socket = net.createConnection({ host: '127.0.0.1', port });
+    let socket;
+    try {
+      socket = net.createConnection({ host: '127.0.0.1', port });
+    } catch {
+      resolve({ ok: false, reason: 'error' });
+      return;
+    }
     let done = false;
-    const finish = (ok) => {
+    const finish = (result) => {
       if (done) return;
       done = true;
       try { socket.destroy(); } catch { /* ignore */ }
-      resolve(ok);
+      resolve(result);
     };
     socket.setTimeout(timeoutMs);
-    socket.once('connect', () => finish(true));
-    socket.once('timeout', () => finish(false));
-    socket.once('error', () => finish(false));
+    socket.once('connect', () => finish({ ok: true, reason: 'ok' }));
+    socket.once('timeout', () => finish({ ok: false, reason: 'timeout' }));
+    socket.once('error', (err) => {
+      finish({ ok: false, reason: err?.code === 'ECONNREFUSED' ? 'refused' : 'error' });
+    });
   });
+}
+
+export async function checkTcpPortDetailed(proxyUrl, { timeoutMs = 1200, retries = 1 } = {}) {
+  if (!proxyUrl || (typeof proxyUrl === 'string' && !proxyUrl.trim())) {
+    return { ok: true, reason: 'ok' };
+  }
+  let parsed;
+  try { parsed = new URL(proxyUrl); } catch { return { ok: false, reason: 'invalid' }; }
+  const host = parsed.hostname;
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  if (!isLoopback) return { ok: true, reason: 'ok' };
+  const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+  if (!Number.isFinite(port) || port <= 0 || port > 65535) {
+    return { ok: false, reason: 'invalid' };
+  }
+  const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 1200;
+  const maxRetries = Number.isFinite(retries) && retries >= 0 ? Math.floor(retries) : 1;
+  let last = { ok: false, reason: 'error' };
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    last = await probeTcpOnce(port, effectiveTimeout);
+    if (last.ok || last.reason !== 'timeout' || attempt >= maxRetries) return last;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  return last;
+}
+
+export async function checkTcpPort(proxyUrl, timeoutMs = 1200, opts = {}) {
+  const res = await checkTcpPortDetailed(proxyUrl, { ...opts, timeoutMs });
+  return res.ok;
 }
 
 export const GOOGLE_UNSUPPORTED_COUNTRIES = [

@@ -505,7 +505,7 @@ export async function probeWithRetries(
   url,
   { probeExit = probeProxyExit, timeoutSec = 8, maxRetries = 2, checkTcp = true } = {},
 ) {
-  if (checkTcp && !(await checkTcpPort(url, 300))) {
+  if (checkTcp && !(await checkTcpPort(url, 1000))) {
     return {
       ok: false,
       url,
@@ -649,7 +649,7 @@ export async function scanMihomoNodes({
     let ready = false;
     for (let i = 0; i < 30; i++) {
       if (exited) throw new Error('临时 Mihomo 测试进程提前退出。');
-      if (await checkTcpPort(firstUrl, 200)) { ready = true; break; }
+      if (await checkTcpPort(firstUrl, 250, { retries: 0 })) { ready = true; break; }
       await new Promise((r) => setTimeout(r, 200));
     }
     if (!ready) throw new Error('临时 Mihomo 测试端口未就绪。');

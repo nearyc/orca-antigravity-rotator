@@ -28,7 +28,7 @@ import {
 } from './accounts.mjs';
 import { defaultAgySettingsPath, readProviderState, writeProviderMode } from './fallback.mjs';
 import {
-  checkTcpPort,
+  checkTcpPortDetailed,
   DEFAULT_AGY_PROXY_POOL,
   getProxyPoolOptions,
   mergeProxyOverrides,
@@ -54,7 +54,12 @@ export function createAntigravityController(orca, {
   env = process.env,
   previewSyncFromCockpit = (opts) => previewAntigravityCockpitSync({ env, ...opts }),
   runSyncFromCockpit = (opts) => executeAntigravityCockpitSync({ env, ...opts }),
+  checkPort = undefined,
+  probeProxyHealthOnRefresh = undefined,
 } = {}) {
+  const hasCustomCheckPort = typeof checkPort === 'function';
+  const portChecker = hasCustomCheckPort ? checkPort : checkTcpPortDetailed;
+  const shouldProbeProxyOnRefresh = probeProxyHealthOnRefresh ?? (hasCustomCheckPort || run === runOrca);
   let prefs = {
     auto: false,
     masked: false,
@@ -73,6 +78,8 @@ export function createAntigravityController(orca, {
   };
   let proxyHealth = {};
   let proxyHealthAt = 0;
+  let proxyHealthInFlight = null;
+  let proxyTimeoutStreak = {};
   let proxyProbes = {};
 
   function computeUnhealthyProxyKeys() {
@@ -225,16 +232,73 @@ export function createAntigravityController(orca, {
     return mergeProxyOverrides(config.agy_proxy_overrides, prefs.proxyOverrides);
   }
 
+  function normalizePortCheckResult(res) {
+    if (res && typeof res === 'object') {
+      const ok = res.ok === true;
+      const reason = typeof res.reason === 'string' && res.reason
+        ? res.reason
+        : (ok ? 'ok' : 'error');
+      return { ok, reason };
+    }
+    return res ? { ok: true, reason: 'ok' } : { ok: false, reason: 'error' };
+  }
+
+  function hasProxyHealthChanged(prev, next) {
+    const prevKeys = Object.keys(prev);
+    const nextKeys = Object.keys(next);
+    if (prevKeys.length !== nextKeys.length) return true;
+    for (const k of nextKeys) {
+      if (prev[k] !== next[k]) return true;
+    }
+    return false;
+  }
+
   async function refreshProxyHealth(force = false) {
+    if (proxyHealthInFlight) return proxyHealthInFlight;
     const at = now();
-    if (!force && at - proxyHealthAt < 10_000) return proxyHealth;
-    const pool = effectiveProxyPool();
-    const urls = Array.from(new Set(pool.map((p) => p.url).filter(Boolean)));
-    const next = {};
-    await Promise.all(urls.map(async (url) => { next[url] = await checkTcpPort(url); }));
-    proxyHealth = next;
-    proxyHealthAt = at;
-    return proxyHealth;
+    const hasOffline = Object.values(proxyHealth).some((v) => v === false);
+    if (!force && at - proxyHealthAt < 10_000 && !hasOffline) return proxyHealth;
+    const task = (async () => {
+      const pool = effectiveProxyPool();
+      const urls = Array.from(new Set(pool.map((p) => p.url).filter(Boolean)));
+      const urlSet = new Set(urls);
+      for (const oldUrl of Object.keys(proxyTimeoutStreak)) {
+        if (!urlSet.has(oldUrl)) delete proxyTimeoutStreak[oldUrl];
+      }
+      const next = {};
+      await Promise.all(urls.map(async (url) => {
+        let rawRes;
+        try {
+          rawRes = await portChecker(url);
+        } catch {
+          rawRes = { ok: false, reason: 'error' };
+        }
+        const { ok, reason } = normalizePortCheckResult(rawRes);
+        if (ok) {
+          next[url] = true;
+          proxyTimeoutStreak[url] = 0;
+        } else if (reason === 'refused' || reason === 'invalid') {
+          next[url] = false;
+          proxyTimeoutStreak[url] = 0;
+        } else if (proxyHealth[url] === false) {
+          next[url] = false;
+          proxyTimeoutStreak[url] = Math.max(proxyTimeoutStreak[url] || 0, 2);
+        } else {
+          const streak = (proxyTimeoutStreak[url] || 0) + 1;
+          proxyTimeoutStreak[url] = streak;
+          next[url] = streak >= 2 ? false : true;
+        }
+      }));
+      const changed = hasProxyHealthChanged(proxyHealth, next);
+      proxyHealth = next;
+      proxyHealthAt = now();
+      if (changed && !disposed) publish();
+      return proxyHealth;
+    })().finally(() => {
+      proxyHealthInFlight = null;
+    });
+    proxyHealthInFlight = task;
+    return task;
   }
 
   function rankingOptions() {
@@ -807,7 +871,11 @@ export function createAntigravityController(orca, {
     return exclusive(async () => {
       await ready;
       syncProviderState();
-      if (disposed || !(await readAccounts(true, forceQuota)) || !checkAuto || !prefs.auto ||
+      const readOk = !disposed && (await readAccounts(true, forceQuota));
+      if (readOk && !disposed && shouldProbeProxyOnRefresh) {
+        await refreshProxyHealth(forceQuota).catch(() => {});
+      }
+      if (disposed || !readOk || !checkAuto || !prefs.auto ||
         paused || saving || providerState.error || safety.limitation(now())) return;
       const at = now();
       const ranked = rankAccounts(raw, at, rankingOptions());

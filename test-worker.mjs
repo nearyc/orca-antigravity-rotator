@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Script } from 'node:vm';
 import test from 'node:test';
+import { createAntigravityController } from './src/providers/antigravity/controller.mjs';
+import { checkTcpPort, checkTcpPortDetailed } from './src/providers/antigravity/proxy-pool.mjs';
 import { createWorker, orcaCommandEnv, parseAccountResult, readProviderState, resolveOrcaBinary, writeProviderMode } from './src/worker.mjs';
 import {
   chooseAutomaticTarget,
@@ -1249,4 +1252,159 @@ test('Antigravity upgradeMinutes clamps 5..1440, persists across reload, updates
   const after = await h2.tick();
   assert.deepEqual(writes, ['high']);
   assert.match(after.switchHistory[0].reason, /用满 30 分钟均衡轮换（评分 /);
+});
+
+test('checkTcpPortDetailed distinguishes live connect, refused, empty, non-loopback and invalid URLs', async (t) => {
+  assert.deepEqual(await checkTcpPortDetailed(''), { ok: true, reason: 'ok' });
+  assert.deepEqual(await checkTcpPortDetailed('http://example.com:8080'), { ok: true, reason: 'ok' });
+  assert.deepEqual(await checkTcpPortDetailed('not-a-valid-url'), { ok: false, reason: 'invalid' });
+  assert.deepEqual(await checkTcpPortDetailed('http://127.0.0.1:99999'), { ok: false, reason: 'invalid' });
+
+  const server = net.createServer((socket) => socket.end());
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const url = `http://127.0.0.1:${addr.port}`;
+  t.after(() => new Promise((resolve) => server.close(() => resolve())));
+
+  assert.deepEqual(await checkTcpPortDetailed(url), { ok: true, reason: 'ok' });
+  assert.equal(await checkTcpPort(url), true);
+
+  await new Promise((resolve) => server.close(() => resolve()));
+  assert.deepEqual(await checkTcpPortDetailed(url, { timeoutMs: 2500, retries: 1 }), { ok: false, reason: 'refused' });
+  assert.equal(await checkTcpPort(url, 2500, { retries: 0 }), false);
+});
+
+test('refreshProxyHealth debounces timeouts, immediately marks refused offline, heals on first ok, and auto-reprobes on refresh', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-proxy-debounce-'));
+  const settingsPath = join(dir, 'settings.json');
+  writeFileSync(settingsPath, `${JSON.stringify({ model: 'Gemini 4 Hydrogen (High)' }, null, 2)}\n`, 'utf8');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const urlA = 'http://127.0.0.1:17991';
+  const urlB = 'http://127.0.0.1:17992';
+  const store = new Map([
+    ['account-panel-preferences', {
+      pool: 'gemini',
+      auto: false,
+      proxyPool: [
+        { url: urlA, label: 'Proxy-A' },
+        { url: urlB, label: 'Proxy-B' },
+      ],
+      defaultProxyUrl: urlA,
+    }],
+  ]);
+  const posts = [];
+  let at = NOW;
+  let probeCalls = 0;
+  let probeMap = {
+    [urlA]: { ok: true, reason: 'ok' },
+    [urlB]: { ok: true, reason: 'ok' },
+  };
+  let probeGate = null;
+
+  const ctrl = createAntigravityController({
+    storage: {
+      get: async (key) => store.get(key),
+      set: async (key, value) => { store.set(key, value); },
+    },
+    panels: {
+      post: (_name, state) => posts.push(state),
+    },
+    host: { call: async () => {} },
+    log: () => {},
+  }, {
+    now: () => at,
+    settingsPath,
+    run: async () => ({
+      accounts: [account('a', 80, 80, at)],
+      activeAccountId: 'a',
+      chatUsesAgy: true,
+    }),
+    checkPort: async (url) => {
+      probeCalls += 1;
+      if (probeGate) await probeGate;
+      return probeMap[url] ?? { ok: true, reason: 'ok' };
+    },
+  });
+  t.after(() => ctrl.dispose());
+
+  // Initial refresh populates proxyHealth and marks both online.
+  const init = await ctrl.refresh(false, false);
+  assert.equal(init.accounts[0].proxy.online, true);
+  assert.equal(init.proxyHealth[urlA], true);
+  assert.equal(probeCalls, 2);
+
+  // Within 10s cooldown and all online: non-forced refreshProxyHealth skips probing.
+  await ctrl.refreshProxyHealth(false);
+  assert.equal(probeCalls, 2);
+
+  // Single timeout jitter keeps online === true (no false alarm).
+  at += 10_000;
+  probeMap[urlA] = { ok: false, reason: 'timeout' };
+  const postsBeforeT1 = posts.length;
+  await ctrl.refreshProxyHealth(false);
+  assert.equal(probeCalls, 4);
+  assert.equal((await ctrl.read()).accounts[0].proxy.online, true);
+  assert.equal(posts.length, postsBeforeT1);
+
+  // Second consecutive timeout flips online === false and publishes immediately.
+  at += 10_000;
+  await ctrl.refreshProxyHealth(false);
+  assert.equal(probeCalls, 6);
+  assert.equal((await ctrl.read()).accounts[0].proxy.online, false);
+  assert.equal(posts.length, postsBeforeT1 + 1);
+  assert.equal(posts.at(-1).accounts[0].proxy.online, false);
+
+  // While offline, non-forced refreshProxyHealth bypasses 10s cooldown and heals on first ok + publishes.
+  probeMap[urlA] = { ok: true, reason: 'ok' };
+  const postsBeforeHeal = posts.length;
+  await ctrl.refreshProxyHealth(false);
+  assert.equal(probeCalls, 8);
+  assert.equal((await ctrl.read()).accounts[0].proxy.online, true);
+  assert.equal(posts.length, postsBeforeHeal + 1);
+  assert.equal(posts.at(-1).accounts[0].proxy.online, true);
+
+  // Recovery cleared timeout streak, so another single timeout keeps online === true.
+  at += 10_000;
+  probeMap[urlA] = { ok: false, reason: 'timeout' };
+  await ctrl.refreshProxyHealth(false);
+  assert.equal((await ctrl.read()).accounts[0].proxy.online, true);
+
+  // ECONNREFUSED marks offline immediately on the 1st failure and publishes.
+  at += 10_000;
+  probeMap[urlA] = { ok: false, reason: 'refused' };
+  const postsBeforeRefused = posts.length;
+  await ctrl.refreshProxyHealth(false);
+  assert.equal((await ctrl.read()).accounts[0].proxy.online, false);
+  assert.equal(posts.length, postsBeforeRefused + 1);
+  assert.equal(posts.at(-1).accounts[0].proxy.online, false);
+
+  // Regular refresh() (e.g. 60s timer) automatically re-probes and self-heals offline port.
+  probeMap[urlA] = { ok: true, reason: 'ok' };
+  const healedByRefresh = await ctrl.refresh(false, false);
+  assert.equal(healedByRefresh.accounts[0].proxy.online, true);
+  assert.equal(healedByRefresh.proxyHealth[urlA], true);
+
+  // Single-flight: concurrent refreshProxyHealth(true) calls reuse the in-flight promise.
+  let releaseGate;
+  probeGate = new Promise((resolve) => { releaseGate = resolve; });
+  const callsBeforeFlight = probeCalls;
+  const p1 = ctrl.refreshProxyHealth(true);
+  const p2 = ctrl.refreshProxyHealth(true);
+  releaseGate();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  probeGate = null;
+  assert.equal(probeCalls - callsBeforeFlight, 2);
+  assert.deepEqual(r1, r2);
+
+  // Removing a URL clears its stale streak when re-added later.
+  probeMap[urlB] = { ok: false, reason: 'timeout' };
+  await ctrl.refreshProxyHealth(true);
+  await ctrl.setProxyPoolConfig({ pool: [{ url: urlA, label: 'Proxy-A' }], defaultUrl: urlA });
+  assert.equal(urlB in (await ctrl.read()).proxyHealth, false);
+  await ctrl.setProxyPoolConfig({
+    pool: [{ url: urlA, label: 'Proxy-A' }, { url: urlB, label: 'Proxy-B' }],
+    defaultUrl: urlA,
+  });
+  assert.equal((await ctrl.read()).proxyHealth[urlB], true);
 });
