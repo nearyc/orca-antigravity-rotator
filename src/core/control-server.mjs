@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { cleanRedactedText } from './redact.mjs';
 import { cleanText } from './switch-history.mjs';
 
 export const DEFAULT_CONTROL_PORT = 18472;
@@ -99,6 +100,7 @@ export const MCP_TOOLS = [
         webNeon: { type: ['integer', 'null'], minimum: 0, maximum: 20 },
         reason: { type: 'string' },
         updatedBy: { type: 'string' },
+        expectedVersion: { type: ['integer', 'null'], minimum: 0 },
       },
       required: ['reason'],
       additionalProperties: false,
@@ -114,6 +116,7 @@ export const MCP_TOOLS = [
         level: { type: 'string', enum: ['L0', 'L1', 'L2', 'L3'] },
         confidence: { type: 'number', minimum: 0, maximum: 100 },
         mode: { type: 'string', enum: ['sprint', 'soft_sprint', 'cooldown', 'none'] },
+        basedOnEventAt: { type: ['number', 'string'] },
         windowEndAt: { type: ['number', 'string'] },
         ttlHours: { type: 'number' },
         summary: { type: 'string' },
@@ -125,6 +128,58 @@ export const MCP_TOOLS = [
     },
   },
 ];
+
+const REC_ALLOWED_KEYS = ['astra', 'helium', 'neon', 'webNeon', 'reason', 'updatedBy', 'expectedVersion'];
+const INTEL_ALLOWED_KEYS = new Set([
+  'provider',
+  'level',
+  'confidence',
+  'mode',
+  'basedOnEventAt',
+  'windowEndAt',
+  'ttlHours',
+  'summary',
+  'sourceUrl',
+  'eventId',
+]);
+const INTEL_CLEAR_ALLOWED_KEYS = new Set(['platform', 'provider']);
+const INTEL_CONFLICT_REASONS = new Set([
+  'superseded_by_newer_evidence',
+  'stale_after_clear',
+  'cross_platform_event_id',
+]);
+
+function pickExternalRecommendation(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const picked = {};
+  for (const key of REC_ALLOWED_KEYS) {
+    if (Object.hasOwn(raw, key) && raw[key] !== undefined) picked[key] = raw[key];
+  }
+  // External HTTP/MCP callers can NEVER spoof source: 'manual' or notifyMain: true.
+  picked.source = 'main_session';
+  picked.notifyMain = false;
+  return picked;
+}
+
+function validateAndPickObject(raw, allowedSet) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: '请求体必须为 JSON 对象' };
+  }
+  const unknown = Object.keys(raw).filter((k) => !allowedSet.has(k));
+  if (unknown.length > 0) {
+    const safeKeys = unknown.slice(0, 5).map((k) => cleanRedactedText(k, 40)).join(', ');
+    return { ok: false, error: `包含未允许的字段：${safeKeys}` };
+  }
+  const picked = {};
+  for (const key of allowedSet) {
+    if (Object.hasOwn(raw, key) && raw[key] !== undefined) picked[key] = raw[key];
+  }
+  return { ok: true, value: picked };
+}
+
+function safeErrorText(err, fallback = 'Internal error') {
+  return cleanRedactedText(err?.message || fallback, 180) || fallback;
+}
 
 const BASE_MCP_TOOL_NAMES = new Set(['rotator_status', 'rotator_recover']);
 
@@ -501,14 +556,34 @@ export function createControlServer({
           };
         }
         if (toolName === 'rotator_set_recommendation' && policyEngine) {
-          const res = await policyEngine.setRecommendation({ ...args, source: 'main_session' });
+          const picked = pickExternalRecommendation(args);
+          if (!picked) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: JSON.stringify({ error: 'Invalid recommendation payload.' }) }],
+              },
+            };
+          }
+          const res = await policyEngine.setRecommendation(picked, { allowManualOverride: false });
           if (!res?.success) {
             return {
               jsonrpc: '2.0',
               id,
               result: {
                 isError: true,
-                content: [{ type: 'text', text: JSON.stringify({ error: res?.reason || 'Invalid recommendation payload.' }) }],
+                content: [{
+                  type: 'text',
+                  text: JSON.stringify({
+                    success: false,
+                    code: res?.code ?? 'invalid_recommendation',
+                    error: cleanRedactedText(res?.reason || 'Invalid recommendation payload.', 180),
+                    currentVersion: res?.currentVersion ?? null,
+                    recommendation: res?.recommendation ?? null,
+                  }),
+                }],
               },
             };
           }
@@ -520,8 +595,9 @@ export function createControlServer({
                 type: 'text',
                 text: JSON.stringify({
                   success: true,
-                  pushedToMain: Boolean(res.pushedToMain),
-                  pushError: res.pushError ?? null,
+                  version: res.version ?? res.recommendation?.version ?? null,
+                  pushedToMain: false,
+                  pushError: null,
                   recommendation: res.recommendation,
                 }),
               }],
@@ -529,31 +605,56 @@ export function createControlServer({
           };
         }
         if (toolName === 'rotator_intel_report' && policyEngine) {
-          const res = await policyEngine.reportIntel(args);
+          const validated = validateAndPickObject(args, INTEL_ALLOWED_KEYS);
+          if (!validated.ok) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: JSON.stringify({ success: false, accepted: false, applied: false, reason: validated.error }) }],
+              },
+            };
+          }
+          const res = await policyEngine.reportIntel(validated.value);
           if (!res?.success) {
             return {
               jsonrpc: '2.0',
               id,
               result: {
                 isError: true,
-                content: [{ type: 'text', text: JSON.stringify({ error: res?.reason || 'Invalid intel report.' }) }],
+                content: [{
+                  type: 'text',
+                  text: JSON.stringify({
+                    success: false,
+                    accepted: false,
+                    applied: false,
+                    reason: cleanRedactedText(res?.reason || 'Invalid intel report.', 180),
+                    error: cleanRedactedText(res?.reason || 'Invalid intel report.', 180),
+                  }),
+                }],
               },
             };
           }
           return {
             jsonrpc: '2.0',
             id,
-            result: { content: [{ type: 'text', text: JSON.stringify({ success: true, policy: res.policy }) }] },
+            result: {
+              content: [{
+                type: 'text',
+                text: JSON.stringify({ success: true, accepted: true, applied: true, policy: res.policy }),
+              }],
+            },
           };
         }
-        return jsonRpcError(id, -32601, `Unknown tool: ${toolName}`);
+        return jsonRpcError(id, -32601, `Unknown tool: ${cleanRedactedText(toolName, 64)}`);
       } catch (err) {
         return {
           jsonrpc: '2.0',
           id,
           result: {
             isError: true,
-            content: [{ type: 'text', text: JSON.stringify({ error: err?.message || 'Internal error' }) }],
+            content: [{ type: 'text', text: JSON.stringify({ error: safeErrorText(err) }) }],
           },
         };
       }
@@ -650,23 +751,39 @@ export function createControlServer({
       try {
         body = await readJsonBody(req);
       } catch (err) {
-        writeJson(res, 400, { error: err?.message || 'Invalid JSON body.' });
+        writeJson(res, 400, { error: safeErrorText(err, 'Invalid JSON body.') });
+        return;
+      }
+      const picked = pickExternalRecommendation(body);
+      if (!picked) {
+        writeJson(res, 400, { success: false, error: '请求体必须为 JSON 对象' });
         return;
       }
       try {
-        const resRec = await policyEngine.setRecommendation(body);
+        const resRec = await policyEngine.setRecommendation(picked, { allowManualOverride: false });
         if (!resRec?.success) {
-          writeJson(res, 400, { success: false, error: resRec?.reason || 'Invalid recommendation.' });
+          const statusCode = resRec?.code === 'version_conflict'
+            ? 409
+            : (resRec?.code === 'storage_error' ? 500 : 400);
+          writeJson(res, statusCode, {
+            success: false,
+            code: resRec?.code ?? 'invalid_recommendation',
+            error: cleanRedactedText(resRec?.reason || 'Invalid recommendation.', 180),
+            reason: cleanRedactedText(resRec?.reason || 'Invalid recommendation.', 180),
+            currentVersion: resRec?.currentVersion ?? null,
+            recommendation: resRec?.recommendation ?? null,
+          });
           return;
         }
         writeJson(res, 200, {
           success: true,
-          pushedToMain: Boolean(resRec.pushedToMain),
-          pushError: resRec.pushError ?? null,
+          version: resRec.version ?? resRec.recommendation?.version ?? null,
+          pushedToMain: false,
+          pushError: null,
           recommendation: resRec.recommendation,
         });
       } catch (err) {
-        writeJson(res, 500, { error: err?.message || 'Recommendation update failed.' });
+        writeJson(res, 500, { error: safeErrorText(err, 'Recommendation update failed.') });
       }
       return;
     }
@@ -680,18 +797,31 @@ export function createControlServer({
       try {
         body = await readJsonBody(req);
       } catch (err) {
-        writeJson(res, 400, { error: err?.message || 'Invalid JSON body.' });
+        writeJson(res, 400, { error: safeErrorText(err, 'Invalid JSON body.') });
+        return;
+      }
+      const validated = validateAndPickObject(body, INTEL_ALLOWED_KEYS);
+      if (!validated.ok) {
+        writeJson(res, 400, { success: false, accepted: false, applied: false, reason: validated.error, error: validated.error });
         return;
       }
       try {
-        const resIntel = await policyEngine.reportIntel(body);
+        const resIntel = await policyEngine.reportIntel(validated.value);
         if (!resIntel?.success) {
-          writeJson(res, 400, { success: false, error: resIntel?.reason || 'Invalid intel report.' });
+          const safeReason = cleanRedactedText(resIntel?.reason || 'Invalid intel report.', 180);
+          const statusCode = INTEL_CONFLICT_REASONS.has(resIntel?.reason) ? 409 : 400;
+          writeJson(res, statusCode, {
+            success: false,
+            accepted: false,
+            applied: false,
+            reason: safeReason,
+            error: safeReason,
+          });
           return;
         }
-        writeJson(res, 200, { success: true, policy: resIntel.policy });
+        writeJson(res, 200, { success: true, accepted: true, applied: true, policy: resIntel.policy });
       } catch (err) {
-        writeJson(res, 500, { error: err?.message || 'Intel report failed.' });
+        writeJson(res, 500, { error: safeErrorText(err, 'Intel report failed.') });
       }
       return;
     }
@@ -705,19 +835,24 @@ export function createControlServer({
       try {
         body = await readJsonBody(req);
       } catch (err) {
-        writeJson(res, 400, { error: err?.message || 'Invalid JSON body.' });
+        writeJson(res, 400, { error: safeErrorText(err, 'Invalid JSON body.') });
+        return;
+      }
+      const validated = validateAndPickObject(body, INTEL_CLEAR_ALLOWED_KEYS);
+      if (!validated.ok) {
+        writeJson(res, 400, { success: false, error: validated.error });
         return;
       }
       try {
-        const target = body?.platform ?? body?.provider ?? 'all';
+        const target = validated.value.platform ?? validated.value.provider ?? 'all';
         const cleared = await policyEngine.clearAuxIntel(target);
         if (!cleared?.success) {
-          writeJson(res, 400, { success: false, error: cleared?.reason || 'Invalid provider.' });
+          writeJson(res, 400, { success: false, error: cleanRedactedText(cleared?.reason || 'Invalid provider.', 180) });
           return;
         }
         writeJson(res, 200, { success: true, cleared: cleared.cleared, monitor: cleared.monitor });
       } catch (err) {
-        writeJson(res, 500, { error: err?.message || 'Intel clear failed.' });
+        writeJson(res, 500, { error: safeErrorText(err, 'Intel clear failed.') });
       }
       return;
     }
@@ -727,17 +862,29 @@ export function createControlServer({
         writeJson(res, 503, { error: 'Monitor engine is not enabled.' });
         return;
       }
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        writeJson(res, 400, { error: safeErrorText(err, 'Invalid JSON body.') });
+        return;
+      }
+      const validated = validateAndPickObject(body, new Set());
+      if (!validated.ok) {
+        writeJson(res, 400, { success: false, error: validated.error });
+        return;
+      }
       try {
         const refreshed = await policyEngine.refreshIntel();
         const monitor = await getMonitor();
         writeJson(res, 200, {
           success: refreshed.success,
-          errors: refreshed.errors ?? [],
+          errors: (refreshed.errors ?? []).map((e) => cleanRedactedText(e, 180)),
           policy: monitor,
           monitor,
         });
       } catch (err) {
-        writeJson(res, 500, { error: err?.message || 'Intel refresh failed.' });
+        writeJson(res, 500, { error: safeErrorText(err, 'Intel refresh failed.') });
       }
       return;
     }

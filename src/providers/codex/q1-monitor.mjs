@@ -623,7 +623,7 @@ export function createQ1Monitor({
       passedCount: 0,
       blockedModelPatterns: [...config.blockedModelPatterns],
     };
-    const resolvedProvidersPath = providersPath ?? defaultCockpitProvidersPath({ env });
+    const resolvedProvidersPath = providersPath === undefined ? defaultCockpitProvidersPath({ env }) : providersPath;
     const routingStatus = readQ1ProviderRoutingStatus(resolvedProvidersPath, proxyStatus.localBaseUrl);
     return {
       loaded,
@@ -634,6 +634,7 @@ export function createQ1Monitor({
       nextCheckAt,
       lastCheckedAt,
       lastSummary,
+      validSampleCount: Number.isFinite(lastSummary?.totalValid) ? lastSummary.totalValid : 0,
       lastError,
       routingStatus,
       config: { ...config },

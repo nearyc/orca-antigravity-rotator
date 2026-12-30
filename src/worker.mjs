@@ -1,5 +1,4 @@
 import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { createCockpitCli, resolveCockpitCliPath } from './clients/cockpit-cli.mjs';
 import { createCockpitCodexSource, createCockpitSource } from './clients/cockpit-client.mjs';
 import {
@@ -25,6 +24,7 @@ import {
   HEALTH_LABELS,
   RECOMMENDATION_SCOPE_NOTE,
   sanitizePolicyConfig,
+  selectMonitorEligibleAccounts,
   summarizePlatformPool,
 } from './core/concurrency-policy.mjs';
 import { createControlServer, DEFAULT_CONTROL_PORT } from './core/control-server.mjs';
@@ -70,6 +70,7 @@ import {
   ensureCockpitSilentGroup,
   readCockpitLocalAccess,
   readQ1ProviderRoutingStatus,
+  resolveCockpitDataDir,
 } from './providers/codex/cockpit-local-access.mjs';
 import { createCodexController } from './providers/codex/controller.mjs';
 import { classifyPelicanItem, createCodexIqMonitor, DEFAULT_IQ_CONFIG, sanitizeIqConfig } from './providers/codex/iq-monitor.mjs';
@@ -203,6 +204,7 @@ export {
   RECOMMENDATION_SCOPE_NOTE,
   resolveAgyPlanSpec,
   resolveCockpitCliPath,
+  resolveCockpitDataDir,
   resolveCodexAccountHome,
   resolveCodexCliCommand,
   resolveCodexPlanSpec,
@@ -214,6 +216,7 @@ export {
   sanitizePolicyConfig,
   sanitizeQ1Config,
   sanitizeQuotaCalibration,
+  selectMonitorEligibleAccounts,
   serializeCordisPatchYaml,
   setDshDefaultModel,
   summarizePlatformPool,
@@ -322,7 +325,7 @@ export function createWorker(orca, {
     : (run === runOrca ? DEFAULT_POLICY_SNAPSHOT_PATH : null);
   const resolvedUsageDir = cockpitUsageDir !== undefined
     ? cockpitUsageDir
-    : (run === runOrca ? join(homedir(), '.cockpit_tools') : null);
+    : (run === runOrca ? resolveCockpitDataDir(homedir(), env) : null);
 
   if (policyActive) {
     const resetIntel = createResetIntel({
@@ -400,10 +403,12 @@ export function createWorker(orca, {
     updatedAt: null,
     nextCheckAt: null,
     stale: true,
+    stalePlatforms: ['codex', 'antigravity'],
     health: 'degraded',
     healthLabel: HEALTH_LABELS.degraded,
     highlights: ['监控引擎未启用'],
     platforms: { codex: null, antigravity: null },
+    recommendationVersion: 0,
     recommendation: { ...DEFAULT_RECOMMENDATION },
     recommendationHistory: [],
     intel: { lastFetchedAt: null, fetching: false, sources: [], events: [], localJumps: [] },
@@ -496,18 +501,33 @@ export function createWorker(orca, {
       rescheduleIntelTimer();
       return res;
     }),
-    orca.panels.handle('policy.setRecommendation', (input) => (
-      policyEngine
-        ? policyEngine.setRecommendation(input)
-        : {
-            success: false,
-            pushedToMain: false,
-            pushError: '监控引擎未启用',
-            reason: '监控引擎未启用',
-            recommendation: { ...DEFAULT_RECOMMENDATION },
-            snapshot: disabledPolicySnapshot(),
+    orca.panels.handle('policy.setRecommendation', (input) => {
+      if (!policyEngine) {
+        return {
+          success: false,
+          pushedToMain: false,
+          pushError: '监控引擎未启用',
+          reason: '监控引擎未启用',
+          recommendation: { ...DEFAULT_RECOMMENDATION },
+          snapshot: disabledPolicySnapshot(),
+        };
+      }
+      // Panel IPC is the ONLY trusted manual override caller.
+      const manualInput = input && typeof input === 'object' && !Array.isArray(input)
+        ? {
+            ...(input.astra !== undefined ? { astra: input.astra } : {}),
+            ...(input.helium !== undefined ? { helium: input.helium } : {}),
+            ...(input.neon !== undefined ? { neon: input.neon } : {}),
+            ...(input.webNeon !== undefined ? { webNeon: input.webNeon } : {}),
+            ...(input.reason !== undefined ? { reason: input.reason } : {}),
+            ...(input.updatedBy !== undefined ? { updatedBy: input.updatedBy } : {}),
+            ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
+            source: 'manual',
+            notifyMain: true,
           }
-    )),
+        : input;
+      return policyEngine.setRecommendation(manualInput, { allowManualOverride: true });
+    }),
     orca.panels.handle('policy.reportIntel', (input) => (
       policyEngine ? policyEngine.reportIntel(input) : { success: false, snapshot: disabledPolicySnapshot() }
     )),
@@ -559,6 +579,7 @@ export function createWorker(orca, {
   return {
     dispose() {
       workerDisposed = true;
+      policyEngine?.dispose?.();
       antigravity.dispose();
       codex.dispose();
       deepseek.dispose();

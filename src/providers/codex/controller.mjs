@@ -133,7 +133,7 @@ export function createCodexController(orca, {
   runSyncFromCockpit = (opts) => executeCodexCockpitSync({ env, ...opts }),
 } = {}) {
   const relay = sseRelay ?? createCodexSseRelay({ log: (msg) => orca.log(msg) });
-  const resolvedLocalAccessPath = localAccessPath ?? defaultCockpitLocalAccessPath({ env });
+  const resolvedLocalAccessPath = localAccessPath === undefined ? defaultCockpitLocalAccessPath({ env }) : localAccessPath;
   const loadLocalAccess = readLocalAccess ?? (() => readCockpitLocalAccess(resolvedLocalAccessPath));
   const resolvedCli = cockpitCli ?? (enableIqMonitor ? createCockpitCli({ env }) : null);
   const ownsQ1Proxy = !injectedQ1Proxy && Boolean(enableQ1Monitor);
@@ -256,7 +256,7 @@ export function createCodexController(orca, {
         proxy: q1Proxy,
         ...(q1RunBatch ? { runBatch: q1RunBatch } : {}),
         ...(q1ApiKey !== undefined ? { resolveApiKey: () => q1ApiKey } : {}),
-        ...(q1ProvidersPath ? { providersPath: q1ProvidersPath } : {}),
+        ...(q1ProvidersPath !== undefined ? { providersPath: q1ProvidersPath } : {}),
         env,
         now,
         onChanged: () => { if (!disposed) publish(); },

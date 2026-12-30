@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 
@@ -19,8 +19,14 @@ export function resolveCockpitDataRoot({ home = homedir(), env = process.env, ex
   } catch { /* Fall back to default directories. */ }
 
   const legacy = join(home, `.antigravity_cockpit${suffix}`);
-  if (exists(legacy)) return legacy;
+  try {
+    if (exists(legacy) && (exists !== existsSync || statSync(legacy).isDirectory())) return legacy;
+  } catch { /* Ignore non-dir or stat race. */ }
   return join(home, `.cockpit_tools${suffix}`);
+}
+
+export function resolveCockpitDataDir(homeDir = homedir(), env = process.env, exists = existsSync) {
+  return resolveCockpitDataRoot({ home: homeDir, env, exists });
 }
 
 export function defaultCockpitLocalAccessPath(opts = {}) {

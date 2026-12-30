@@ -1,10 +1,12 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 
 const DAY_MS = 86_400_000;
 const MIN_WEEKLY_TOKENS = 10_000_000;
 const MAX_WEEKLY_TOKENS = 5_000_000_000;
 const SCAN_CACHE_FILE_RE = /^scan-cache-v6-.*\.sqlite$/;
+const USAGE_WORKER_URL = new URL('./usage-worker.mjs', import.meta.url);
 
 export const DEFAULT_QUOTA_CALIBRATION = Object.freeze({
   codexPlusWeeklyTokens: 140_000_000,   // 1.4 亿 Astra / 周（可调范围 10M ~ 5000M）
@@ -222,11 +224,11 @@ function quoteIdent(name) {
 }
 
 function readJsonFileSafe(filePath) {
+  if (!existsSync(filePath)) return { exists: false, data: null, error: false };
   try {
-    if (!existsSync(filePath)) return null;
-    return JSON.parse(readFileSync(filePath, 'utf8'));
+    return { exists: true, data: JSON.parse(readFileSync(filePath, 'utf8')), error: false };
   } catch {
-    return null;
+    return { exists: true, data: null, error: true };
   }
 }
 
@@ -252,67 +254,72 @@ function readCodexLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, 
     ).get();
     if (!hasTable) return { available: false };
 
-    const maxRow = db.prepare('SELECT MAX(timestamp) AS max_ts FROM request_usage_v1_buckets').get();
-    const isSeconds = Number.isFinite(Number(maxRow?.max_ts)) && Number(maxRow.max_ts) > 0 && Number(maxRow.max_ts) < 1e12;
+    const maxRow = db.prepare('SELECT MAX(timestamp) AS max_ts FROM request_usage_v1_buckets WHERE timestamp <= ?').get(Math.max(at, Math.floor(at / 1000) * 1000));
+    const fallbackMax = Number.isFinite(Number(maxRow?.max_ts)) && Number(maxRow.max_ts) > 0
+      ? Number(maxRow.max_ts)
+      : Number(db.prepare('SELECT MAX(timestamp) AS max_ts FROM request_usage_v1_buckets').get()?.max_ts);
+    const isSeconds = Number.isFinite(fallbackMax) && fallbackMax > 0 && fallbackMax < 1e12;
     const todayThreshold = isSeconds ? Math.floor(startTodayMs / 1000) : startTodayMs;
     const weekThreshold = isSeconds ? Math.floor(start7dMs / 1000) : start7dMs;
+    const maxThreshold = isSeconds ? Math.floor(at / 1000) : at;
 
-    const query = db.prepare(`
+    const rows = db.prepare(`
       SELECT
         CASE WHEN account_id LIKE 'codex_apikey_%' THEN 'api_key' ELSE 'oauth' END AS kind,
-        COALESCE(SUM(total_tokens), 0) AS total_tokens,
-        COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
-        COALESCE(SUM(request_count), 0) AS request_count,
-        COALESCE(SUM(failure_count), 0) AS failure_count
+        COALESCE(SUM(CASE WHEN timestamp >= ? THEN total_tokens ELSE 0 END), 0) AS today_total_tokens,
+        COALESCE(SUM(CASE WHEN timestamp >= ? THEN cached_tokens ELSE 0 END), 0) AS today_cached_tokens,
+        COALESCE(SUM(CASE WHEN timestamp >= ? THEN request_count ELSE 0 END), 0) AS today_request_count,
+        COALESCE(SUM(CASE WHEN timestamp >= ? THEN failure_count ELSE 0 END), 0) AS today_failure_count,
+        COALESCE(SUM(total_tokens), 0) AS week_total_tokens
       FROM request_usage_v1_buckets
-      WHERE timestamp >= ?
+      WHERE timestamp >= ? AND timestamp <= ?
       GROUP BY kind
-    `);
+    `).all(todayThreshold, todayThreshold, todayThreshold, todayThreshold, weekThreshold, maxThreshold);
 
-    const sumRows = (rows) => {
-      let oauthTokens = 0;
-      let apiKeyTokens = 0;
-      let cachedTokens = 0;
-      let requests = 0;
-      let failures = 0;
-      for (const row of rows) {
-        const total = safeNonNeg(row?.total_tokens);
-        if (row?.kind === 'api_key') apiKeyTokens += total;
-        else oauthTokens += total;
-        cachedTokens += safeNonNeg(row?.cached_tokens);
-        requests += safeNonNeg(row?.request_count);
-        failures += safeNonNeg(row?.failure_count);
+    let todayOauthTokens = 0;
+    let todayApiKeyTokens = 0;
+    let todayCachedTokens = 0;
+    let todayRequests = 0;
+    let todayFailures = 0;
+    let weekOauthTokens = 0;
+    let weekApiKeyTokens = 0;
+
+    for (const row of rows) {
+      const todayTotal = safeNonNeg(row?.today_total_tokens);
+      const weekTotal = safeNonNeg(row?.week_total_tokens);
+      if (row?.kind === 'api_key') {
+        todayApiKeyTokens += todayTotal;
+        weekApiKeyTokens += weekTotal;
+      } else {
+        todayOauthTokens += todayTotal;
+        weekOauthTokens += weekTotal;
       }
-      return {
-        totalTokens: Math.round(oauthTokens + apiKeyTokens),
-        oauthTokens: Math.round(oauthTokens),
-        apiKeyTokens: Math.round(apiKeyTokens),
-        cachedTokens: Math.round(cachedTokens),
-        requests: Math.round(requests),
-        failures: Math.round(failures),
-      };
-    };
+      todayCachedTokens += safeNonNeg(row?.today_cached_tokens);
+      todayRequests += safeNonNeg(row?.today_request_count);
+      todayFailures += safeNonNeg(row?.today_failure_count);
+    }
 
-    const todayAgg = sumRows(query.all(todayThreshold));
-    const weekAgg = sumRows(query.all(weekThreshold));
+    const todayTotalTokens = Math.round(todayOauthTokens + todayApiKeyTokens);
+    const weekTotalTokens = Math.round(weekOauthTokens + weekApiKeyTokens);
 
     return {
       available: true,
+      partial: false,
       source: 'cockpit_codex_logs',
-      todayTotalTokens: todayAgg.totalTokens,
-      todayOauthTokens: todayAgg.oauthTokens,
-      todayApiKeyTokens: todayAgg.apiKeyTokens,
-      todayCachedTokens: todayAgg.cachedTokens,
-      todayRequests: todayAgg.requests,
-      todayFailures: todayAgg.failures,
-      weekTotalTokens: weekAgg.totalTokens,
-      weekOauthTokens: weekAgg.oauthTokens,
-      weekApiKeyTokens: weekAgg.apiKeyTokens,
-      avgDailyTokens: Math.round(weekAgg.totalTokens / 7),
+      todayTotalTokens,
+      todayOauthTokens: Math.round(todayOauthTokens),
+      todayApiKeyTokens: Math.round(todayApiKeyTokens),
+      todayCachedTokens: Math.round(todayCachedTokens),
+      todayRequests: Math.round(todayRequests),
+      todayFailures: Math.round(todayFailures),
+      weekTotalTokens,
+      weekOauthTokens: Math.round(weekOauthTokens),
+      weekApiKeyTokens: Math.round(weekApiKeyTokens),
+      avgDailyTokens: Math.round(weekTotalTokens / 7),
       updatedAt: at,
     };
   } catch {
-    return { available: false };
+    return { available: false, partial: true };
   } finally {
     try { db?.close(); } catch { /* ignore */ }
   }
@@ -352,7 +359,13 @@ function collectScanCacheFiles(cockpitDir, usageDir, start7dMs) {
       seen.add(fullPath);
       try {
         const st = statSync(fullPath);
-        if (st.isFile() && st.mtimeMs >= start7dMs) files.push(fullPath);
+        if (!st.isFile()) continue;
+        let effectiveMtime = st.mtimeMs;
+        try {
+          const walSt = statSync(`${fullPath}-wal`);
+          if (walSt.isFile() && walSt.mtimeMs > effectiveMtime) effectiveMtime = walSt.mtimeMs;
+        } catch { /* No WAL sidecar file. */ }
+        if (effectiveMtime >= start7dMs) files.push(fullPath);
       } catch { /* ignore unreadable file */ }
     }
   }
@@ -367,7 +380,7 @@ function collectScanCacheFiles(cockpitDir, usageDir, start7dMs) {
  * [5]=msg_hash_hi/exact_turns, [6]=msg_hash_lo/est_turns,
  * [7]=input, [8]=output, [9]=thinking, [10]=cache_read, [11]=cache_write.
  */
-function parseScanCachePayload(obj, dedupMap, convKey = '') {
+function parseScanCachePayload(obj, dedupMap, convId = '') {
   if (!obj || typeof obj !== 'object') return false;
   const strings = Array.isArray(obj.strings) ? obj.strings : [];
   const container = obj.entry && typeof obj.entry === 'object' ? obj.entry : obj;
@@ -377,6 +390,7 @@ function parseScanCachePayload(obj, dedupMap, convKey = '') {
   const rows = useT ? tRows : gRows;
   if (!rows.length) return false;
 
+  const stableConvId = String(convId || obj.conversationId || obj.id || container.conversationId || container.id || '').trim();
   let parsedAny = false;
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
@@ -392,7 +406,12 @@ function parseScanCachePayload(obj, dedupMap, convKey = '') {
       + safeNonNeg(row[9])
       + safeNonNeg(row[10])
       + safeNonNeg(row[11]);
-    const key = useT ? `t:${row[5]}:${row[6]}` : `g:${convKey || 'row'}:${i}:${tsMs}`;
+    // Cross-replica stable key: NEVER include filePath so main/cli_cache/orca_cache copies dedupe cleanly.
+    const key = useT
+      ? `t:${row[5]}:${row[6]}`
+      : (stableConvId
+          ? `g:${stableConvId}:${tsMs}:${row[5]}:${row[6]}:${i}`
+          : `g:${tsMs}:${row[5]}:${row[6]}:${classifyScanModel(modelName)}`);
     const prev = dedupMap.get(key);
     if (!prev || tokens > prev.tokens) {
       dedupMap.set(key, { tsMs, bucket: classifyScanModel(modelName), tokens });
@@ -413,6 +432,7 @@ function decodePayloadText(val) {
 function readScanCacheSqlite(DatabaseSync, filePath, dedupMap) {
   let db = null;
   let sawAny = false;
+  let failed = false;
   try {
     db = new DatabaseSync(filePath, { readOnly: true });
     const tables = db.prepare(
@@ -429,18 +449,18 @@ function readScanCacheSqlite(DatabaseSync, filePath, dedupMap) {
           if (!text || text[0] !== '{') continue;
           try {
             const parsed = JSON.parse(text);
-            const convKey = `${filePath}:${rows[i]?.id ?? i}`;
-            if (parseScanCachePayload(parsed, dedupMap, convKey)) sawAny = true;
-          } catch { /* skip malformed JSON */ }
+            const convId = rows[i]?.id !== undefined && rows[i]?.id !== null ? String(rows[i].id) : '';
+            if (parseScanCachePayload(parsed, dedupMap, convId)) sawAny = true;
+          } catch { failed = true; }
         }
-        return sawAny;
+        return { sawAny, failed };
       } catch { /* fall through to generic scan */ }
     }
 
     for (const tableName of tableNames) {
       if (tableName === 'auxiliary') continue;
       let cols = [];
-      try { cols = db.prepare(`PRAGMA table_info(${quoteIdent(tableName)})`).all(); } catch { continue; }
+      try { cols = db.prepare(`PRAGMA table_info(${quoteIdent(tableName)})`).all(); } catch { failed = true; continue; }
       const candidateCols = cols
         .map((c) => c?.name)
         .filter((name) => typeof name === 'string' && name.length > 0);
@@ -449,7 +469,7 @@ function readScanCacheSqlite(DatabaseSync, filePath, dedupMap) {
       let rows = [];
       try {
         rows = db.prepare(`SELECT ${candidateCols.map(quoteIdent).join(', ')} FROM ${quoteIdent(tableName)}`).all();
-      } catch { continue; }
+      } catch { failed = true; continue; }
 
       for (let rIdx = 0; rIdx < rows.length; rIdx += 1) {
         const row = rows[rIdx];
@@ -460,30 +480,35 @@ function readScanCacheSqlite(DatabaseSync, filePath, dedupMap) {
           if (!trimmed.startsWith('{') || (!trimmed.includes('"t"') && !trimmed.includes('"g"'))) continue;
           try {
             const parsed = JSON.parse(trimmed);
-            const convKey = `${filePath}:${tableName}:${row?.id ?? rIdx}`;
-            if (parseScanCachePayload(parsed, dedupMap, convKey)) sawAny = true;
-          } catch { /* skip non-JSON text */ }
+            const convId = row?.id !== undefined && row?.id !== null ? String(row.id) : '';
+            if (parseScanCachePayload(parsed, dedupMap, convId)) sawAny = true;
+          } catch { failed = true; }
         }
       }
     }
   } catch {
-    return false;
+    return { sawAny: false, failed: true };
   } finally {
     try { db?.close(); } catch { /* ignore */ }
   }
-  return sawAny;
+  return { sawAny, failed };
 }
 
 function readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at) {
   const usageDir = join(cockpitDir, 'antigravity_token_usage');
   const todayKey = localDateKey(at);
 
-  const todayJson = readJsonFileSafe(join(usageDir, 'account-overview-v1-today.json'));
-  const weekJson = readJsonFileSafe(join(usageDir, 'account-overview-v1-7d.json'));
+  const todayFile = readJsonFileSafe(join(usageDir, 'account-overview-v1-today.json'));
+  const weekFile = readJsonFileSafe(join(usageDir, 'account-overview-v1-7d.json'));
+  const todayJson = todayFile.data;
+  const weekJson = weekFile.data;
+  let partial = Boolean(todayFile.error || weekFile.error);
+
   const overviewToday = todayJson?.day === todayKey && Number.isFinite(Number(todayJson?.kpi?.exact?.totalTokens))
     ? safeNonNeg(todayJson.kpi.exact.totalTokens)
     : null;
-  const overviewWeek = Number.isFinite(Number(weekJson?.kpi?.exact?.totalTokens))
+  // Require day === todayKey on 7d overview as well so stale overviews never inflate totals via Math.max.
+  const overviewWeek = weekJson?.day === todayKey && Number.isFinite(Number(weekJson?.kpi?.exact?.totalTokens))
     ? safeNonNeg(weekJson.kpi.exact.totalTokens)
     : null;
 
@@ -491,11 +516,13 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at
   const dedupMap = new Map();
   let scanParsedAny = false;
   for (const file of scanFiles) {
-    if (readScanCacheSqlite(DatabaseSync, file, dedupMap)) scanParsedAny = true;
+    const res = readScanCacheSqlite(DatabaseSync, file, dedupMap);
+    if (res.sawAny) scanParsedAny = true;
+    if (res.failed) partial = true;
   }
 
   if (overviewToday === null && overviewWeek === null && !scanParsedAny) {
-    return { available: false };
+    return { available: false, ...(partial ? { partial: true } : {}) };
   }
 
   let scanTodayTotal = 0;
@@ -507,7 +534,7 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at
   let weekHeliumTokens = 0;
 
   for (const entry of dedupMap.values()) {
-    if (entry.tsMs < start7dMs) continue;
+    if (entry.tsMs < start7dMs || entry.tsMs > at) continue;
     scanWeekTotal += entry.tokens;
     if (entry.bucket === 'neon') weekNeonTokens += entry.tokens;
     else if (entry.bucket === 'helium') weekHeliumTokens += entry.tokens;
@@ -533,6 +560,7 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at
 
   return {
     available: true,
+    partial,
     source: 'cockpit_agy_usage',
     todayTotalTokens,
     todayNeonTokens: Math.round(todayNeonTokens),
@@ -566,24 +594,106 @@ export async function readLocalTokenUsage({ cockpitDir = null, now = Date.now } 
   };
 }
 
-export function createLocalUsageReader({ cockpitDir = null, now = Date.now, cacheTtlMs = 60_000 } = {}) {
+export function createLocalUsageReader({
+  cockpitDir = null,
+  now = Date.now,
+  cacheTtlMs = 60_000,
+  useWorkerThread = true,
+  workerTimeoutMs = 8_000,
+} = {}) {
   let cachedAt = null;
   let cachedResult = null;
   let inFlight = null;
+  let activeWorker = null;
+  let disposed = false;
+
+  function markStale(base) {
+    if (!base) {
+      return {
+        codex: { available: false, stale: true, partial: true },
+        antigravity: { available: false, stale: true, partial: true },
+      };
+    }
+    return {
+      codex: { ...base.codex, stale: true },
+      antigravity: { ...base.antigravity, stale: true },
+    };
+  }
+
+  function runScanInWorker(dir, at) {
+    return new Promise((resolve, reject) => {
+      if (disposed) {
+        resolve(markStale(cachedResult));
+        return;
+      }
+      let settled = false;
+      let worker = null;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        activeWorker = null;
+        void worker?.terminate();
+        reject(new Error('USAGE_WORKER_TIMEOUT'));
+      }, workerTimeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+
+      const done = (err, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (activeWorker === worker) activeWorker = null;
+        if (worker) void worker.terminate().catch(() => {});
+        if (err) reject(err);
+        else resolve(val);
+      };
+
+      try {
+        worker = new Worker(USAGE_WORKER_URL, {
+          workerData: { cockpitDir: dir, at },
+        });
+        activeWorker = worker;
+        worker.unref?.();
+        worker.once('message', (msg) => {
+          if (msg?.ok && msg.result) done(null, msg.result);
+          else done(new Error(msg?.error || 'USAGE_WORKER_ERROR'));
+        });
+        worker.once('error', (err) => done(err));
+        worker.once('exit', (code) => {
+          if (!settled) done(new Error(`USAGE_WORKER_EXIT_${code}`));
+        });
+      } catch (err) {
+        done(err);
+      }
+    });
+  }
 
   async function read({ force = false } = {}) {
+    if (disposed) return markStale(cachedResult);
     const at = now();
     if (!force && cachedResult && cachedAt !== null && (at - cachedAt) < cacheTtlMs) {
       return cachedResult;
     }
     if (inFlight && !force) return inFlight;
-    const task = readLocalTokenUsage({ cockpitDir, now: () => at })
+
+    const empty = { codex: { available: false }, antigravity: { available: false } };
+    if (!cockpitDir || typeof cockpitDir !== 'string') return empty;
+    try {
+      if (!existsSync(cockpitDir)) return empty;
+    } catch {
+      return empty;
+    }
+
+    const runner = useWorkerThread
+      ? runScanInWorker(cockpitDir, at)
+      : readLocalTokenUsage({ cockpitDir, now: () => at });
+
+    const task = runner
       .then((res) => {
         cachedAt = at;
         cachedResult = res;
         return res;
       })
-      .catch(() => ({ codex: { available: false }, antigravity: { available: false } }))
+      .catch(() => markStale(cachedResult))
       .finally(() => {
         if (inFlight === task) inFlight = null;
       });
@@ -591,5 +701,12 @@ export function createLocalUsageReader({ cockpitDir = null, now = Date.now, cach
     return task;
   }
 
-  return { read };
+  function dispose() {
+    disposed = true;
+    const worker = activeWorker;
+    activeWorker = null;
+    if (worker) void worker.terminate().catch(() => {});
+  }
+
+  return { read, dispose };
 }

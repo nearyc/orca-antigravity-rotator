@@ -3,6 +3,7 @@ import { open, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { extractCodexWindows, GEMINI_GROUP, rankAccounts } from '../core/quota-policy.mjs';
+import { resolveCodexPlanSpec } from '../core/usage-estimator.mjs';
 
 const VERSION = 1;
 const ALLOWED_PLATFORMS = new Set(['antigravity', 'codex']);
@@ -182,7 +183,7 @@ function normalizeCockpitCodexWindow(rawWindow, defaultMinutes) {
   };
 }
 
-export function normalizeCockpitCodexQuota(reply, accountId) {
+export function normalizeCockpitCodexQuota(reply, accountId, { hasFiveHourLimit = true } = {}) {
   if (reply?.platform !== 'codex' || reply.accountId !== accountId || !reply.quota) return null;
   const { status, updatedAt, data } = reply.quota;
   const updatedMs = secondsToEpochMs(updatedAt);
@@ -196,8 +197,9 @@ export function normalizeCockpitCodexQuota(reply, accountId) {
     : null;
   const providerUsage = data?.providerUsage && typeof data.providerUsage === 'object' ? data.providerUsage : null;
   const hasAnyWindow = Boolean(session || weekly);
+  const windowsReady = hasFiveHourLimit ? Boolean(session && weekly) : Boolean(weekly);
   return {
-    status: status === 'available' && updatedMs !== null && Boolean(session && weekly) ? 'ok' : (status === 'unavailable' && !hasAnyWindow ? 'unavailable' : 'error'),
+    status: status === 'available' && updatedMs !== null && windowsReady ? 'ok' : (status === 'unavailable' && !hasAnyWindow ? 'unavailable' : 'error'),
     updatedAt: updatedMs,
     session,
     weekly,
@@ -264,7 +266,7 @@ export function createCockpitSource({ discover = discoverCockpit, request = requ
           const account = accounts.find(({ id }) => id === row.id);
           const attemptAt = now();
           try {
-            const updated = await quota(account.id, true, REFRESH_TIMEOUT);
+            const updated = await quota(account.id, true, REFRESH_TIMEOUT, account.planType);
             const startedSecond = Math.floor(attemptAt / 1000) * 1000;
             if (updated?.status !== 'ok' || updated.updatedAt < startedSecond ||
               updated.updatedAt < (account.usage?.updatedAt ?? 0)) throw new Error();
@@ -309,9 +311,10 @@ export function createCockpitCodexSource({ discover = discoverCockpit, request =
       return true;
     });
     const activeAccountId = activeMatches.length === 1 ? activeMatches[0].id : null;
-    const quota = async (id, doRefresh, ms) => normalizeCockpitCodexQuota(
+    const quota = async (id, doRefresh, ms, planType = null) => normalizeCockpitCodexQuota(
       await call({ operation: 'quota', accountId: id, refresh: doRefresh }, ms),
       id,
+      { hasFiveHourLimit: resolveCodexPlanSpec(planType).hasFiveHourLimit },
     );
 
     const deadline = now() + 6000;
@@ -319,7 +322,7 @@ export function createCockpitCodexSource({ discover = discoverCockpit, request =
       let usage;
       const remaining = deadline - now();
       if (remaining > 0) {
-        try { usage = await quota(account.id, false, Math.min(remaining, 2000)); } catch { /* Isolate single-account errors. */ }
+        try { usage = await quota(account.id, false, Math.min(remaining, 2000), account.planType); } catch { /* Isolate single-account errors. */ }
       }
       const previous = cache.get(account.id);
       const cached = previous?.email === account.email ? previous.usage : null;
@@ -357,7 +360,7 @@ export function createCockpitCodexSource({ discover = discoverCockpit, request =
           const account = accounts.find(({ id }) => id === row.id);
           const attemptAt = now();
           try {
-            const updated = await quota(account.id, true, REFRESH_TIMEOUT);
+            const updated = await quota(account.id, true, REFRESH_TIMEOUT, account.planType);
             const startedSecond = Math.floor(attemptAt / 1000) * 1000;
             if (updated?.status !== 'ok' || updated.updatedAt < startedSecond ||
               updated.updatedAt < (account.usage?.updatedAt ?? 0)) throw new Error();

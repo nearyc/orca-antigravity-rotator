@@ -1,13 +1,22 @@
+import { cleanRedactedText, redactSensitiveText, sanitizeSafeUrl } from './redact.mjs';
 import { cleanText } from './switch-history.mjs';
 
 const HOUR_MS = 3_600_000;
+const MINUTE_MS = 60_000;
 const FETCH_TIMEOUT_MS = 8_000;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_FUTURE_SKEW_MS = 2 * HOUR_MS;
+const LOCAL_JUMP_SAMPLE_MAX_AGE_MS = 2 * HOUR_MS;
+const AUX_REDISPATCH_BACKOFF_MS = 60 * MINUTE_MS;
+const CROSS_CHECK_WINDOW_MS = 6 * HOUR_MS;
 const INTEL_EVENTS_LIMIT = 25;
 const LOCAL_JUMPS_LIMIT = 10;
 const REVIEWED_IDS_LIMIT = 120;
 const SUMMARY_MAX_LEN = 280;
 const CODEX_SUMMARY_MAX_LEN = 160;
 const SITE_NOTE_RE = /【本站注】[\s\S]*$/;
+const QUARANTINED_IQ_STATUSES = new Set(['degraded', 'retesting', 'quarantined', 'reviving']);
+const DEFAULT_BAD_TAGS = ['隔离3天', '弱智'];
 
 export const INTEL_STORAGE_KEY = 'rotator-policy-intel-state';
 
@@ -41,30 +50,11 @@ export const INTEL_TTL_DEFAULTS_HOURS = Object.freeze({
 });
 
 export const COOLDOWN_KEYWORD_RE = /last one for a bit|one final push|no more resets|最后一次|短期内最后/i;
-const FUTURE_WINDOW_HINT_RE = /tonight|tomorrow|later today|next \d+\s*(?:h|hr|hrs|hour|hours|d|day|days)|upcoming|scheduled|in \d+\s*(?:h|hr|hrs|hour|hours|min|mins|minute|minutes)|今晚|明晚|明天|稍后|即将|预计|预告|生效|窗口/i;
-const SECRET_LIKE_RE = /\b(?:sk-[a-zA-Z0-9_-]{12,}|ghp_[a-zA-Z0-9]{20,}|Bearer\s+[A-Za-z0-9._-]{16,})\b/gi;
-
-function stripSecrets(text) {
-  return cleanText(text).replace(SECRET_LIKE_RE, '[redacted]');
-}
+// Explicit future reset commitment hints only (removed generic words like "窗口" / "生效").
+const FUTURE_WINDOW_HINT_RE = /tonight|tomorrow|later today|next \d+\s*(?:h|hr|hrs|hour|hours|d|day|days)|upcoming|scheduled|will reset|resetting soon|in \d+\s*(?:h|hr|hrs|hour|hours|min|mins|minute|minutes)|今晚|明晚|明天|稍后|即将重置|预计重置|重置预告|官方重置公告/i;
 
 function truncateText(text, maxLen = SUMMARY_MAX_LEN) {
-  const cleaned = stripSecrets(text);
-  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
-}
-
-function sanitizeHttpUrl(value) {
-  const cleaned = cleanText(value);
-  if (!cleaned) return null;
-  try {
-    const parsed = new URL(cleaned);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    parsed.username = '';
-    parsed.password = '';
-    return parsed.toString();
-  } catch {
-    return null;
-  }
+  return cleanRedactedText(text, maxLen);
 }
 
 export function parseTimestamp(value) {
@@ -122,7 +112,7 @@ function isHighlyOverlapping(a, b) {
 function dedupeTextParts(parts) {
   const kept = [];
   for (const raw of parts) {
-    const text = stripSecrets(raw);
+    const text = cleanRedactedText(raw);
     if (!text) continue;
     let merged = false;
     for (let i = 0; i < kept.length; i++) {
@@ -186,26 +176,69 @@ function isApiKeyAccount(account) {
   );
 }
 
+function isQuarantinedJumpAccount(account) {
+  const tags = Array.isArray(account?.tags) ? account.tags : [];
+  if (tags.some((t) => DEFAULT_BAD_TAGS.includes(t))) return true;
+  const iqStatus = cleanText(account?.iq?.status ?? account?.iqState?.status ?? '').toLowerCase();
+  return QUARANTINED_IQ_STATUSES.has(iqStatus);
+}
+
 function isWithinHours(at, now, hours) {
   if (!Number.isFinite(at)) return false;
   const ageMs = now - at;
-  return ageMs >= -48 * HOUR_MS && ageMs <= hours * HOUR_MS;
+  return ageMs >= -MAX_FUTURE_SKEW_MS && ageMs <= hours * HOUR_MS;
+}
+
+function readResetCreditCount(account) {
+  const count = account?.resetCredits?.availableCount;
+  return Number.isFinite(count) && count >= 0 ? Math.round(count) : null;
 }
 
 /**
  * Deterministic 4-level classification for a normalized reset-intel event.
  * L0: official cooldown / wrap-up ("last one for a bit", etc.)
- * L3: high-confidence sprint window (future-hint reset, geminireset promise, local_jump)
+ * L3: high-confidence sprint window (explicit future reset promise, multi-source cross-check, local_jump)
  * L2: soft sprint / speculative cue needing aux review (codex note / pending_reset)
- * L1: historical / informational record
+ * L1: historical / expired / far-future / informational record
  */
 export function classifyIntelEvent(event, context = {}) {
   const now = Number.isFinite(context.now) ? context.now : Date.now();
   const newerResetAt = Number.isFinite(context.newerResetAt) ? context.newerResetAt : null;
   const hasLaterCooldown = Boolean(context.hasLaterCooldown);
 
-  const at = parseTimestamp(event?.at);
+  const publishedAt = parseTimestamp(event?.publishedAt ?? event?.at);
+  const effectiveAt = parseTimestamp(event?.effectiveAt);
   const windowEndAt = parseTimestamp(event?.windowEndAt);
+
+  // Far-future publishedAt (> now + 2h) cannot take effect prematurely.
+  if (Number.isFinite(publishedAt) && publishedAt > now + MAX_FUTURE_SKEW_MS) {
+    return {
+      level: 'L1',
+      mode: 'none',
+      confidence: 50,
+      ttlHours: 0,
+      needsAuxReview: false,
+      judgedBy: 'rule',
+      expiresAt: null,
+      reason: '发布时间超出当前 +2h，视为异常远期记录不得提前生效',
+    };
+  }
+
+  // Expired windowEndAt MUST stay expired (never fall back to a fresh ttlHours).
+  if (Number.isFinite(windowEndAt) && windowEndAt <= now) {
+    return {
+      level: 'L1',
+      mode: 'none',
+      confidence: 50,
+      ttlHours: 0,
+      needsAuxReview: false,
+      judgedBy: 'rule',
+      expiresAt: null,
+      reason: '窗口截止时间已过期，归为历史记录',
+    };
+  }
+
+  const at = Number.isFinite(publishedAt) ? publishedAt : null;
   const hasFutureWindowEnd = Number.isFinite(windowEndAt) && windowEndAt > now;
   const text = [event?.title, event?.note, event?.quote, event?.summary, event?.rawText]
     .filter((part) => typeof part === 'string' && part.trim())
@@ -214,8 +247,12 @@ export function classifyIntelEvent(event, context = {}) {
   const source = cleanText(event?.source).toLowerCase();
 
   const hasCooldownKeyword = COOLDOWN_KEYWORD_RE.test(text);
-  const hasFutureHint = FUTURE_WINDOW_HINT_RE.test(text) || hasFutureWindowEnd;
+  const hasExplicitFutureHint = FUTURE_WINDOW_HINT_RE.test(text) || hasFutureWindowEnd;
+  const isCrossChecked = event?.crossChecked === true;
   const coveredByNewerReset = Number.isFinite(newerResetAt) && Number.isFinite(at) && newerResetAt > at;
+  const baseStart = Number.isFinite(effectiveAt) && effectiveAt <= now + MAX_FUTURE_SKEW_MS
+    ? effectiveAt
+    : at;
 
   if (kind === 'local_jump' && isWithinHours(at, now, 12)) {
     const ttlHours = 12;
@@ -231,7 +268,6 @@ export function classifyIntelEvent(event, context = {}) {
     };
   }
 
-  // Cooldown / wrap-up phrases suppress sprint once effective (no active future deadline).
   if (hasCooldownKeyword && isWithinHours(at, now, 36) && !hasFutureWindowEnd) {
     const ttlHours = 24;
     return {
@@ -246,11 +282,10 @@ export function classifyIntelEvent(event, context = {}) {
     };
   }
 
-  // Recent reset with future-effective hint (and no later cooldown), or geminireset promise within 48h.
   if (
     kind === 'reset' &&
     isWithinHours(at, now, 36) &&
-    hasFutureHint &&
+    (hasExplicitFutureHint || isCrossChecked) &&
     !hasLaterCooldown &&
     (!hasCooldownKeyword || hasFutureWindowEnd)
   ) {
@@ -262,8 +297,10 @@ export function classifyIntelEvent(event, context = {}) {
       ttlHours,
       needsAuxReview: false,
       judgedBy: 'rule',
-      expiresAt: hasFutureWindowEnd ? windowEndAt : at + ttlHours * HOUR_MS,
-      reason: '近期 reset 含未来生效窗口提示且无后续收口',
+      expiresAt: hasFutureWindowEnd ? windowEndAt : (baseStart ?? at) + ttlHours * HOUR_MS,
+      reason: isCrossChecked
+        ? '多源交叉印证的近期重置公告'
+        : '近期官方重置公告含明确未来承诺或截止时间且无后续收口',
     };
   }
 
@@ -282,12 +319,11 @@ export function classifyIntelEvent(event, context = {}) {
       ttlHours,
       needsAuxReview: false,
       judgedBy: 'rule',
-      expiresAt: hasFutureWindowEnd ? windowEndAt : at + ttlHours * HOUR_MS,
+      expiresAt: hasFutureWindowEnd ? windowEndAt : (baseStart ?? at) + ttlHours * HOUR_MS,
       reason: 'geminireset 48h 内未兑现重置承诺',
     };
   }
 
-  // Speculative cues from codex-reset-cn warrant aux semantic review before scaling up aggressively.
   if (source === 'codex-reset-cn' && kind === 'note' && isWithinHours(at, now, 12) && !coveredByNewerReset) {
     const ttlHours = 8;
     return {
@@ -297,7 +333,7 @@ export function classifyIntelEvent(event, context = {}) {
       ttlHours,
       needsAuxReview: true,
       judgedBy: 'rule',
-      expiresAt: hasFutureWindowEnd ? windowEndAt : at + ttlHours * HOUR_MS,
+      expiresAt: hasFutureWindowEnd ? windowEndAt : (baseStart ?? at) + ttlHours * HOUR_MS,
       reason: 'codex-reset-cn 12h 内试探性动态，建议辅会话复核',
     };
   }
@@ -311,7 +347,7 @@ export function classifyIntelEvent(event, context = {}) {
       ttlHours,
       needsAuxReview: true,
       judgedBy: 'rule',
-      expiresAt: hasFutureWindowEnd ? windowEndAt : at + ttlHours * HOUR_MS,
+      expiresAt: hasFutureWindowEnd ? windowEndAt : (baseStart ?? at) + ttlHours * HOUR_MS,
       reason: 'codex-reset-cn 6h 内待生效预告，建议辅会话复核',
     };
   }
@@ -328,14 +364,18 @@ export function classifyIntelEvent(event, context = {}) {
   };
 }
 
-export function parseCodexResetRecords(payload) {
+export function parseCodexResetRecords(payload, { strict = false } = {}) {
   const rows = Array.isArray(payload)
     ? payload
     : Array.isArray(payload?.records)
       ? payload.records
       : Array.isArray(payload?.data)
         ? payload.data
-        : [];
+        : null;
+  if (!rows) {
+    if (strict) throw new Error('codex-reset-cn 返回数据结构异常');
+    return [];
+  }
   const events = [];
   for (const row of rows) {
     if (!row || typeof row !== 'object') continue;
@@ -344,21 +384,24 @@ export function parseCodexResetRecords(payload) {
       ? row.posts.map((p) => stripSiteNote(p?.textZh || p?.text || '')).filter(Boolean)
       : [];
     const rowNote = cleanText(row.note || '');
-    const at = parseTimestamp(row.createdAt ?? row.date ?? row.timestamp ?? row.iso);
-    const id = cleanText(String(row.id ?? '')) || `${kind}:${at ?? 'na'}:${cleanText(row.title).slice(0, 24)}`;
+    const publishedAt = parseTimestamp(row.publishedAt ?? row.createdAt ?? row.date ?? row.timestamp ?? row.iso);
+    const effectiveAt = parseTimestamp(row.effectiveAt);
+    const windowEndAt = parseTimestamp(row.windowEndAt ?? row.expiresAt);
+    const id = cleanText(String(row.id ?? '')) || `${kind}:${publishedAt ?? 'na'}:${cleanText(row.title).slice(0, 24)}`;
     const title = truncateText(stripSiteNote(row.title) || postTexts[0] || `Codex ${kind}`, 120);
     const dedupedParts = dedupeTextParts([rowNote, ...postTexts]);
     const note = truncateText(dedupedParts.join(' · '), CODEX_SUMMARY_MAX_LEN);
     const summary = truncateText(note || title, CODEX_SUMMARY_MAX_LEN);
-    const url = sanitizeHttpUrl(row.url);
-    const windowEndAt = parseTimestamp(row.windowEndAt ?? row.effectiveAt ?? row.expiresAt);
+    const url = sanitizeSafeUrl(row.url);
     events.push({
       eventId: `codex-reset-cn:${id}`,
       id: String(id),
       source: 'codex-reset-cn',
       provider: 'codex',
       kind,
-      at,
+      at: publishedAt,
+      publishedAt,
+      effectiveAt,
       windowEndAt,
       title,
       note,
@@ -370,35 +413,42 @@ export function parseCodexResetRecords(payload) {
   return events;
 }
 
-export function parseGeminiResetEvents(payload) {
+export function parseGeminiResetEvents(payload, { strict = false } = {}) {
   const rows = Array.isArray(payload)
     ? payload
     : Array.isArray(payload?.events)
       ? payload.events
       : Array.isArray(payload?.data)
         ? payload.data
-        : [];
+        : null;
+  if (!rows) {
+    if (strict) throw new Error('geminireset 返回数据结构异常');
+    return [];
+  }
   const events = [];
   for (const row of rows) {
     if (!row || typeof row !== 'object') continue;
     const kind = cleanText(row.kind || row.type || 'reset').toLowerCase();
-    const at = parseTimestamp(row.iso ?? row.announced_at ?? row.date ?? row.createdAt ?? row.timestamp);
+    const publishedAt = parseTimestamp(row.publishedAt ?? row.iso ?? row.announced_at ?? row.date ?? row.createdAt ?? row.timestamp);
+    const effectiveAt = parseTimestamp(row.effectiveAt);
+    const windowEndAt = parseTimestamp(row.windowEndAt ?? row.usable_until ?? row.expiresAt);
     const rawAuthor = typeof row.source === 'object' && row.source ? row.source.author : row.author;
     const rawUrl = typeof row.source === 'object' && row.source ? row.source.url : (row.source ?? row.url);
     const rawBody = row.quote ?? row.text ?? '';
     const title = truncateText(row.title || rawBody || `Gemini ${kind}`, 120);
     const quoteParts = [row.scope, rawAuthor, rawBody].map((v) => cleanText(v)).filter(Boolean);
     const quote = truncateText(quoteParts.join(' · '), SUMMARY_MAX_LEN);
-    const url = sanitizeHttpUrl(rawUrl);
-    const rawId = cleanText(String(row.id ?? '')) || `${kind}:${at ?? 'na'}:${title.slice(0, 24)}`;
-    const windowEndAt = parseTimestamp(row.windowEndAt ?? row.usable_until ?? row.effectiveAt ?? row.expiresAt);
+    const url = sanitizeSafeUrl(rawUrl);
+    const rawId = cleanText(String(row.id ?? '')) || `${kind}:${publishedAt ?? 'na'}:${title.slice(0, 24)}`;
     events.push({
       eventId: `geminireset:${rawId}`,
       id: rawId,
       source: 'geminireset',
       provider: 'antigravity',
       kind,
-      at,
+      at: publishedAt,
+      publishedAt,
+      effectiveAt,
       windowEndAt,
       title,
       quote,
@@ -411,9 +461,14 @@ export function parseGeminiResetEvents(payload) {
   return events;
 }
 
-export function parseSiResetSummary(payload) {
-  if (!payload || typeof payload !== 'object') return { events: [], averages: {} };
-  const providers = payload.providers && typeof payload.providers === 'object' ? payload.providers : {};
+export function parseSiResetSummary(payload, { strict = false } = {}) {
+  const validObj = payload && typeof payload === 'object' && !Array.isArray(payload)
+    && payload.providers && typeof payload.providers === 'object' && !Array.isArray(payload.providers);
+  if (!validObj) {
+    if (strict) throw new Error('si-reset 返回数据结构异常');
+    return { events: [], averages: {} };
+  }
+  const providers = payload.providers;
   const mapping = [
     ['codex', providers.codex],
     ['antigravity', providers.gemini ?? providers.antigravity],
@@ -425,106 +480,109 @@ export function parseSiResetSummary(payload) {
     if (Number.isFinite(Number(info.avgIntervalDays)) && Number(info.avgIntervalDays) > 0) {
       averages[provider] = Math.round(Number(info.avgIntervalDays) * 10) / 10;
     }
-    const at = parseTimestamp(info.lastResetAt);
+    const publishedAt = parseTimestamp(info.lastResetAt);
     const resetType = cleanText(info.lastResetType || 'reset').toLowerCase();
     const kind = 'reset';
     const note = truncateText(info.lastResetNote || '', SUMMARY_MAX_LEN);
-    const url = sanitizeHttpUrl(info.lastResetUrl);
-    if (at !== null || note || url) {
+    const url = sanitizeSafeUrl(info.lastResetUrl);
+    if (publishedAt !== null || note || url) {
       const label = provider === 'codex' ? 'Codex' : 'Gemini';
       const avgNote = averages[provider] ? `（平均间隔 ${averages[provider]} 天）` : '';
       events.push({
-        eventId: `si-reset:${provider}:${at ?? resetType}`,
-        id: `${provider}:${at ?? resetType}`,
+        eventId: `si-reset:${provider}:${publishedAt ?? resetType}`,
+        id: `${provider}:${publishedAt ?? resetType}`,
         source: 'si-reset',
         provider,
         kind,
         resetType,
-        at,
+        at: publishedAt,
+        publishedAt,
+        effectiveAt: null,
         windowEndAt: null,
-        title: `${label} 交叉印证：${resetType || 'reset'}${avgNote}`,
+        title: `${label} 汇总记录：${resetType || 'reset'}${avgNote}`,
         note,
         summary: note || `${label} 最近重置记录${avgNote}`,
         url,
         avgIntervalDays: averages[provider] ?? null,
-        crossChecked: true,
+        // Single si-reset entry MUST NOT self-mark crossChecked; multi-source merge computes it.
+        crossChecked: false,
       });
     }
   }
   return { events, averages };
 }
 
-function mergeAndClassifyEvents(rawEvents, { now, activeReports = {}, previousEvents = [] }) {
-  // Keep URL index from primary sources to mark cross-checking from si-reset.
+function mergeAndClassifyEvents(rawEvents, { now }) {
+  const validRaw = rawEvents.filter((ev) => ev && typeof ev === 'object');
   const primaryUrls = new Set();
-  const siUrls = new Set();
-  for (const ev of rawEvents) {
-    if (!ev?.url) continue;
-    if (ev.source === 'si-reset') siUrls.add(ev.url);
-    else primaryUrls.add(ev.url);
+  for (const ev of validRaw) {
+    if (ev.url && ev.source && ev.source !== 'si-reset') {
+      primaryUrls.add(`${ev.provider}:${ev.url}`);
+    }
   }
 
+  // Compute crossChecked strictly across >= 2 distinct sources matching same provider URL or ±6h window.
+  const isCrossCheckedEvent = (candidate) => {
+    const matchedSources = new Set();
+    if (candidate.source) matchedSources.add(candidate.source);
+    for (const other of validRaw) {
+      if (other === candidate || other.provider !== candidate.provider || !other.source) continue;
+      if (other.source === candidate.source) continue;
+      const sameUrl = Boolean(candidate.url && other.url && candidate.url === other.url);
+      const candAt = parseTimestamp(candidate.publishedAt ?? candidate.at);
+      const otherAt = parseTimestamp(other.publishedAt ?? other.at);
+      const nearTime = Number.isFinite(candAt) && Number.isFinite(otherAt)
+        && Math.abs(candAt - otherAt) <= CROSS_CHECK_WINDOW_MS;
+      if (sameUrl || nearTime) matchedSources.add(other.source);
+    }
+    return matchedSources.size >= 2;
+  };
+
   const deduped = new Map();
-  for (const ev of rawEvents) {
-    if (!ev || typeof ev !== 'object') continue;
-    // Skip duplicate si-reset summary rows when primary source carries the same URL.
-    if (ev.source === 'si-reset' && ev.url && primaryUrls.has(ev.url)) continue;
+  for (const ev of validRaw) {
+    // Drop duplicate si-reset summary row when a primary source already has the same URL.
+    if (ev.source === 'si-reset' && ev.url && primaryUrls.has(`${ev.provider}:${ev.url}`)) continue;
     const key = ev.eventId || `${ev.source}:${ev.provider}:${ev.kind}:${ev.at ?? 0}:${ev.title}`;
     const prev = deduped.get(key);
-    const crossChecked = Boolean(ev.crossChecked || (ev.url && siUrls.has(ev.url)));
+    const crossChecked = isCrossCheckedEvent(ev);
     if (!prev || (ev.summary?.length || 0) > (prev.summary?.length || 0)) {
-      deduped.set(key, { ...ev, crossChecked });
+      deduped.set(key, {
+        ...ev,
+        url: sanitizeSafeUrl(ev.url),
+        title: cleanRedactedText(ev.title, 120),
+        note: cleanRedactedText(ev.note, ev.source === 'codex-reset-cn' ? CODEX_SUMMARY_MAX_LEN : SUMMARY_MAX_LEN),
+        summary: cleanRedactedText(ev.summary, ev.source === 'codex-reset-cn' ? CODEX_SUMMARY_MAX_LEN : SUMMARY_MAX_LEN),
+        crossChecked,
+      });
     }
   }
 
   const list = [...deduped.values()];
 
-  // Precompute per-provider latest reset timestamp and cooldown timestamps for override suppression.
   const resetsByProvider = { codex: [], antigravity: [] };
   const cooldownsByProvider = { codex: [], antigravity: [] };
   for (const ev of list) {
-    if (!Number.isFinite(ev.at)) continue;
+    const pubAt = parseTimestamp(ev.publishedAt ?? ev.at);
+    if (!Number.isFinite(pubAt) || pubAt > now + MAX_FUTURE_SKEW_MS) continue;
     const bucket = ev.provider === 'antigravity' ? 'antigravity' : 'codex';
-    if (ev.kind === 'reset') resetsByProvider[bucket].push(ev.at);
+    if (ev.kind === 'reset') resetsByProvider[bucket].push(pubAt);
     const combinedText = [ev.title, ev.note, ev.quote, ev.summary].filter(Boolean).join(' ');
-    if (COOLDOWN_KEYWORD_RE.test(combinedText) && isWithinHours(ev.at, now, 36)) {
-      cooldownsByProvider[bucket].push(ev.at);
+    if (COOLDOWN_KEYWORD_RE.test(combinedText) && isWithinHours(pubAt, now, 36)) {
+      cooldownsByProvider[bucket].push(pubAt);
     }
   }
 
-  const prevAuxById = new Map();
-  for (const old of previousEvents) {
-    if (old?.eventId && old.judgedBy === 'aux') prevAuxById.set(old.eventId, old);
-  }
-  const activeAuxById = new Map();
-  for (const report of Object.values(activeReports)) {
-    if (report?.eventId && report.judgedBy === 'aux') activeAuxById.set(report.eventId, report);
-  }
-
+  // Raw events are strictly immutable; NEVER inject aux overrides into events[].
   const classified = list.map((ev) => {
     const providerKey = ev.provider === 'antigravity' ? 'antigravity' : 'codex';
+    const pubAt = parseTimestamp(ev.publishedAt ?? ev.at);
     const newerResetAt = resetsByProvider[providerKey].reduce(
-      (max, ts) => (Number.isFinite(ev.at) && ts > ev.at && ts > max ? ts : max),
+      (max, ts) => (Number.isFinite(pubAt) && ts > pubAt && ts > max ? ts : max),
       null,
     );
     const hasLaterCooldown = cooldownsByProvider[providerKey].some(
-      (ts) => Number.isFinite(ev.at) && ts >= ev.at && ts !== ev.at,
+      (ts) => Number.isFinite(pubAt) && ts >= pubAt && ts !== pubAt,
     );
-
-    const auxOverride = activeAuxById.get(ev.eventId) ?? prevAuxById.get(ev.eventId) ?? null;
-    if (auxOverride && (!Number.isFinite(auxOverride.expiresAt) || auxOverride.expiresAt > now)) {
-      return {
-        ...ev,
-        level: auxOverride.level,
-        mode: auxOverride.mode,
-        confidence: auxOverride.confidence,
-        ttlHours: auxOverride.ttlHours ?? INTEL_TTL_DEFAULTS_HOURS[auxOverride.level] ?? 0,
-        expiresAt: auxOverride.expiresAt ?? null,
-        needsAuxReview: false,
-        judgedBy: 'aux',
-        reason: auxOverride.summary || '辅会话研判结果',
-      };
-    }
 
     const cls = classifyIntelEvent(ev, { now, newerResetAt, hasLaterCooldown });
     return {
@@ -544,7 +602,57 @@ function mergeAndClassifyEvents(rawEvents, { now, activeReports = {}, previousEv
   return classified.slice(0, INTEL_EVENTS_LIMIT);
 }
 
-async function fetchJsonWithTimeout(url, fetchFn, timeoutMs = FETCH_TIMEOUT_MS) {
+async function readResponseJsonLimited(res, maxBytes = MAX_RESPONSE_BYTES) {
+  const clHeader = res?.headers?.get?.('content-length');
+  if (clHeader !== null && clHeader !== undefined && clHeader !== '') {
+    const cl = Number(clHeader);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      throw new Error('响应体超过 2MB 上限');
+    }
+  }
+
+  if (res?.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const buf = Buffer.from(value);
+        total += buf.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch { /* ignore */ }
+          throw new Error('响应体超过 2MB 上限');
+        }
+        chunks.push(buf);
+      }
+    } finally {
+      try { reader.releaseLock?.(); } catch { /* ignore */ }
+    }
+    const text = Buffer.concat(chunks).toString('utf8');
+    return JSON.parse(text);
+  }
+
+  if (typeof res?.text === 'function') {
+    const text = await res.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error('响应体超过 2MB 上限');
+    }
+    return JSON.parse(text);
+  }
+
+  const parsed = await res.json();
+  if (parsed !== undefined) {
+    const approxBytes = Buffer.byteLength(JSON.stringify(parsed), 'utf8');
+    if (approxBytes > maxBytes) {
+      throw new Error('响应体超过 2MB 上限');
+    }
+  }
+  return parsed;
+}
+
+async function fetchJsonWithTimeout(url, fetchFn, timeoutMs = FETCH_TIMEOUT_MS, maxBytes = MAX_RESPONSE_BYTES) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -559,7 +667,7 @@ async function fetchJsonWithTimeout(url, fetchFn, timeoutMs = FETCH_TIMEOUT_MS) 
     if (!res?.ok) {
       throw new Error(`HTTP ${res?.status ?? 'ERR'}`);
     }
-    return await res.json();
+    return await readResponseJsonLimited(res, maxBytes);
   } finally {
     clearTimeout(timer);
   }
@@ -572,6 +680,7 @@ export function createResetIntel({
   onLog = () => {},
   onChanged = () => {},
   timeoutMs = FETCH_TIMEOUT_MS,
+  maxResponseBytes = MAX_RESPONSE_BYTES,
 } = {}) {
   let loaded = false;
   let fetching = false;
@@ -579,9 +688,10 @@ export function createResetIntel({
   let events = [];
   let localJumps = [];
   let activeReports = { codex: null, antigravity: null };
+  let clearedAt = { codex: null, antigravity: null };
   let lastSeenAccounts = { codex: {}, antigravity: {} };
   let reviewedEventIds = [];
-  let dispatchedAuxEventIds = [];
+  let dispatchedAuxEvents = {}; // { [eventId]: dispatchedAtMs }
   let averages = {};
   let sources = INTEL_SOURCES.map((s) => ({
     id: s.id,
@@ -594,15 +704,26 @@ export function createResetIntel({
     count: 0,
   }));
 
+  function pruneDispatchedMap() {
+    const entries = Object.entries(dispatchedAuxEvents)
+      .filter(([id, ts]) => Boolean(id) && Number.isFinite(ts))
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, REVIEWED_IDS_LIMIT);
+    dispatchedAuxEvents = Object.fromEntries(entries);
+  }
+
   function persist() {
+    pruneDispatchedMap();
     const payload = {
       lastFetchedAt,
       events: events.slice(0, INTEL_EVENTS_LIMIT),
       localJumps: localJumps.slice(0, LOCAL_JUMPS_LIMIT),
       activeReports,
+      clearedAt,
       lastSeenAccounts,
       reviewedEventIds: reviewedEventIds.slice(-REVIEWED_IDS_LIMIT),
-      dispatchedAuxEventIds: dispatchedAuxEventIds.slice(-REVIEWED_IDS_LIMIT),
+      dispatchedAuxEvents,
+      dispatchedAuxEventIds: Object.keys(dispatchedAuxEvents).slice(-REVIEWED_IDS_LIMIT),
       averages,
       sources,
     };
@@ -614,12 +735,25 @@ export function createResetIntel({
   function hydrate(saved) {
     if (!saved || typeof saved !== 'object') return;
     if (Number.isFinite(saved.lastFetchedAt)) lastFetchedAt = saved.lastFetchedAt;
-    if (Array.isArray(saved.events)) events = saved.events.slice(0, INTEL_EVENTS_LIMIT);
+    if (Array.isArray(saved.events)) {
+      // Drop any legacy aux-mutated judgedBy markers so raw baseline remains untainted.
+      events = saved.events.slice(0, INTEL_EVENTS_LIMIT).map((ev) => (
+        ev && typeof ev === 'object' && ev.judgedBy === 'aux'
+          ? { ...ev, judgedBy: 'rule', needsAuxReview: false }
+          : ev
+      ));
+    }
     if (Array.isArray(saved.localJumps)) localJumps = saved.localJumps.slice(0, LOCAL_JUMPS_LIMIT);
     if (saved.activeReports && typeof saved.activeReports === 'object') {
       activeReports = {
         codex: saved.activeReports.codex && typeof saved.activeReports.codex === 'object' ? saved.activeReports.codex : null,
         antigravity: saved.activeReports.antigravity && typeof saved.activeReports.antigravity === 'object' ? saved.activeReports.antigravity : null,
+      };
+    }
+    if (saved.clearedAt && typeof saved.clearedAt === 'object') {
+      clearedAt = {
+        codex: Number.isFinite(saved.clearedAt.codex) ? saved.clearedAt.codex : null,
+        antigravity: Number.isFinite(saved.clearedAt.antigravity) ? saved.clearedAt.antigravity : null,
       };
     }
     if (saved.lastSeenAccounts && typeof saved.lastSeenAccounts === 'object') {
@@ -631,8 +765,18 @@ export function createResetIntel({
     if (Array.isArray(saved.reviewedEventIds)) {
       reviewedEventIds = saved.reviewedEventIds.filter((x) => typeof x === 'string' && x).slice(-REVIEWED_IDS_LIMIT);
     }
-    if (Array.isArray(saved.dispatchedAuxEventIds)) {
-      dispatchedAuxEventIds = saved.dispatchedAuxEventIds.filter((x) => typeof x === 'string' && x).slice(-REVIEWED_IDS_LIMIT);
+    if (saved.dispatchedAuxEvents && typeof saved.dispatchedAuxEvents === 'object' && !Array.isArray(saved.dispatchedAuxEvents)) {
+      dispatchedAuxEvents = {};
+      for (const [id, ts] of Object.entries(saved.dispatchedAuxEvents)) {
+        if (typeof id === 'string' && id && Number.isFinite(ts)) dispatchedAuxEvents[id] = ts;
+      }
+      pruneDispatchedMap();
+    } else if (Array.isArray(saved.dispatchedAuxEventIds)) {
+      const fallbackAt = Number.isFinite(saved.lastFetchedAt) ? saved.lastFetchedAt : now();
+      dispatchedAuxEvents = {};
+      for (const id of saved.dispatchedAuxEventIds.slice(-REVIEWED_IDS_LIMIT)) {
+        if (typeof id === 'string' && id) dispatchedAuxEvents[id] = fallbackAt;
+      }
     }
     if (saved.averages && typeof saved.averages === 'object') {
       averages = { ...saved.averages };
@@ -681,30 +825,34 @@ export function createResetIntel({
 
     try {
       await Promise.all(INTEL_SOURCES.map(async (meta) => {
+        const fetchAndParse = async (targetUrl) => {
+          const payload = await fetchJsonWithTimeout(targetUrl, fetchFn, timeoutMs, maxResponseBytes);
+          if (meta.id === 'codex-reset-cn') {
+            return { parsedEvents: parseCodexResetRecords(payload, { strict: true }), nextAverages: null };
+          }
+          if (meta.id === 'geminireset') {
+            return { parsedEvents: parseGeminiResetEvents(payload, { strict: true }), nextAverages: null };
+          }
+          const summary = parseSiResetSummary(payload, { strict: true });
+          return { parsedEvents: summary.events, nextAverages: summary.averages };
+        };
+
         try {
-          let payload;
+          let outcome;
           try {
-            payload = await fetchJsonWithTimeout(meta.url, fetchFn, timeoutMs);
+            outcome = await fetchAndParse(meta.url);
           } catch (primaryErr) {
             if (!meta.fallbackUrl) throw primaryErr;
             try {
-              payload = await fetchJsonWithTimeout(meta.fallbackUrl, fetchFn, timeoutMs);
+              outcome = await fetchAndParse(meta.fallbackUrl);
             } catch {
               throw primaryErr;
             }
           }
-          let parsedEvents = [];
-          if (meta.id === 'codex-reset-cn') {
-            parsedEvents = parseCodexResetRecords(payload);
-          } else if (meta.id === 'geminireset') {
-            parsedEvents = parseGeminiResetEvents(payload);
-          } else if (meta.id === 'si-reset') {
-            const summary = parseSiResetSummary(payload);
-            parsedEvents = summary.events;
-            averages = { ...averages, ...summary.averages };
-          }
+          const { parsedEvents, nextAverages } = outcome;
+          if (nextAverages) averages = { ...averages, ...nextAverages };
           collected.push(...parsedEvents);
-          okCount++;
+          okCount += 1;
           nextSources.push({
             ...meta,
             ok: true,
@@ -713,19 +861,22 @@ export function createResetIntel({
             count: parsedEvents.length,
           });
         } catch (err) {
-          const msg = stripSecrets(err?.name === 'AbortError' ? '请求超时（8s）' : (err?.message || '拉取失败'));
+          const msg = cleanRedactedText(
+            err?.name === 'AbortError' ? '请求超时（8s）' : (err?.message || '拉取失败'),
+            160,
+          );
+          const prevCount = events.filter((ev) => ev?.source === meta.id).length;
           errors.push(`${meta.label}: ${msg}`);
           nextSources.push({
             ...meta,
             ok: false,
             lastFetchedAt: at,
             error: msg,
-            count: 0,
+            count: prevCount,
           });
         }
       }));
 
-      // Preserve deterministic source ordering.
       const nextById = new Map(nextSources.map((s) => [s.id, s]));
       sources = INTEL_SOURCES.map((meta) => nextById.get(meta.id) ?? meta);
       lastFetchedAt = at;
@@ -736,11 +887,7 @@ export function createResetIntel({
         const retained = failedSourceIds.size
           ? events.filter((ev) => failedSourceIds.has(ev?.source))
           : [];
-        events = mergeAndClassifyEvents([...collected, ...retained], {
-          now: at,
-          activeReports,
-          previousEvents: events,
-        });
+        events = mergeAndClassifyEvents([...collected, ...retained], { now: at });
       }
       await persist();
       if (errors.length) onLog(`重置情报部分源拉取失败：${errors.join('；')}`);
@@ -753,27 +900,45 @@ export function createResetIntel({
   }
 
   /**
-   * Detect unexpected mid-cycle pool jumps: >= 2 non-API-key accounts jumping >= +25 pp
-   * to >= 95% while original resetsAt is still > 2h in the future.
+   * Detect unexpected mid-cycle pool jumps: >= 2 eligible in-pool non-API-key accounts
+   * jumping >= +25 pp to >= 95% vs a fresh consecutive sample (<= 2h old) while original
+   * resetsAt is still > 2h in the future, excluding known reset-credit redemptions.
    */
-  function detectLocalPoolJump(provider, accounts, at = now()) {
+  function detectLocalPoolJump(provider, accounts, at = now(), opts = {}) {
     const p = normalizeProvider(provider);
     if (!p || !Array.isArray(accounts)) return null;
     const prevMap = lastSeenAccounts[p] && typeof lastSeenAccounts[p] === 'object' ? lastSeenAccounts[p] : {};
-    const nextMap = { ...prevMap };
+    const nextMap = {};
     const jumped = [];
+    const managedMode = Boolean(opts.managedMode || opts.requireInApiPool);
 
     for (const acc of accounts) {
       if (!acc || typeof acc !== 'object' || !acc.id) continue;
+      if (acc.skipped === true || acc.excluded === true) continue;
       if (isApiKeyAccount(acc)) continue;
+      if (isQuarantinedJumpAccount(acc)) continue;
+      if (managedMode && acc.inApiPool === false) continue;
       const weekly = acc.weekly;
       const rem = weekly?.remaining;
       const resetsAt = parseTimestamp(weekly?.resetsAt);
       if (weekly?.valid === false || !Number.isFinite(rem)) continue;
 
+      const curCredits = readResetCreditCount(acc);
       const prev = prevMap[acc.id];
-      if (
+      const prevIsFresh = Boolean(
         prev &&
+        Number.isFinite(prev.seenAt) &&
+        (at - prev.seenAt) >= 0 &&
+        (at - prev.seenAt) <= LOCAL_JUMP_SAMPLE_MAX_AGE_MS,
+      );
+      const creditRedeemed = Boolean(
+        acc.resetCreditRedeemed === true ||
+        (prev && Number.isFinite(prev.resetCreditsAvailable) && Number.isFinite(curCredits) && curCredits < prev.resetCreditsAvailable),
+      );
+
+      if (
+        prevIsFresh &&
+        !creditRedeemed &&
         Number.isFinite(prev.weeklyRemaining) &&
         Number.isFinite(prev.weeklyResetsAt) &&
         (prev.weeklyResetsAt - at) > 2 * HOUR_MS
@@ -781,20 +946,23 @@ export function createResetIntel({
         const delta = Math.round((rem - prev.weeklyRemaining) * 10) / 10;
         if (delta >= 25 && rem >= 95) {
           jumped.push({
-            id: cleanText(String(acc.id)).slice(0, 64),
+            id: cleanRedactedText(String(acc.id), 64),
             from: Math.round(prev.weeklyRemaining),
             to: Math.round(rem),
             delta: Math.round(delta),
           });
         }
       }
+
       nextMap[acc.id] = {
         weeklyRemaining: rem,
         weeklyResetsAt: resetsAt,
+        resetCreditsAvailable: curCredits,
         seenAt: at,
       };
     }
 
+    // Prune departed / ineligible accounts by replacing lastSeenAccounts[p] wholesale.
     lastSeenAccounts[p] = nextMap;
     if (jumped.length < 2) {
       void persist();
@@ -812,6 +980,8 @@ export function createResetIntel({
       confidence: 100,
       judgedBy: 'local_jump',
       at,
+      publishedAt: at,
+      effectiveAt: at,
       ttlHours: 12,
       expiresAt: at + 12 * HOUR_MS,
       needsAuxReview: false,
@@ -828,30 +998,122 @@ export function createResetIntel({
     return record;
   }
 
+  function latestPlatformBaselineAt(provider, at) {
+    let latest = null;
+    for (const jump of localJumps) {
+      if (jump?.provider !== provider) continue;
+      if (Number.isFinite(jump.expiresAt) && jump.expiresAt <= at) continue;
+      const jt = parseTimestamp(jump.publishedAt ?? jump.at);
+      if (Number.isFinite(jt) && jt <= at + MAX_FUTURE_SKEW_MS && (latest === null || jt > latest)) {
+        latest = jt;
+      }
+    }
+    for (const ev of events) {
+      if (ev?.provider !== provider) continue;
+      const et = parseTimestamp(ev.publishedAt ?? ev.at);
+      if (Number.isFinite(et) && et <= at + MAX_FUTURE_SKEW_MS && (latest === null || et > latest)) {
+        latest = et;
+      }
+    }
+    return latest;
+  }
+
   async function reportIntel(input = {}) {
     await ready;
     const at = now();
-    const provider = normalizeProvider(input.provider);
-    if (!provider) return { success: false, reason: 'provider 必须为 codex 或 antigravity' };
-    const level = normalizeLevel(input.level);
-    if (!level) return { success: false, reason: 'level 必须为 L0 / L1 / L2 / L3' };
+    pruneExpired(at);
+    const provider = normalizeProvider(input?.provider);
+    if (!provider) return { success: false, accepted: false, applied: false, reason: 'provider 必须为 codex 或 antigravity' };
+    const level = normalizeLevel(input?.level);
+    if (!level) return { success: false, accepted: false, applied: false, reason: 'level 必须为 L0 / L1 / L2 / L3' };
     const mode = input.mode !== undefined ? normalizeMode(input.mode) : defaultModeForLevel(level);
-    if (!mode) return { success: false, reason: 'mode 必须为 sprint / soft_sprint / cooldown / none' };
+    if (!mode) return { success: false, accepted: false, applied: false, reason: 'mode 必须为 sprint / soft_sprint / cooldown / none' };
     const confidence = clampNumber(input.confidence, 0, 100, defaultConfidenceForLevel(level));
     const defaultTtl = INTEL_TTL_DEFAULTS_HOURS[level] ?? 0;
     const ttlHours = input.ttlHours !== undefined ? clampNumber(input.ttlHours, 0, 72, defaultTtl) : defaultTtl;
-    const parsedWindowEnd = parseTimestamp(input.windowEndAt);
+
+    let parsedWindowEnd = null;
+    if (input.windowEndAt !== undefined && input.windowEndAt !== null && input.windowEndAt !== '') {
+      parsedWindowEnd = parseTimestamp(input.windowEndAt);
+      if (!Number.isFinite(parsedWindowEnd)) {
+        return { success: false, accepted: false, applied: false, reason: 'invalid_window_end' };
+      }
+      if (parsedWindowEnd <= at) {
+        onLog(`辅会话研判被拒（窗口已过期）：${provider}`);
+        return { success: false, accepted: false, applied: false, reason: 'expired_window' };
+      }
+    }
+
+    const rawEventId = cleanText(input.eventId);
+    let matchedEvent = null;
+    if (rawEventId) {
+      const anyMatch = events.find((ev) => ev?.eventId === rawEventId) || null;
+      if (anyMatch && anyMatch.provider !== provider) {
+        onLog(`辅会话研判被拒（跨平台 eventId）：${provider} != ${anyMatch.provider}`);
+        return { success: false, accepted: false, applied: false, reason: 'cross_platform_event_id' };
+      }
+      matchedEvent = anyMatch;
+    }
+
+    let explicitBasedOn = null;
+    if (input.basedOnEventAt !== undefined && input.basedOnEventAt !== null && input.basedOnEventAt !== '') {
+      explicitBasedOn = parseTimestamp(input.basedOnEventAt);
+      if (!Number.isFinite(explicitBasedOn)) {
+        return { success: false, accepted: false, applied: false, reason: 'invalid_based_on_event_at' };
+      }
+      if (explicitBasedOn > at + MAX_FUTURE_SKEW_MS) {
+        return { success: false, accepted: false, applied: false, reason: 'future_based_on_event_at' };
+      }
+    }
+
+    const matchedAt = matchedEvent ? parseTimestamp(matchedEvent.publishedAt ?? matchedEvent.at) : null;
+    const evidenceAt = Number.isFinite(explicitBasedOn)
+      ? explicitBasedOn
+      : (Number.isFinite(matchedAt) ? matchedAt : null);
+
+    // Reject late arrivals predating or matching clearAuxReport timestamp.
+    const providerClearedAt = clearedAt[provider];
+    if (Number.isFinite(providerClearedAt)) {
+      if (at <= providerClearedAt || (Number.isFinite(evidenceAt) && evidenceAt <= providerClearedAt)) {
+        onLog(`辅会话研判被拒（晚于清除基线）：${provider}`);
+        return { success: false, accepted: false, applied: false, reason: 'stale_after_clear' };
+      }
+    }
+
+    // Compare against latest raw 3-source event & active local_jump baseline.
+    const latestBaselineAt = latestPlatformBaselineAt(provider, at);
+    if (evidenceAt === null && latestBaselineAt !== null) {
+      onLog(`辅会话研判被拒（缺少依据时间基线）：${provider}`);
+      return { success: false, accepted: false, applied: false, reason: 'missing_evidence_baseline' };
+    }
+    if (Number.isFinite(evidenceAt) && Number.isFinite(latestBaselineAt) && evidenceAt < latestBaselineAt) {
+      onLog(`辅会话研判被拒（旧报覆新）：${provider}`);
+      return { success: false, accepted: false, applied: false, reason: 'superseded_by_newer_evidence' };
+    }
+
+    // Compare against currently active unexpired aux report.
+    const existing = activeReports[provider];
+    if (existing && (!Number.isFinite(existing.expiresAt) || existing.expiresAt > at)) {
+      const existingAt = Number.isFinite(existing.basedOnEventAt)
+        ? existing.basedOnEventAt
+        : (Number.isFinite(existing.reportedAt) ? existing.reportedAt : null);
+      if (evidenceAt === null && Number.isFinite(existing.basedOnEventAt)) {
+        onLog(`辅会话研判被拒（已有基于原帖的裁决，新报缺少依据时间）：${provider}`);
+        return { success: false, accepted: false, applied: false, reason: 'missing_evidence_baseline' };
+      }
+      const incomingAt = Number.isFinite(evidenceAt) ? evidenceAt : at;
+      if (existingAt !== null && incomingAt < existingAt) {
+        onLog(`辅会话研判被拒（晚到旧辅报）：${provider}`);
+        return { success: false, accepted: false, applied: false, reason: 'superseded_by_newer_evidence' };
+      }
+    }
+
     const expiresAt = Number.isFinite(parsedWindowEnd) && parsedWindowEnd > at
       ? parsedWindowEnd
       : (ttlHours > 0 ? at + ttlHours * HOUR_MS : at);
     const summary = truncateText(input.summary || `${level} 研判（${mode}）`, SUMMARY_MAX_LEN);
-    const sourceUrl = sanitizeHttpUrl(input.sourceUrl);
-    const eventId = cleanText(input.eventId) || `aux:${provider}:${at}`;
-    const matchedEvent = events.find((ev) => ev?.eventId === eventId) || null;
-    const explicitBasedOn = parseTimestamp(input.basedOnEventAt);
-    const basedOnEventAt = Number.isFinite(explicitBasedOn)
-      ? explicitBasedOn
-      : (Number.isFinite(matchedEvent?.at) ? matchedEvent.at : null);
+    const sourceUrl = sanitizeSafeUrl(input.sourceUrl);
+    const eventId = rawEventId || `aux:${provider}:${at}`;
 
     const report = {
       eventId,
@@ -861,7 +1123,7 @@ export function createResetIntel({
       mode,
       summary,
       sourceUrl,
-      basedOnEventAt,
+      basedOnEventAt: evidenceAt,
       windowEndAt: Number.isFinite(parsedWindowEnd) ? parsedWindowEnd : null,
       ttlHours,
       reportedAt: at,
@@ -869,37 +1131,27 @@ export function createResetIntel({
       judgedBy: 'aux',
     };
 
+    // Store aux verdicts independently in activeReports; NEVER mutate events[].
     activeReports[provider] = report;
     if (!reviewedEventIds.includes(eventId)) {
       reviewedEventIds = [...reviewedEventIds, eventId].slice(-REVIEWED_IDS_LIMIT);
     }
-    // Override matching rule event in-place if present.
-    events = events.map((ev) => (ev.eventId === eventId
-      ? {
-          ...ev,
-          level,
-          mode,
-          confidence,
-          ttlHours,
-          expiresAt,
-          needsAuxReview: false,
-          judgedBy: 'aux',
-          reason: summary,
-        }
-      : ev));
 
     await persist();
     onLog(`辅会话研判落盘：${provider} → ${level}/${mode}（${confidence}分）`);
     onChanged();
-    return { success: true, report };
+    return { success: true, accepted: true, applied: true, report };
   }
 
   async function clearAuxReport(provider = 'all') {
     await ready;
+    const at = now();
     const raw = cleanText(provider || 'all').toLowerCase();
     if (!raw || raw === 'all') {
       activeReports.codex = null;
       activeReports.antigravity = null;
+      clearedAt.codex = at;
+      clearedAt.antigravity = at;
       await persist();
       onLog('已清除全部辅会话研判覆盖，恢复三源判定');
       onChanged();
@@ -908,6 +1160,7 @@ export function createResetIntel({
     const p = normalizeProvider(raw);
     if (!p) return { success: false, reason: 'provider 必须为 all / codex / antigravity' };
     activeReports[p] = null;
+    clearedAt[p] = at;
     await persist();
     onLog(`已清除 ${p} 辅会话研判覆盖，恢复三源判定`);
     onChanged();
@@ -916,8 +1169,8 @@ export function createResetIntel({
 
   /**
    * Resolve effective intel for a platform:
-   * unexpired aux report wins unless a strictly newer primary event / local_jump arrived
-   * (or the aux report explicitly judged an older post than our latest primary event).
+   * unexpired aux report in activeReports wins unless superseded by a strictly newer
+   * raw primary event / local_jump, cleared by clearAuxReport, or an ungrounded L1 note.
    */
   function getEffectiveIntelForPlatform(provider, at = now()) {
     const p = normalizeProvider(provider);
@@ -931,6 +1184,9 @@ export function createResetIntel({
       }
     }
     for (const ev of events) {
+      const pubAt = parseTimestamp(ev?.publishedAt ?? ev?.at);
+      if (Number.isFinite(pubAt) && pubAt > at + MAX_FUTURE_SKEW_MS) continue;
+      if (Number.isFinite(ev?.windowEndAt) && ev.windowEndAt <= at) continue;
       if (
         ev?.provider === p &&
         ev.level &&
@@ -950,13 +1206,24 @@ export function createResetIntel({
     const best = candidates[0] || null;
 
     const auxReport = activeReports[p];
-    if (auxReport && (!Number.isFinite(auxReport.expiresAt) || auxReport.expiresAt > at)) {
+    const providerClearedAt = clearedAt[p];
+    const auxStillValid = Boolean(
+      auxReport &&
+      (!Number.isFinite(auxReport.expiresAt) || auxReport.expiresAt > at) &&
+      (!Number.isFinite(providerClearedAt) || !Number.isFinite(auxReport.reportedAt) || auxReport.reportedAt > providerClearedAt),
+    );
+    if (auxStillValid) {
       const primaryAt = Number.isFinite(best?.at) ? best.at : null;
       const supersededByNewerPrimary = primaryAt !== null && (
         (Number.isFinite(auxReport.reportedAt) && primaryAt > auxReport.reportedAt) ||
         (Number.isFinite(auxReport.basedOnEventAt) && primaryAt > auxReport.basedOnEventAt)
       );
-      if (!supersededByNewerPrimary) {
+      const isValidL1Override = auxReport.level !== 'L1' || (
+        Number.isFinite(auxReport.expiresAt) &&
+        auxReport.expiresAt > at &&
+        (primaryAt === null || (Number.isFinite(auxReport.basedOnEventAt) && auxReport.basedOnEventAt >= primaryAt))
+      );
+      if (!supersededByNewerPrimary && isValidL1Override) {
         return {
           source: 'aux',
           eventId: auxReport.eventId,
@@ -964,8 +1231,8 @@ export function createResetIntel({
           level: auxReport.level,
           mode: auxReport.mode,
           confidence: auxReport.confidence,
-          summary: auxReport.summary,
-          sourceUrl: auxReport.sourceUrl ?? null,
+          summary: cleanRedactedText(auxReport.summary, SUMMARY_MAX_LEN),
+          sourceUrl: sanitizeSafeUrl(auxReport.sourceUrl),
           reportedAt: auxReport.reportedAt ?? null,
           basedOnEventAt: auxReport.basedOnEventAt ?? null,
           expiresAt: auxReport.expiresAt ?? null,
@@ -990,8 +1257,8 @@ export function createResetIntel({
       level: best.level,
       mode: best.mode,
       confidence: best.confidence,
-      summary: displaySummary,
-      sourceUrl: best.url ?? null,
+      summary: cleanRedactedText(displaySummary, SUMMARY_MAX_LEN),
+      sourceUrl: sanitizeSafeUrl(best.url),
       expiresAt: best.expiresAt ?? null,
       judgedBy: best.judgedBy || 'rule',
     };
@@ -1018,23 +1285,23 @@ export function createResetIntel({
   }
 
   function getUnreviewedAuxEvents(at = now()) {
-    return events.filter(
-      (ev) =>
-        ev?.needsAuxReview === true &&
-        (!Number.isFinite(ev.expiresAt) || ev.expiresAt > at) &&
-        !reviewedEventIds.includes(ev.eventId) &&
-        !dispatchedAuxEventIds.includes(ev.eventId),
-    );
+    return events.filter((ev) => {
+      if (ev?.needsAuxReview !== true) return false;
+      if (Number.isFinite(ev.expiresAt) && ev.expiresAt <= at) return false;
+      if (reviewedEventIds.includes(ev.eventId)) return false;
+      const dispatchedAt = dispatchedAuxEvents[ev.eventId];
+      if (Number.isFinite(dispatchedAt) && (at - dispatchedAt) < AUX_REDISPATCH_BACKOFF_MS) return false;
+      return true;
+    });
   }
 
-  async function markAuxDispatched(eventIds = []) {
+  async function markAuxDispatched(eventIds = [], at = now()) {
     await ready;
-    const merged = new Set(dispatchedAuxEventIds);
     for (const id of eventIds) {
       const cleaned = cleanText(id);
-      if (cleaned) merged.add(cleaned);
+      if (cleaned) dispatchedAuxEvents[cleaned] = at;
     }
-    dispatchedAuxEventIds = [...merged].slice(-REVIEWED_IDS_LIMIT);
+    pruneDispatchedMap();
     await persist();
   }
 
@@ -1048,15 +1315,28 @@ export function createResetIntel({
       sources: sources.map((s) => ({
         ...s,
         name: s.name || s.label || s.id,
+        url: sanitizeSafeUrl(s.url),
+        error: s.error ? cleanRedactedText(s.error, 160) : null,
         fetchedAt: s.fetchedAt ?? s.lastFetchedAt ?? null,
         itemCount: s.itemCount ?? s.count ?? 0,
       })),
-      events: events.map((ev) => ({ ...ev })),
-      localJumps: localJumps.map((j) => ({ ...j, count: j.count ?? j.jumpedCount ?? 0 })),
+      events: events.map((ev) => ({
+        ...ev,
+        url: sanitizeSafeUrl(ev.url),
+        title: redactSensitiveText(ev.title),
+        note: redactSensitiveText(ev.note),
+        summary: redactSensitiveText(ev.summary),
+      })),
+      localJumps: localJumps.map((j) => ({
+        ...j,
+        count: j.count ?? j.jumpedCount ?? 0,
+        expiresAt: Number.isFinite(j.expiresAt) ? j.expiresAt : (Number.isFinite(j.at) ? j.at + 12 * HOUR_MS : null),
+      })),
       activeReports: {
-        codex: activeReports.codex ? { ...activeReports.codex } : null,
-        antigravity: activeReports.antigravity ? { ...activeReports.antigravity } : null,
+        codex: activeReports.codex ? { ...activeReports.codex, sourceUrl: sanitizeSafeUrl(activeReports.codex.sourceUrl), summary: redactSensitiveText(activeReports.codex.summary) } : null,
+        antigravity: activeReports.antigravity ? { ...activeReports.antigravity, sourceUrl: sanitizeSafeUrl(activeReports.antigravity.sourceUrl), summary: redactSensitiveText(activeReports.antigravity.summary) } : null,
       },
+      clearedAt: { ...clearedAt },
       averages: { ...averages },
     };
   }
