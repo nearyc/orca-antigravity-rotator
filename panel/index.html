@@ -330,7 +330,11 @@
   .monitor-kpi-sub { font-size: 10.5px; color: var(--quiet); line-height: 1.35; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
   .monitor-intel-strip { display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border); min-width: 0; font-size: 11px; }
   .monitor-intel-strip-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
+  .monitor-cal-groups { display: grid; gap: 8px; min-width: 0; }
+  .monitor-cal-group { display: grid; gap: 6px; padding: 8px 9px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); min-width: 0; }
+  .monitor-cal-group-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; font-weight: 600; color: var(--fg); }
   .monitor-cal-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px 9px; min-width: 0; }
+  .monitor-cal-grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .monitor-summary-right { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
   .policy-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
   .policy-head-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
@@ -376,7 +380,7 @@
 
   @media (max-width: 499px) {
     .policy-params-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .monitor-cal-grid { grid-template-columns: 1fr; }
+    .monitor-cal-grid, .monitor-cal-grid.three { grid-template-columns: 1fr; }
     .rec-grid, .rec-input-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
 
@@ -1235,27 +1239,37 @@
         <span id="policy-quota-summary" class="summary-meta number">Plus 1.4亿 · AGY 2.6亿 Neon (2×)</span>
       </summary>
       <div class="details-body">
-        <div class="monitor-cal-grid">
-          <label class="policy-field" for="policy-cal-codex-weekly">
-            <span>Codex Plus 周额度 (亿 Astra)</span>
-            <input id="policy-cal-codex-weekly" type="number" min="0.1" max="100" step="0.1" value="1.4" disabled>
-          </label>
-          <label class="policy-field" for="policy-cal-codex-5h">
-            <span>Codex 5h 占周比 (%)</span>
-            <input id="policy-cal-codex-5h" type="number" min="1" max="100" step="1" value="16" disabled>
-          </label>
-          <label class="policy-field" for="policy-cal-agy-weekly">
-            <span>AGY Pro 周额度 (亿 Neon)</span>
-            <input id="policy-cal-agy-weekly" type="number" min="0.1" max="100" step="0.1" value="2.6" disabled>
-          </label>
-          <label class="policy-field" for="policy-cal-agy-mult">
-            <span>Helium / Neon 倍率 (×)</span>
-            <input id="policy-cal-agy-mult" type="number" min="0.1" max="20" step="0.1" value="2.0" disabled>
-          </label>
-          <label class="policy-field" for="policy-cal-agy-5h">
-            <span>AGY 5h 占周比 (%)</span>
-            <input id="policy-cal-agy-5h" type="number" min="1" max="100" step="1" value="34" disabled>
-          </label>
+        <div class="monitor-cal-groups">
+          <div class="monitor-cal-group">
+            <div class="monitor-cal-group-head"><span>Codex</span><span class="quiet">GPT-6.3 Astra</span></div>
+            <div class="monitor-cal-grid">
+              <label class="policy-field" for="policy-cal-codex-weekly">
+                <span>Plus 周额度 (亿)</span>
+                <input id="policy-cal-codex-weekly" type="number" min="0.1" max="100" step="0.1" value="1.4" disabled>
+              </label>
+              <label class="policy-field" for="policy-cal-codex-5h">
+                <span>5h 占周比 (%)</span>
+                <input id="policy-cal-codex-5h" type="number" min="1" max="100" step="1" value="16" disabled>
+              </label>
+            </div>
+          </div>
+          <div class="monitor-cal-group">
+            <div class="monitor-cal-group-head"><span>Antigravity</span><span class="quiet">Gemini 4 Neon / Helium</span></div>
+            <div class="monitor-cal-grid three">
+              <label class="policy-field" for="policy-cal-agy-weekly">
+                <span>Pro 周额度 (亿 Neon)</span>
+                <input id="policy-cal-agy-weekly" type="number" min="0.1" max="100" step="0.1" value="2.6" disabled>
+              </label>
+              <label class="policy-field" for="policy-cal-agy-mult">
+                <span>Helium 倍率 (×)</span>
+                <input id="policy-cal-agy-mult" type="number" min="0.1" max="20" step="0.1" value="2.0" disabled>
+              </label>
+              <label class="policy-field" for="policy-cal-agy-5h">
+                <span>5h 占周比 (%)</span>
+                <input id="policy-cal-agy-5h" type="number" min="1" max="100" step="1" value="25" disabled>
+              </label>
+            </div>
+          </div>
         </div>
         <div class="policy-save-bar">
           <span class="quiet" style="margin-right:auto;">保存后立即重算上方预计剩余 Token</span>
@@ -1960,7 +1974,7 @@
     codexFiveHourRatio: 0.16,
     agyProWeeklyNeonTokens: 260_000_000,
     agyHeliumMultiplier: 2.0,
-    agyFiveHourRatio: 0.34,
+    agyFiveHourRatio: 0.25,
   };
 
   function safeHttpUrl(raw) {
@@ -2091,7 +2105,10 @@
       case 'health':
       case 'monitor': return ['状态', 'info'];
       case 'intel': return ['情报', ''];
-      case 'push': return ['推送', 'good'];
+      case 'push':
+      case 'dispatch': return ['推送', 'good'];
+      case 'recommendation': return ['推荐', 'info'];
+      case 'alert': return ['波动', 'warn'];
       case 'aux': return ['辅会话', 'info'];
       case 'jump': return ['回血', 'good'];
       case 'config': return ['配置', ''];
@@ -2895,7 +2912,7 @@
           node('span', label, `badge${tone ? ` ${tone}` : ''}`),
           node('span', Number.isFinite(entry.at) ? historyStamp.format(entry.at) : '—', 'quiet number'),
         );
-        li.append(head, node('p', entry.text || '—', 'quiet'));
+        li.append(head, node('p', entry.text || entry.message || '—', 'quiet'));
         frag.append(li);
       }
       logsEl.replaceChildren(frag);
@@ -4631,7 +4648,7 @@
     const codex5hPct = clampPolicyFloat($('policy-cal-codex-5h').value, 1, 100, 16, 1);
     const agyProYi = clampPolicyFloat($('policy-cal-agy-weekly').value, 0.1, 100, 2.6, 2);
     const agyMult = clampPolicyFloat($('policy-cal-agy-mult').value, 0.1, 20, 2.0, 2);
-    const agy5hPct = clampPolicyFloat($('policy-cal-agy-5h').value, 1, 100, 34, 1);
+    const agy5hPct = clampPolicyFloat($('policy-cal-agy-5h').value, 1, 100, 25, 1);
     $('policy-cal-codex-weekly').value = String(codexPlusYi);
     $('policy-cal-codex-5h').value = String(codex5hPct);
     $('policy-cal-agy-weekly').value = String(agyProYi);

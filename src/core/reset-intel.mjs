@@ -939,6 +939,13 @@ export function createResetIntel({
       return (levelRank[b.level] ?? 0) - (levelRank[a.level] ?? 0);
     });
     const best = candidates[0];
+    let displaySummary = best.summary || best.title;
+    if (best.level === 'L0' && best.mode === 'cooldown' && Number.isFinite(best.at) && (at - best.at) >= 2 * HOUR_MS) {
+      const dt = new Date(best.at);
+      const pad2 = (n) => String(n).padStart(2, '0');
+      const stampText = `${pad2(dt.getMonth() + 1)}/${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+      displaySummary = `已于 ${stampText} 重置完毕 · 官方称短期内最后一次（暂无新重置预告）`;
+    }
     return {
       source: best.source,
       eventId: best.eventId,
@@ -946,7 +953,7 @@ export function createResetIntel({
       level: best.level,
       mode: best.mode,
       confidence: best.confidence,
-      summary: best.summary || best.title,
+      summary: displaySummary,
       sourceUrl: best.url ?? null,
       expiresAt: best.expiresAt ?? null,
       judgedBy: best.judgedBy || 'rule',

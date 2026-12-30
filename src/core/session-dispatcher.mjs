@@ -206,12 +206,15 @@ export function createSessionDispatcher({
           const rawChats = Array.isArray(chatsRes?.chats) ? chatsRes.chats : [];
           chats = rawChats
             .filter((c) => c && !c.closed && typeof c.id === 'string' && c.id)
-            .map((c) => ({
-              id: c.id,
-              title: cleanText(c.title || '') || (c.home ? 'Home' : c.id),
-              home: Boolean(c.home),
-              lastActivityAt: Number.isFinite(c.lastActivityAt) ? c.lastActivityAt : null,
-            }))
+            .map((c) => {
+              const isOwnerHome = c.homeOf === 'owner' || (c.homeOf === undefined && Boolean(c.home));
+              return {
+                id: c.id,
+                title: cleanText(c.title || '') || (isOwnerHome ? 'Home' : c.id),
+                home: isOwnerHome,
+                lastActivityAt: Number.isFinite(c.lastActivityAt) ? c.lastActivityAt : null,
+              };
+            })
             .sort((a, b) => Number(b.home) - Number(a.home) || (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
         } catch {
           chats = [];
@@ -260,6 +263,8 @@ export function createSessionDispatcher({
     const args = [
       'orchestration',
       'send',
+      '--from',
+      'plugin:nearyc.antigravity-rotator',
       '--to',
       `bot:${mainBotName}`,
       ...(mainChatId ? ['--chat', mainChatId] : []),
@@ -381,6 +386,8 @@ export function createSessionDispatcher({
     const args = [
       'orchestration',
       'send',
+      '--from',
+      'plugin:nearyc.antigravity-rotator',
       '--to',
       `bot:${auxBotName}`,
       '--chat',

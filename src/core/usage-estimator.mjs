@@ -11,7 +11,7 @@ export const DEFAULT_QUOTA_CALIBRATION = Object.freeze({
   codexFiveHourRatio: 0.16,             // 16%（Plus/Team/Business Standard 5h 占周比，实测 15.9%，范围 0.05 ~ 1.0）
   agyProWeeklyNeonTokens: 260_000_000,  // 2.6 亿 Neon / 周（可调范围 10M ~ 5000M）
   agyHeliumMultiplier: 2.0,             // 1 Neon = 2.0 Helium（官方 API $3/$15 vs $1.5/$7.5 = 2:1，范围 0.5 ~ 10）
-  agyFiveHourRatio: 0.34,               // 34%（AGY Pro/Ultra 5h 占周比，实测 33.7%，范围 0.05 ~ 1.0）
+  agyFiveHourRatio: 0.25,               // 25%（AGY Pro/Ultra 5h 占周比，范围 0.05 ~ 1.0）
 });
 
 function clampNumber(value, min, max, fallback, decimals = null) {

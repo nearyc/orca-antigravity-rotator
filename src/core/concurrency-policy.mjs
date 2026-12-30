@@ -652,11 +652,13 @@ export function createPoolMonitor({
   });
 
   function appendLog(kind, message) {
+    const text = cleanText(message).slice(0, 240);
     const entry = {
       id: `${now()}-${Math.random().toString(16).slice(2, 8)}`,
       at: now(),
       kind,
-      message: cleanText(message).slice(0, 240),
+      text,
+      message: text,
     };
     logs = [entry, ...logs].slice(0, LOGS_LIMIT);
     void Promise.resolve()
@@ -711,7 +713,10 @@ export function createPoolMonitor({
       };
     }
     if (Array.isArray(savedLogs)) {
-      logs = savedLogs.slice(0, LOGS_LIMIT);
+      logs = savedLogs.slice(0, LOGS_LIMIT).map((entry) => {
+        const text = cleanText(entry?.text || entry?.message || '').slice(0, 240);
+        return { ...entry, text, message: text };
+      });
     }
     if (savedRec && typeof savedRec === 'object') {
       if (savedRec.recommendation && typeof savedRec.recommendation === 'object') {

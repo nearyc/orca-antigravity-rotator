@@ -40,6 +40,25 @@ export function orcaCommandEnv(platform = process.platform, inherited = process.
   return env;
 }
 
+function extractOrcaCliError(error) {
+  const stdout = typeof error?.stdout === 'string' ? error.stdout.trim() : '';
+  if (stdout) {
+    for (const line of [stdout, ...stdout.split(/\r?\n/)]) {
+      try {
+        const parsed = JSON.parse(line);
+        const msg = parsed?.error?.message || (typeof parsed?.error === 'string' ? parsed.error : '');
+        if (typeof msg === 'string' && msg.trim()) return msg.trim().slice(0, 260);
+      } catch { /* ignore non-JSON lines */ }
+    }
+  }
+  const stderr = typeof error?.stderr === 'string' ? error.stderr.trim() : '';
+  if (stderr) {
+    const first = stderr.split(/\r?\n/).find((l) => l.trim());
+    if (first) return first.replace(/^error:\s*/i, '').trim().slice(0, 260);
+  }
+  return null;
+}
+
 export async function runOrca(args, { timeoutMs = 15_000 } = {}) {
   const bin = resolveOrcaBinary();
   if (!bin) throw new OrcaFailure('找不到 Orca 的原生命令行程序（orca.exe）。');
@@ -50,10 +69,16 @@ export async function runOrca(args, { timeoutMs = 15_000 } = {}) {
   try {
     ({ stdout } = await exec(bin, args, { cwd, env, encoding: 'utf8', windowsHide: true, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }));
   } catch (error) {
-    throw new OrcaFailure(error.killed ? 'Orca 命令超时。' : 'Orca 账号命令执行失败，请确认 Orca 正在运行且支持账号管理。');
+    if (error.killed) throw new OrcaFailure('Orca 命令超时。');
+    const detail = extractOrcaCliError(error);
+    if (detail) throw new OrcaFailure(detail);
+    throw new OrcaFailure('Orca 命令执行失败，请确认 Orca 正在运行。');
   }
   let reply;
   try { reply = JSON.parse(stdout); } catch { throw new OrcaFailure('无法解析 Orca 的返回结果。'); }
-  if (reply?.ok !== true) throw new OrcaFailure('Orca 拒绝执行账号操作。');
+  if (reply?.ok !== true) {
+    const detail = typeof reply?.error?.message === 'string' ? reply.error.message.trim() : '';
+    throw new OrcaFailure(detail || 'Orca 拒绝执行该操作。');
+  }
   return reply.result;
 }
