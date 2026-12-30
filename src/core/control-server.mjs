@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { cleanRedactedText } from './redact.mjs';
+import { cleanRedactedText, redactValue } from './redact.mjs';
 import { cleanText } from './switch-history.mjs';
 
 export const DEFAULT_CONTROL_PORT = 18472;
@@ -250,8 +250,12 @@ export function buildCompactPlatformStatus(state) {
   return result;
 }
 
+function stringifyRedacted(payload) {
+  return JSON.stringify(redactValue(payload));
+}
+
 function writeJson(res, statusCode, payload, extraHeaders = {}) {
-  const body = JSON.stringify(payload);
+  const body = stringifyRedacted(payload);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
@@ -523,7 +527,7 @@ export function createControlServer({
           return {
             jsonrpc: '2.0',
             id,
-            result: { content: [{ type: 'text', text: JSON.stringify(data) }] },
+            result: { content: [{ type: 'text', text: stringifyRedacted(data) }] },
           };
         }
         if (toolName === 'rotator_recover') {
@@ -535,7 +539,7 @@ export function createControlServer({
           return {
             jsonrpc: '2.0',
             id,
-            result: { content: [{ type: 'text', text: JSON.stringify(data) }] },
+            result: { content: [{ type: 'text', text: stringifyRedacted(data) }] },
           };
         }
         if ((toolName === 'rotator_monitor' || toolName === 'rotator_policy') && policyEngine) {
@@ -554,7 +558,7 @@ export function createControlServer({
           return {
             jsonrpc: '2.0',
             id,
-            result: { content: [{ type: 'text', text: JSON.stringify(data) }] },
+            result: { content: [{ type: 'text', text: stringifyRedacted(data) }] },
           };
         }
         if (toolName === 'rotator_set_recommendation' && policyEngine) {
@@ -578,7 +582,7 @@ export function createControlServer({
                 isError: true,
                 content: [{
                   type: 'text',
-                  text: JSON.stringify({
+                  text: stringifyRedacted({
                     success: false,
                     code: res?.code ?? 'invalid_recommendation',
                     error: cleanRedactedText(res?.reason || 'Invalid recommendation payload.', 180),
@@ -595,7 +599,7 @@ export function createControlServer({
             result: {
               content: [{
                 type: 'text',
-                text: JSON.stringify({
+                text: stringifyRedacted({
                   success: true,
                   version: res.version ?? res.recommendation?.version ?? null,
                   pushedToMain: false,
@@ -614,7 +618,7 @@ export function createControlServer({
               id,
               result: {
                 isError: true,
-                content: [{ type: 'text', text: JSON.stringify({ success: false, accepted: false, applied: false, reason: validated.error }) }],
+                content: [{ type: 'text', text: stringifyRedacted({ success: false, accepted: false, applied: false, reason: validated.error }) }],
               },
             };
           }
@@ -627,10 +631,11 @@ export function createControlServer({
                 isError: true,
                 content: [{
                   type: 'text',
-                  text: JSON.stringify({
+                  text: stringifyRedacted({
                     success: false,
                     accepted: false,
                     applied: false,
+                    ...(res?.code ? { code: res.code } : {}),
                     reason: cleanRedactedText(res?.reason || 'Invalid intel report.', 180),
                     error: cleanRedactedText(res?.reason || 'Invalid intel report.', 180),
                   }),
@@ -644,7 +649,7 @@ export function createControlServer({
             result: {
               content: [{
                 type: 'text',
-                text: JSON.stringify({ success: true, accepted: true, applied: true, policy: res.policy }),
+                text: stringifyRedacted({ success: true, accepted: true, applied: true, policy: res.policy }),
               }],
             },
           };
@@ -811,11 +816,14 @@ export function createControlServer({
         const resIntel = await policyEngine.reportIntel(validated.value);
         if (!resIntel?.success) {
           const safeReason = cleanRedactedText(resIntel?.reason || 'Invalid intel report.', 180);
-          const statusCode = INTEL_CONFLICT_REASONS.has(resIntel?.reason) ? 409 : 400;
+          const statusCode = resIntel?.code === 'storage_error'
+            ? 500
+            : (INTEL_CONFLICT_REASONS.has(resIntel?.reason) ? 409 : 400);
           writeJson(res, statusCode, {
             success: false,
             accepted: false,
             applied: false,
+            ...(resIntel?.code ? { code: resIntel.code } : {}),
             reason: safeReason,
             error: safeReason,
           });

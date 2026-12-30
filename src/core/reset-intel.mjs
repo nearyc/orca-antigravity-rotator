@@ -1,4 +1,4 @@
-import { cleanRedactedText, redactSensitiveText, sanitizeSafeUrl } from './redact.mjs';
+import { cleanRedactedText, redactSensitiveText, redactValue, sanitizeSafeExternalId, sanitizeSafeUrl } from './redact.mjs';
 import { cleanText } from './switch-history.mjs';
 
 const HOUR_MS = 3_600_000;
@@ -405,14 +405,15 @@ export function parseCodexResetRecords(payload, { strict = false } = {}) {
     if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
     const kind = sanitizeExternalKind(row.type || row.kind || 'note', 'note');
     const postTexts = Array.isArray(row.posts)
-      ? row.posts.map((p) => stripSiteNote(p?.textZh || p?.text || '')).filter(Boolean)
+      ? row.posts.slice(0, 20).map((p) => stripSiteNote(p?.textZh || p?.text || '')).filter(Boolean)
       : [];
     const rowNote = cleanText(row.note || '');
     const publishedAt = parseTimestamp(row.publishedAt ?? row.createdAt ?? row.date ?? row.timestamp ?? row.iso);
     if (!isReasonableTimestamp(publishedAt)) continue;
     const effectiveAt = parseTimestamp(row.effectiveAt);
     const windowEndAt = parseTimestamp(row.windowEndAt ?? row.expiresAt);
-    const id = cleanText(String(row.id ?? '')) || `${kind}:${publishedAt}:${cleanText(row.title).slice(0, 24)}`;
+    const rawId = cleanText(String(row.id ?? '')) || `${kind}:${publishedAt}:${cleanText(row.title).slice(0, 24)}`;
+    const id = sanitizeSafeExternalId(rawId, 'codex');
     const title = truncateText(stripSiteNote(row.title) || postTexts[0] || `Codex ${kind}`, 120);
     const dedupedParts = dedupeTextParts([rowNote, ...postTexts]);
     const note = truncateText(dedupedParts.join(' · '), CODEX_SUMMARY_MAX_LEN);
@@ -420,7 +421,7 @@ export function parseCodexResetRecords(payload, { strict = false } = {}) {
     const url = sanitizeSafeUrl(row.url);
     events.push({
       eventId: `codex-reset-cn:${id}`,
-      id: String(id),
+      id,
       source: 'codex-reset-cn',
       provider: 'codex',
       kind,
@@ -470,9 +471,10 @@ export function parseGeminiResetEvents(payload, { strict = false } = {}) {
     const quote = truncateText(quoteParts.join(' · '), SUMMARY_MAX_LEN);
     const url = sanitizeSafeUrl(rawUrl);
     const rawId = cleanText(String(row.id ?? '')) || `${kind}:${publishedAt}:${title.slice(0, 24)}`;
+    const safeId = sanitizeSafeExternalId(rawId, 'gemini');
     events.push({
-      eventId: `geminireset:${rawId}`,
-      id: rawId,
+      eventId: `geminireset:${safeId}`,
+      id: safeId,
       source: 'geminireset',
       provider: 'antigravity',
       kind,
@@ -502,15 +504,22 @@ export function parseSiResetSummary(payload, { strict = false } = {}) {
     return { events: [], averages: {} };
   }
   const providers = payload.providers;
+  const agyInfo = providers.gemini !== undefined && providers.gemini !== null
+    ? providers.gemini
+    : providers.antigravity;
   const mapping = [
     ['codex', providers.codex],
-    ['antigravity', providers.gemini ?? providers.antigravity],
+    ['antigravity', agyInfo],
   ];
   const events = [];
   const averages = {};
   let sawCandidate = false;
   for (const [provider, info] of mapping) {
-    if (!info || typeof info !== 'object' || Array.isArray(info)) continue;
+    if (info === undefined || info === null) continue;
+    if (typeof info !== 'object' || Array.isArray(info)) {
+      if (strict) throw new Error(`si-reset ${provider} 平台数据结构异常`);
+      continue;
+    }
     if (Number.isFinite(Number(info.avgIntervalDays)) && Number(info.avgIntervalDays) > 0) {
       averages[provider] = Math.round(Number(info.avgIntervalDays) * 10) / 10;
     }
@@ -520,13 +529,14 @@ export function parseSiResetSummary(payload, { strict = false } = {}) {
     if (rawAt !== undefined && rawAt !== null || note || url) sawCandidate = true;
     const publishedAt = parseTimestamp(rawAt);
     if (!isReasonableTimestamp(publishedAt)) continue;
-    const resetType = sanitizeExternalKind(info.lastResetType || 'reset', 'reset');
-    const kind = 'reset';
+    const resetType = sanitizeExternalKind(info.lastResetType || 'reset', 'note');
+    const kind = resetType;
     const label = provider === 'codex' ? 'Codex' : 'Gemini';
     const avgNote = averages[provider] ? `（平均间隔 ${averages[provider]} 天）` : '';
+    const safeId = sanitizeSafeExternalId(`${provider}:${publishedAt}`, 'si');
     events.push({
-      eventId: `si-reset:${provider}:${publishedAt}`,
-      id: `${provider}:${publishedAt}`,
+      eventId: `si-reset:${safeId}`,
+      id: safeId,
       source: 'si-reset',
       provider,
       kind,
@@ -591,8 +601,9 @@ function mergeAndClassifyEvents(rawEvents, { now }) {
       const sameUrl = Boolean(candidate.url && other.url && candidate.url === other.url);
       const otherAt = parseTimestamp(other.publishedAt ?? other.at);
       const otherWin = parseTimestamp(other.windowEndAt);
-      const windowConsistent = !Number.isFinite(candWin) || !Number.isFinite(otherWin)
-        || Math.abs(candWin - otherWin) <= CROSS_CHECK_WINDOW_MS;
+      const windowConsistent = Number.isFinite(candWin)
+        && Number.isFinite(otherWin)
+        && Math.abs(candWin - otherWin) <= CROSS_CHECK_WINDOW_MS;
       const nearTime = windowConsistent && Number.isFinite(candAt) && Number.isFinite(otherAt)
         && Math.abs(candAt - otherAt) <= CROSS_CHECK_WINDOW_MS;
       if (sameUrl || nearTime) matchedSources.add(other.source);
@@ -766,43 +777,77 @@ export function createResetIntel({
     count: 0,
   }));
 
-  function pruneDispatchedMap() {
-    const entries = Object.entries(dispatchedAuxEvents)
+  let intelWriteQueue = Promise.resolve();
+  function enqueueIntelWrite(fn) {
+    const task = intelWriteQueue.then(fn);
+    intelWriteQueue = task.then(() => undefined, () => undefined);
+    return task;
+  }
+
+  function pruneDispatchedObject(map) {
+    const entries = Object.entries(map || {})
       .filter(([id, ts]) => Boolean(id) && Number.isFinite(ts))
       .sort((a, b) => b[1] - a[1])
       .slice(0, REVIEWED_IDS_LIMIT);
-    dispatchedAuxEvents = Object.fromEntries(entries);
+    return Object.fromEntries(entries);
+  }
+
+  function pruneDispatchedMap() {
+    dispatchedAuxEvents = pruneDispatchedObject(dispatchedAuxEvents);
   }
 
   function buildStoragePayload({
+    nextLastFetchedAt = lastFetchedAt,
+    nextEvents = events,
+    nextLocalJumps = localJumps,
     nextActiveReports = activeReports,
     nextClearedAt = clearedAt,
     nextClearGeneration = clearGeneration,
+    nextLastSeenAccounts = lastSeenAccounts,
     nextReviewedEventIds = reviewedEventIds,
+    nextDispatchedAuxEvents = dispatchedAuxEvents,
+    nextAverages = averages,
+    nextSources = sources,
   } = {}) {
-    pruneDispatchedMap();
+    const prunedDispatched = pruneDispatchedObject(nextDispatchedAuxEvents);
     return {
       rulesVersion: INTEL_RULES_VERSION,
-      lastFetchedAt,
-      events: events.slice(0, INTEL_EVENTS_LIMIT),
-      localJumps: localJumps.slice(0, LOCAL_JUMPS_LIMIT),
+      lastFetchedAt: nextLastFetchedAt,
+      events: nextEvents.slice(0, INTEL_EVENTS_LIMIT),
+      localJumps: nextLocalJumps.slice(0, LOCAL_JUMPS_LIMIT),
       activeReports: nextActiveReports,
       clearedAt: nextClearedAt,
       clearGeneration: nextClearGeneration,
-      lastSeenAccounts,
+      lastSeenAccounts: nextLastSeenAccounts,
       reviewedEventIds: nextReviewedEventIds.slice(-REVIEWED_IDS_LIMIT),
-      dispatchedAuxEvents,
-      dispatchedAuxEventIds: Object.keys(dispatchedAuxEvents).slice(-REVIEWED_IDS_LIMIT),
-      averages,
-      sources,
+      dispatchedAuxEvents: prunedDispatched,
+      dispatchedAuxEventIds: Object.keys(prunedDispatched).slice(-REVIEWED_IDS_LIMIT),
+      averages: nextAverages,
+      sources: nextSources,
     };
   }
 
-  function persist() {
-    const payload = buildStoragePayload();
-    return Promise.resolve()
-      .then(() => storage?.set?.(INTEL_STORAGE_KEY, payload))
-      .catch(() => {});
+  function persistQueued() {
+    return enqueueIntelWrite(async () => {
+      await ready;
+      const payload = buildStoragePayload();
+      try {
+        await storage?.set?.(INTEL_STORAGE_KEY, payload);
+      } catch { /* ignore best-effort background persist */ }
+    });
+  }
+
+  function getPrunedActiveReports(map, at = now()) {
+    const nextActiveReports = { ...map };
+    let changed = false;
+    for (const p of ['codex', 'antigravity']) {
+      const rep = nextActiveReports[p];
+      if (rep && Number.isFinite(rep.expiresAt) && rep.expiresAt <= at) {
+        nextActiveReports[p] = null;
+        changed = true;
+      }
+    }
+    return { nextActiveReports, changed };
   }
 
   function hydrate(saved) {
@@ -910,6 +955,7 @@ export function createResetIntel({
     const at = now();
     const errors = [];
     const collected = [];
+    const fetchedAverages = [];
     const nextSources = [];
     let okCount = 0;
 
@@ -940,7 +986,7 @@ export function createResetIntel({
             }
           }
           const { parsedEvents, nextAverages } = outcome;
-          if (nextAverages) averages = { ...averages, ...nextAverages };
+          if (nextAverages) fetchedAverages.push(nextAverages);
           collected.push(...parsedEvents);
           okCount += 1;
           nextSources.push({
@@ -967,19 +1013,43 @@ export function createResetIntel({
         }
       }));
 
-      const nextById = new Map(nextSources.map((s) => [s.id, s]));
-      sources = INTEL_SOURCES.map((meta) => nextById.get(meta.id) ?? meta);
-      lastFetchedAt = at;
-      pruneExpired(at);
-
-      if (okCount > 0) {
-        const failedSourceIds = new Set(nextSources.filter((s) => !s.ok).map((s) => s.id));
-        const retained = failedSourceIds.size
-          ? events.filter((ev) => failedSourceIds.has(ev?.source))
-          : [];
-        events = mergeAndClassifyEvents([...collected, ...retained], { now: at });
-      }
-      await persist();
+      await enqueueIntelWrite(async () => {
+        const commitAt = now();
+        const nextById = new Map(nextSources.map((s) => [s.id, s]));
+        const committedSources = INTEL_SOURCES.map((meta) => {
+          const entry = nextById.get(meta.id);
+          if (!entry) return meta;
+          if (entry.ok === false) {
+            return { ...entry, count: events.filter((ev) => ev?.source === meta.id).length };
+          }
+          return entry;
+        });
+        const mergedAverages = fetchedAverages.reduce((acc, item) => ({ ...acc, ...item }), { ...averages });
+        const { nextActiveReports } = getPrunedActiveReports(activeReports, commitAt);
+        let committedEvents = events;
+        if (okCount > 0) {
+          const failedSourceIds = new Set(nextSources.filter((s) => !s.ok).map((s) => s.id));
+          const retained = failedSourceIds.size
+            ? events.filter((ev) => failedSourceIds.has(ev?.source))
+            : [];
+          committedEvents = mergeAndClassifyEvents([...collected, ...retained], { now: commitAt });
+        }
+        const payload = buildStoragePayload({
+          nextLastFetchedAt: at,
+          nextEvents: committedEvents,
+          nextActiveReports,
+          nextAverages: mergedAverages,
+          nextSources: committedSources,
+        });
+        try {
+          await storage?.set?.(INTEL_STORAGE_KEY, payload);
+        } catch { /* ignore best-effort persist on refresh */ }
+        sources = committedSources;
+        averages = mergedAverages;
+        lastFetchedAt = at;
+        activeReports = nextActiveReports;
+        events = committedEvents;
+      });
       if (errors.length) onLog(`重置情报部分源拉取失败：${errors.join('；')}`);
       else onLog(`已刷新三源重置情报（${events.length} 条）`);
       onChanged();
@@ -1021,6 +1091,11 @@ export function createResetIntel({
       const key = `${p}:${acc.id}`;
       const prev = prevMap[key] ?? prevMap[acc.id];
       const prevUpdatedAt = prev ? parseTimestamp(prev.updatedAt) : null;
+      if (prev && Number.isFinite(prevUpdatedAt) && sampleAt <= prevUpdatedAt) {
+        // Out-of-order older or duplicate sample: keep entire previous baseline intact.
+        nextMap[key] = { ...prev };
+        continue;
+      }
       const isNewerSample = Boolean(
         Number.isFinite(prevUpdatedAt) &&
         sampleAt > prevUpdatedAt &&
@@ -1055,14 +1130,14 @@ export function createResetIntel({
         weeklyRemaining: rem,
         weeklyResetsAt: resetsAt,
         resetCreditsAvailable: curCredits,
-        updatedAt: Number.isFinite(prevUpdatedAt) && prevUpdatedAt > sampleAt ? prevUpdatedAt : sampleAt,
+        updatedAt: sampleAt,
       };
     }
 
     // Prune departed / ineligible accounts by replacing lastSeenAccounts[p] wholesale.
     lastSeenAccounts[p] = nextMap;
     if (jumped.length < 2) {
-      void persist();
+      void persistQueued();
       return null;
     }
 
@@ -1090,7 +1165,7 @@ export function createResetIntel({
     };
     localJumps = [record, ...localJumps].slice(0, LOCAL_JUMPS_LIMIT);
     onLog(record.summary);
-    void persist();
+    void persistQueued();
     onChanged();
     return record;
   }
@@ -1117,156 +1192,191 @@ export function createResetIntel({
 
   async function reportIntel(input = {}) {
     await ready;
-    const at = now();
-    pruneExpired(at);
-    const provider = normalizeProvider(input?.provider);
-    if (!provider) return { success: false, accepted: false, applied: false, reason: 'provider 必须为 codex 或 antigravity' };
-    const level = normalizeLevel(input?.level);
-    if (!level) return { success: false, accepted: false, applied: false, reason: 'level 必须为 L0 / L1 / L2 / L3' };
-    const mode = input.mode !== undefined ? normalizeMode(input.mode) : defaultModeForLevel(level);
-    if (!mode) return { success: false, accepted: false, applied: false, reason: 'mode 必须为 sprint / soft_sprint / cooldown / none' };
-    const confidence = clampNumber(input.confidence, 0, 100, defaultConfidenceForLevel(level));
-    const defaultTtl = INTEL_TTL_DEFAULTS_HOURS[level] ?? 0;
-    const ttlHours = input.ttlHours !== undefined ? clampNumber(input.ttlHours, 0, 72, defaultTtl) : defaultTtl;
+    const receivedAt = now();
+    return enqueueIntelWrite(async () => {
+      const at = now();
+      const { nextActiveReports: liveActiveReports } = getPrunedActiveReports(activeReports, at);
+      const provider = normalizeProvider(input?.provider);
+      if (!provider) return { success: false, accepted: false, applied: false, reason: 'provider 必须为 codex 或 antigravity' };
+      const level = normalizeLevel(input?.level);
+      if (!level) return { success: false, accepted: false, applied: false, reason: 'level 必须为 L0 / L1 / L2 / L3' };
+      const mode = input.mode !== undefined ? normalizeMode(input.mode) : defaultModeForLevel(level);
+      if (!mode) return { success: false, accepted: false, applied: false, reason: 'mode 必须为 sprint / soft_sprint / cooldown / none' };
+      const confidence = clampNumber(input.confidence, 0, 100, defaultConfidenceForLevel(level));
+      const defaultTtl = INTEL_TTL_DEFAULTS_HOURS[level] ?? 0;
+      const ttlHours = input.ttlHours !== undefined ? clampNumber(input.ttlHours, 0, 72, defaultTtl) : defaultTtl;
 
-    let parsedWindowEnd = null;
-    if (input.windowEndAt !== undefined && input.windowEndAt !== null && input.windowEndAt !== '') {
-      parsedWindowEnd = parseTimestamp(input.windowEndAt);
-      if (!Number.isFinite(parsedWindowEnd)) {
-        return { success: false, accepted: false, applied: false, reason: 'invalid_window_end' };
+      let parsedWindowEnd = null;
+      if (input.windowEndAt !== undefined && input.windowEndAt !== null && input.windowEndAt !== '') {
+        parsedWindowEnd = parseTimestamp(input.windowEndAt);
+        if (!Number.isFinite(parsedWindowEnd)) {
+          return { success: false, accepted: false, applied: false, reason: 'invalid_window_end' };
+        }
+        if (parsedWindowEnd <= at) {
+          onLog(`辅会话研判被拒（窗口已过期）：${provider}`);
+          return { success: false, accepted: false, applied: false, reason: 'expired_window' };
+        }
       }
-      if (parsedWindowEnd <= at) {
-        onLog(`辅会话研判被拒（窗口已过期）：${provider}`);
-        return { success: false, accepted: false, applied: false, reason: 'expired_window' };
-      }
-    }
 
-    const rawEventId = cleanText(input.eventId);
-    let matchedEvent = null;
-    if (rawEventId) {
-      const anyMatch = events.find((ev) => ev?.eventId === rawEventId) || null;
-      if (anyMatch && anyMatch.provider !== provider) {
-        onLog(`辅会话研判被拒（跨平台 eventId）：${provider} != ${anyMatch.provider}`);
-        return { success: false, accepted: false, applied: false, reason: 'cross_platform_event_id' };
+      const rawEventId = cleanText(input.eventId);
+      let matchedEvent = null;
+      if (rawEventId) {
+        const anyMatch = events.find((ev) => ev?.eventId === rawEventId) || null;
+        if (anyMatch && anyMatch.provider !== provider) {
+          onLog(`辅会话研判被拒（跨平台 eventId）：${provider} != ${anyMatch.provider}`);
+          return { success: false, accepted: false, applied: false, reason: 'cross_platform_event_id' };
+        }
+        if (anyMatch) {
+          const matchedPubAt = parseTimestamp(anyMatch.publishedAt ?? anyMatch.at);
+          const matchedWinEnd = parseTimestamp(anyMatch.windowEndAt);
+          const isStaleLegacyL1 = anyMatch.level === 'L1'
+            && Number.isFinite(matchedPubAt)
+            && (at - matchedPubAt) > 48 * HOUR_MS;
+          if (
+            (Number.isFinite(matchedWinEnd) && matchedWinEnd <= at) ||
+            (Number.isFinite(matchedPubAt) && matchedPubAt > at + MAX_FUTURE_SKEW_MS) ||
+            isStaleLegacyL1
+          ) {
+            onLog(`辅会话研判被拒（原事件已过窗、陈旧 L1 或远期越界）：${provider}`);
+            return { success: false, accepted: false, applied: false, reason: 'expired_or_invalid_evidence' };
+          }
+        }
+        matchedEvent = anyMatch;
       }
-      if (anyMatch) {
-        const matchedPubAt = parseTimestamp(anyMatch.publishedAt ?? anyMatch.at);
-        const matchedWinEnd = parseTimestamp(anyMatch.windowEndAt);
-        const isStaleLegacyL1 = anyMatch.level === 'L1'
-          && Number.isFinite(matchedPubAt)
-          && (at - matchedPubAt) > 48 * HOUR_MS;
-        if (
-          (Number.isFinite(matchedWinEnd) && matchedWinEnd <= at) ||
-          (Number.isFinite(matchedPubAt) && matchedPubAt > at + MAX_FUTURE_SKEW_MS) ||
-          isStaleLegacyL1
-        ) {
-          onLog(`辅会话研判被拒（原事件已过窗、陈旧 L1 或远期越界）：${provider}`);
+
+      let explicitBasedOn = null;
+      if (input.basedOnEventAt !== undefined && input.basedOnEventAt !== null && input.basedOnEventAt !== '') {
+        explicitBasedOn = parseTimestamp(input.basedOnEventAt);
+        if (!Number.isFinite(explicitBasedOn)) {
+          return { success: false, accepted: false, applied: false, reason: 'invalid_based_on_event_at' };
+        }
+        if (explicitBasedOn > at + MAX_FUTURE_SKEW_MS) {
+          return { success: false, accepted: false, applied: false, reason: 'future_based_on_event_at' };
+        }
+      }
+
+      const matchedAt = matchedEvent ? parseTimestamp(matchedEvent.publishedAt ?? matchedEvent.at) : null;
+      if (matchedEvent && Number.isFinite(matchedAt) && Number.isFinite(explicitBasedOn) && explicitBasedOn > matchedAt + MINUTE_MS) {
+        onLog(`辅会话研判被拒（伪造依据时间晚于匹配原帖）：${provider}`);
+        return { success: false, accepted: false, applied: false, reason: 'expired_or_invalid_evidence' };
+      }
+      const evidenceAt = matchedEvent && Number.isFinite(matchedAt)
+        ? (Number.isFinite(explicitBasedOn) ? Math.min(explicitBasedOn, matchedAt) : matchedAt)
+        : (Number.isFinite(explicitBasedOn) ? explicitBasedOn : null);
+
+      // Unified evidence age cap & expired window match (with OR without eventId).
+      if ((level === 'L3' || level === 'L2') && Number.isFinite(evidenceAt) && (at - evidenceAt) > 48 * HOUR_MS) {
+        onLog(`辅会话研判被拒（证据已超过 48h）：${provider}`);
+        return { success: false, accepted: false, applied: false, reason: 'expired_or_invalid_evidence' };
+      }
+      if (!matchedEvent && Number.isFinite(evidenceAt)) {
+        const matchedExpiredAtSameTs = events.some((ev) => {
+          if (ev?.provider !== provider) return false;
+          const evPubAt = parseTimestamp(ev.publishedAt ?? ev.at);
+          const evWinEnd = parseTimestamp(ev.windowEndAt);
+          return Number.isFinite(evPubAt) && evPubAt === evidenceAt && Number.isFinite(evWinEnd) && evWinEnd <= at;
+        });
+        if (matchedExpiredAtSameTs) {
+          onLog(`辅会话研判被拒（依据时间匹配已过窗原事件）：${provider}`);
           return { success: false, accepted: false, applied: false, reason: 'expired_or_invalid_evidence' };
         }
       }
-      matchedEvent = anyMatch;
-    }
 
-    let explicitBasedOn = null;
-    if (input.basedOnEventAt !== undefined && input.basedOnEventAt !== null && input.basedOnEventAt !== '') {
-      explicitBasedOn = parseTimestamp(input.basedOnEventAt);
-      if (!Number.isFinite(explicitBasedOn)) {
-        return { success: false, accepted: false, applied: false, reason: 'invalid_based_on_event_at' };
+      // Check optional clearGeneration guard.
+      if (input.expectedClearGeneration !== undefined && input.expectedClearGeneration !== null) {
+        const currentGen = Number.isInteger(clearGeneration[provider]) ? clearGeneration[provider] : 0;
+        if (!Number.isInteger(input.expectedClearGeneration) || input.expectedClearGeneration !== currentGen) {
+          onLog(`辅会话研判被拒（清除代次已过期）：${provider}`);
+          return { success: false, accepted: false, applied: false, reason: 'stale_after_clear' };
+        }
       }
-      if (explicitBasedOn > at + MAX_FUTURE_SKEW_MS) {
-        return { success: false, accepted: false, applied: false, reason: 'future_based_on_event_at' };
+
+      // Reject late or ungrounded replies after clearAuxReport even when events[] is empty.
+      const providerClearedAt = clearedAt[provider];
+      if (Number.isFinite(providerClearedAt)) {
+        if (
+          receivedAt <= providerClearedAt ||
+          at <= providerClearedAt ||
+          evidenceAt === null ||
+          evidenceAt <= providerClearedAt
+        ) {
+          onLog(`辅会话研判被拒（晚于清除基线或缺少清除后依据时间）：${provider}`);
+          return { success: false, accepted: false, applied: false, reason: 'stale_after_clear' };
+        }
       }
-    }
 
-    const matchedAt = matchedEvent ? parseTimestamp(matchedEvent.publishedAt ?? matchedEvent.at) : null;
-    if (matchedEvent && Number.isFinite(matchedAt) && Number.isFinite(explicitBasedOn) && explicitBasedOn > matchedAt + MINUTE_MS) {
-      onLog(`辅会话研判被拒（伪造依据时间晚于匹配原帖）：${provider}`);
-      return { success: false, accepted: false, applied: false, reason: 'expired_or_invalid_evidence' };
-    }
-    const evidenceAt = matchedEvent && Number.isFinite(matchedAt)
-      ? (Number.isFinite(explicitBasedOn) ? Math.min(explicitBasedOn, matchedAt) : matchedAt)
-      : (Number.isFinite(explicitBasedOn) ? explicitBasedOn : null);
-
-    // Reject late or ungrounded replies after clearAuxReport even when events[] is empty.
-    const providerClearedAt = clearedAt[provider];
-    if (Number.isFinite(providerClearedAt)) {
-      if (at <= providerClearedAt || evidenceAt === null || evidenceAt <= providerClearedAt) {
-        onLog(`辅会话研判被拒（晚于清除基线或缺少清除后依据时间）：${provider}`);
-        return { success: false, accepted: false, applied: false, reason: 'stale_after_clear' };
-      }
-    }
-
-    // Compare against latest raw 3-source event & active local_jump baseline.
-    const latestBaselineAt = latestPlatformBaselineAt(provider, at);
-    if (evidenceAt === null && latestBaselineAt !== null) {
-      onLog(`辅会话研判被拒（缺少依据时间基线）：${provider}`);
-      return { success: false, accepted: false, applied: false, reason: 'missing_evidence_baseline' };
-    }
-    if (Number.isFinite(evidenceAt) && Number.isFinite(latestBaselineAt) && evidenceAt < latestBaselineAt) {
-      onLog(`辅会话研判被拒（旧报覆新）：${provider}`);
-      return { success: false, accepted: false, applied: false, reason: 'superseded_by_newer_evidence' };
-    }
-
-    // Compare against currently active unexpired aux report.
-    const existing = activeReports[provider];
-    if (existing && (!Number.isFinite(existing.expiresAt) || existing.expiresAt > at)) {
-      const existingAt = Number.isFinite(existing.basedOnEventAt)
-        ? existing.basedOnEventAt
-        : (Number.isFinite(existing.reportedAt) ? existing.reportedAt : null);
-      if (evidenceAt === null && Number.isFinite(existing.basedOnEventAt)) {
-        onLog(`辅会话研判被拒（已有基于原帖的裁决，新报缺少依据时间）：${provider}`);
+      // Compare against latest raw 3-source event & active local_jump baseline.
+      const latestBaselineAt = latestPlatformBaselineAt(provider, at);
+      if (evidenceAt === null && latestBaselineAt !== null) {
+        onLog(`辅会话研判被拒（缺少依据时间基线）：${provider}`);
         return { success: false, accepted: false, applied: false, reason: 'missing_evidence_baseline' };
       }
-      const incomingAt = Number.isFinite(evidenceAt) ? evidenceAt : at;
-      if (existingAt !== null && incomingAt < existingAt) {
-        onLog(`辅会话研判被拒（晚到旧辅报）：${provider}`);
+      if (Number.isFinite(evidenceAt) && Number.isFinite(latestBaselineAt) && evidenceAt < latestBaselineAt) {
+        onLog(`辅会话研判被拒（旧报覆新）：${provider}`);
         return { success: false, accepted: false, applied: false, reason: 'superseded_by_newer_evidence' };
       }
-    }
 
-    const expiresAt = Number.isFinite(parsedWindowEnd) && parsedWindowEnd > at
-      ? parsedWindowEnd
-      : (ttlHours > 0 ? at + ttlHours * HOUR_MS : at);
-    const summary = truncateText(input.summary || `${level} 研判（${mode}）`, SUMMARY_MAX_LEN);
-    const sourceUrl = sanitizeSafeUrl(input.sourceUrl);
-    const eventId = rawEventId || `aux:${provider}:${at}`;
+      // Compare against currently active unexpired aux report.
+      const existing = liveActiveReports[provider];
+      if (existing && (!Number.isFinite(existing.expiresAt) || existing.expiresAt > at)) {
+        const existingAt = Number.isFinite(existing.basedOnEventAt)
+          ? existing.basedOnEventAt
+          : (Number.isFinite(existing.reportedAt) ? existing.reportedAt : null);
+        if (evidenceAt === null && Number.isFinite(existing.basedOnEventAt)) {
+          onLog(`辅会话研判被拒（已有基于原帖的裁决，新报缺少依据时间）：${provider}`);
+          return { success: false, accepted: false, applied: false, reason: 'missing_evidence_baseline' };
+        }
+        const incomingAt = Number.isFinite(evidenceAt) ? evidenceAt : at;
+        if (existingAt !== null && incomingAt < existingAt) {
+          onLog(`辅会话研判被拒（晚到旧辅报）：${provider}`);
+          return { success: false, accepted: false, applied: false, reason: 'superseded_by_newer_evidence' };
+        }
+      }
 
-    const report = {
-      eventId,
-      provider,
-      level,
-      confidence,
-      mode,
-      summary,
-      sourceUrl,
-      basedOnEventAt: evidenceAt,
-      windowEndAt: Number.isFinite(parsedWindowEnd) ? parsedWindowEnd : null,
-      ttlHours,
-      reportedAt: at,
-      expiresAt,
-      judgedBy: 'aux',
-    };
+      const expiresAt = Number.isFinite(parsedWindowEnd) && parsedWindowEnd > at
+        ? parsedWindowEnd
+        : (ttlHours > 0 ? at + ttlHours * HOUR_MS : at);
+      const summary = truncateText(input.summary || `${level} 研判（${mode}）`, SUMMARY_MAX_LEN);
+      const sourceUrl = sanitizeSafeUrl(input.sourceUrl);
+      const eventId = rawEventId ? sanitizeSafeExternalId(rawEventId, 'aux') : `aux:${provider}:${at}`;
 
-    // Persist local copies FIRST without mutating memory; NEVER mutate events[].
-    const nextActiveReports = { ...activeReports, [provider]: report };
-    const nextReviewedEventIds = reviewedEventIds.includes(eventId)
-      ? reviewedEventIds
-      : [...reviewedEventIds, eventId].slice(-REVIEWED_IDS_LIMIT);
-    try {
-      await storage?.set?.(INTEL_STORAGE_KEY, buildStoragePayload({
-        nextActiveReports,
-        nextReviewedEventIds,
-      }));
-    } catch {
-      onLog(`辅会话研判落盘失败（写盘异常）：${provider}`);
-      return { success: false, accepted: false, applied: false, code: 'storage_error', reason: '保存辅会话研判失败' };
-    }
+      const report = {
+        eventId,
+        provider,
+        level,
+        confidence,
+        mode,
+        summary,
+        sourceUrl,
+        basedOnEventAt: evidenceAt,
+        windowEndAt: Number.isFinite(parsedWindowEnd) ? parsedWindowEnd : null,
+        ttlHours,
+        reportedAt: at,
+        expiresAt,
+        judgedBy: 'aux',
+      };
 
-    activeReports = nextActiveReports;
-    reviewedEventIds = nextReviewedEventIds;
-    onLog(`辅会话研判落盘：${provider} → ${level}/${mode}（${confidence}分）`);
-    onChanged();
-    return { success: true, accepted: true, applied: true, report };
+      // Persist local copies FIRST without mutating memory; NEVER mutate events[].
+      const nextActiveReports = { ...liveActiveReports, [provider]: report };
+      const nextReviewedEventIds = reviewedEventIds.includes(eventId)
+        ? reviewedEventIds
+        : [...reviewedEventIds, eventId].slice(-REVIEWED_IDS_LIMIT);
+      try {
+        await storage?.set?.(INTEL_STORAGE_KEY, buildStoragePayload({
+          nextActiveReports,
+          nextReviewedEventIds,
+        }));
+      } catch {
+        onLog(`辅会话研判落盘失败（写盘异常）：${provider}`);
+        return { success: false, accepted: false, applied: false, code: 'storage_error', reason: '保存辅会话研判失败' };
+      }
+
+      activeReports = nextActiveReports;
+      reviewedEventIds = nextReviewedEventIds;
+      onLog(`辅会话研判落盘：${provider} → ${level}/${mode}（${confidence}分）`);
+      onChanged();
+      return { success: true, accepted: true, applied: true, report };
+    });
   }
 
   async function clearAuxReport(provider = 'all') {
@@ -1275,41 +1385,44 @@ export function createResetIntel({
     if (!parsedTarget) {
       return { success: false, code: 'invalid_platform', reason: '无效平台参数（仅支持 all / codex / antigravity）' };
     }
-    const at = now();
-    const targets = parsedTarget === 'all' ? ['codex', 'antigravity'] : [parsedTarget];
-    const nextActiveReports = { ...activeReports };
-    const nextClearedAt = { ...clearedAt };
-    const nextClearGeneration = { ...clearGeneration };
-    for (const p of targets) {
-      nextActiveReports[p] = null;
-      nextClearedAt[p] = at;
-      nextClearGeneration[p] = (Number.isInteger(nextClearGeneration[p]) ? nextClearGeneration[p] : 0) + 1;
-    }
+    return enqueueIntelWrite(async () => {
+      const at = now();
+      const targets = parsedTarget === 'all' ? ['codex', 'antigravity'] : [parsedTarget];
+      const nextActiveReports = { ...activeReports };
+      const nextClearedAt = { ...clearedAt };
+      const nextClearGeneration = { ...clearGeneration };
+      for (const p of targets) {
+        nextActiveReports[p] = null;
+        nextClearedAt[p] = at;
+        nextClearGeneration[p] = (Number.isInteger(nextClearGeneration[p]) ? nextClearGeneration[p] : 0) + 1;
+      }
 
-    // Persist FIRST before mutating memory or notifying.
-    try {
-      await storage?.set?.(INTEL_STORAGE_KEY, buildStoragePayload({
-        nextActiveReports,
-        nextClearedAt,
-        nextClearGeneration,
-      }));
-    } catch {
-      onLog(`清除辅会话研判失败（写盘异常）：${parsedTarget}`);
-      return { success: false, code: 'storage_error', reason: '清除状态持久化失败' };
-    }
+      // Persist FIRST before mutating memory or notifying.
+      try {
+        await storage?.set?.(INTEL_STORAGE_KEY, buildStoragePayload({
+          nextActiveReports,
+          nextClearedAt,
+          nextClearGeneration,
+        }));
+      } catch {
+        onLog(`清除辅会话研判失败（写盘异常）：${parsedTarget}`);
+        return { success: false, code: 'storage_error', reason: '清除状态持久化失败' };
+      }
 
-    activeReports = nextActiveReports;
-    clearedAt = nextClearedAt;
-    clearGeneration = nextClearGeneration;
-    onLog(parsedTarget === 'all' ? '已清除全部辅会话研判覆盖，恢复三源判定' : `已清除 ${parsedTarget} 辅会话研判覆盖，恢复三源判定`);
-    onChanged();
-    return { success: true, cleared: targets, clearGeneration: { ...clearGeneration } };
+      activeReports = nextActiveReports;
+      clearedAt = nextClearedAt;
+      clearGeneration = nextClearGeneration;
+      onLog(parsedTarget === 'all' ? '已清除全部辅会话研判覆盖，恢复三源判定' : `已清除 ${parsedTarget} 辅会话研判覆盖，恢复三源判定`);
+      onChanged();
+      return { success: true, cleared: targets, clearGeneration: { ...clearGeneration } };
+    });
   }
 
   /**
    * Resolve effective intel for a platform:
    * unexpired aux report in activeReports wins unless superseded by ANY strictly newer
    * raw primary event (including ordinary L1 completed-reset posts) or active local_jump.
+   * Raw non-L0 candidates older than latestRawBaselineAt are suppressed independently of aux TTL.
    */
   function getEffectiveIntelForPlatform(provider, at = now()) {
     const p = normalizeProvider(provider);
@@ -1321,6 +1434,10 @@ export function createResetIntel({
     const candidates = [];
     for (const jump of localJumps) {
       if (jump?.provider === p && (!Number.isFinite(jump.expiresAt) || jump.expiresAt > at)) {
+        const jt = parseTimestamp(jump.publishedAt ?? jump.at);
+        if (Number.isFinite(latestRawBaselineAt) && Number.isFinite(jt) && jt < latestRawBaselineAt && jump.level !== 'L0') {
+          continue;
+        }
         candidates.push(jump);
       }
     }
@@ -1335,6 +1452,9 @@ export function createResetIntel({
         ev.mode !== 'none' &&
         (!Number.isFinite(ev.expiresAt) || ev.expiresAt > at)
       ) {
+        if (Number.isFinite(latestRawBaselineAt) && Number.isFinite(pubAt) && pubAt < latestRawBaselineAt && ev.level !== 'L0') {
+          continue;
+        }
         candidates.push(ev);
       }
     }
@@ -1353,9 +1473,8 @@ export function createResetIntel({
       (!Number.isFinite(auxReport.expiresAt) || auxReport.expiresAt > at) &&
       (!Number.isFinite(providerClearedAt) || (Number.isFinite(auxReport.reportedAt) && auxReport.reportedAt > providerClearedAt)),
     );
-    let auxSupersededByNewerRaw = false;
     if (auxStillValid) {
-      auxSupersededByNewerRaw = latestRawBaselineAt !== null && (
+      const auxSupersededByNewerRaw = latestRawBaselineAt !== null && (
         (Number.isFinite(auxReport.basedOnEventAt) && latestRawBaselineAt > auxReport.basedOnEventAt) ||
         (!Number.isFinite(auxReport.basedOnEventAt) && Number.isFinite(auxReport.reportedAt) && latestRawBaselineAt > auxReport.reportedAt) ||
         (Number.isFinite(auxReport.reportedAt) && latestRawBaselineAt > auxReport.reportedAt)
@@ -1384,10 +1503,6 @@ export function createResetIntel({
     }
 
     if (!best) return null;
-    // If a newer raw L1 post superseded the aux verdict, do not resurrect an older sprint candidate.
-    if (auxSupersededByNewerRaw && Number.isFinite(latestRawBaselineAt) && Number.isFinite(best.at) && best.at < latestRawBaselineAt && best.level !== 'L0') {
-      return null;
-    }
 
     let displaySummary = best.summary || best.title;
     if (best.level === 'L0' && best.mode === 'cooldown' && Number.isFinite(best.at) && (at - best.at) >= 2 * HOUR_MS) {
@@ -1431,11 +1546,21 @@ export function createResetIntel({
   }
 
   function getUnreviewedAuxEvents(at = now()) {
+    pruneExpired(at);
     return events.filter((ev) => {
       if (ev?.needsAuxReview !== true) return false;
       if (Number.isFinite(ev.expiresAt) && ev.expiresAt <= at) return false;
       if (reviewedEventIds.includes(ev.eventId)) return false;
       const evAt = parseTimestamp(ev.publishedAt ?? ev.at);
+      const providerClearedAt = clearedAt[ev.provider];
+      if (Number.isFinite(providerClearedAt) && (evAt === null || evAt <= providerClearedAt)) return false;
+      const activeRep = activeReports[ev.provider];
+      if (activeRep && (!Number.isFinite(activeRep.expiresAt) || activeRep.expiresAt > at)) {
+        const repBasisAt = Number.isFinite(activeRep.basedOnEventAt)
+          ? activeRep.basedOnEventAt
+          : (Number.isFinite(activeRep.reportedAt) ? activeRep.reportedAt : null);
+        if (Number.isFinite(repBasisAt) && Number.isFinite(evAt) && repBasisAt >= evAt) return false;
+      }
       const latestAt = latestPlatformBaselineAt(ev.provider, at);
       if (Number.isFinite(evAt) && Number.isFinite(latestAt) && evAt < latestAt) return false;
       const dispatchedAt = dispatchedAuxEvents[ev.eventId];
@@ -1446,18 +1571,24 @@ export function createResetIntel({
 
   async function markAuxDispatched(eventIds = [], at = now()) {
     await ready;
-    for (const id of eventIds) {
-      const cleaned = cleanText(id);
-      if (cleaned) dispatchedAuxEvents[cleaned] = at;
-    }
-    pruneDispatchedMap();
-    await persist();
+    return enqueueIntelWrite(async () => {
+      const nextDispatchedAuxEvents = { ...dispatchedAuxEvents };
+      for (const id of eventIds) {
+        const cleaned = cleanText(id);
+        if (cleaned) nextDispatchedAuxEvents[cleaned] = at;
+      }
+      const pruned = pruneDispatchedObject(nextDispatchedAuxEvents);
+      try {
+        await storage?.set?.(INTEL_STORAGE_KEY, buildStoragePayload({ nextDispatchedAuxEvents: pruned }));
+      } catch { /* ignore best-effort persist */ }
+      dispatchedAuxEvents = pruned;
+    });
   }
 
   function snapshot() {
     const at = now();
     pruneExpired(at);
-    return {
+    return redactValue({
       loaded,
       lastFetchedAt,
       fetching,
@@ -1488,7 +1619,7 @@ export function createResetIntel({
       clearedAt: { ...clearedAt },
       clearGeneration: { ...clearGeneration },
       averages: { ...averages },
-    };
+    });
   }
 
   return {

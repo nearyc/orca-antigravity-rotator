@@ -1,7 +1,7 @@
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { cleanRedactedText, redactSensitiveText, sanitizeSafeUrl } from './redact.mjs';
+import { cleanRedactedText, redactSensitiveText, redactValue, sanitizeSafeUrl } from './redact.mjs';
 import { cleanText } from './switch-history.mjs';
 import {
   computeEstimatedDaysLeft,
@@ -20,7 +20,12 @@ const DELIVERED_INTEL_TTL_MS = 7 * DAY_MS;
 const REC_KEYS = ['astra', 'helium', 'neon', 'webNeon'];
 const REC_ALLOWED_FIELDS = new Set([...REC_KEYS, 'reason', 'updatedBy', 'expectedVersion']);
 
-export const RECOMMENDATION_SCOPE_NOTE = '囊括 Bot 与 worker（原生子代理不计入，按需自调）；仅为软推荐，非卡死上限';
+export const RECOMMENDATION_SCOPE_NOTE = '囊括对应模型的 Bot、worker 与子代理；仅为软推荐，非卡死上限';
+
+function localDateKey(ms) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
 
 export const DEFAULT_RECOMMENDATION = Object.freeze({
   astra: null,
@@ -449,11 +454,15 @@ export function summarizePlatformPool(platform, state, at = Date.now(), staleMs 
   }
   const usableCount = usableAccounts.length;
 
-  const avg = (arr) => (arr.length ? Math.round(arr.reduce((s, v) => s + v, 0) / arr.length) : null);
-  const avgFiveHour = avg(fiveHourValues);
-  const avgWeekly = avg(weeklyValues);
-  const avgEffectiveRemaining = avg(effectiveValues);
-  const maxEffectiveRemaining = effectiveValues.length ? Math.max(...effectiveValues) : null;
+  const avgRaw = (arr) => (arr.length ? arr.reduce((s, v) => s + v, 0) / arr.length : null);
+  const avgFiveHourRaw = avgRaw(fiveHourValues);
+  const avgWeeklyRaw = avgRaw(weeklyValues);
+  const avgEffectiveRaw = avgRaw(effectiveValues);
+  const maxEffectiveRaw = effectiveValues.length ? Math.max(...effectiveValues) : null;
+  const avgFiveHour = avgFiveHourRaw !== null ? Math.round(avgFiveHourRaw) : null;
+  const avgWeekly = avgWeeklyRaw !== null ? Math.round(avgWeeklyRaw) : null;
+  const avgEffectiveRemaining = avgEffectiveRaw !== null ? Math.round(avgEffectiveRaw) : null;
+  const maxEffectiveRemaining = maxEffectiveRaw;
   const hasHealthyUsableAccount = effectiveValues.some((v) => v >= 10);
   const nextRecoveryAt = computeNextRecoveryAt(platform, schedulableAccounts, at);
 
@@ -481,9 +490,13 @@ export function summarizePlatformPool(platform, state, at = Date.now(), staleMs 
     eligibleCount,
     quarantinedCount,
     avgFiveHour,
+    avgFiveHourRaw,
     avgWeekly,
+    avgWeeklyRaw,
     avgEffectiveRemaining,
+    avgEffectiveRaw,
     maxEffectiveRemaining,
+    maxEffectiveRaw,
     hasHealthyUsableAccount,
     nextRecoveryAt,
     stale,
@@ -538,10 +551,12 @@ function buildHighlights(codex, agy) {
 function isPoolExhausted(pool) {
   if (pool.usableCount === 0) return true;
   if (pool.hasHealthyUsableAccount === true) return false;
-  if (pool.avgEffectiveRemaining !== null && pool.avgEffectiveRemaining !== undefined) {
-    return pool.avgEffectiveRemaining < 10;
+  const eff = pool.avgEffectiveRaw ?? pool.avgEffectiveRemaining;
+  if (eff !== null && eff !== undefined) {
+    return eff < 10;
   }
-  return pool.avgFiveHour !== null && pool.avgFiveHour < 10;
+  const fh = pool.avgFiveHourRaw ?? pool.avgFiveHour;
+  return fh !== null && fh !== undefined && fh < 10;
 }
 
 function resolveHealth(codex, agy) {
@@ -552,16 +567,18 @@ function resolveHealth(codex, agy) {
   if ((codex.usableCount === 0 && agy.usableCount === 0) || (q1Blocked && codexExhausted) || (codexExhausted && agyExhausted)) {
     return 'critical';
   }
-  const codexEff = codex.avgEffectiveRemaining ?? codex.avgFiveHour;
-  const agyEff = agy.avgEffectiveRemaining ?? agy.avgFiveHour;
+  const codexEff = codex.avgEffectiveRaw ?? codex.avgEffectiveRemaining ?? codex.avgFiveHourRaw ?? codex.avgFiveHour;
+  const agyEff = agy.avgEffectiveRaw ?? agy.avgEffectiveRemaining ?? agy.avgFiveHourRaw ?? agy.avgFiveHour;
+  const codexWk = codex.avgWeeklyRaw ?? codex.avgWeekly;
+  const agyWk = agy.avgWeeklyRaw ?? agy.avgWeekly;
   if (
     q1Blocked ||
     codexExhausted ||
     agyExhausted ||
-    (codexEff !== null && codexEff < 20) ||
-    (agyEff !== null && agyEff < 20) ||
-    (codex.avgWeekly !== null && codex.avgWeekly < 20) ||
-    (agy.avgWeekly !== null && agy.avgWeekly < 20)
+    (codexEff !== null && codexEff !== undefined && codexEff < 20) ||
+    (agyEff !== null && agyEff !== undefined && agyEff < 20) ||
+    (codexWk !== null && codexWk !== undefined && codexWk < 20) ||
+    (agyWk !== null && agyWk !== undefined && agyWk < 20)
   ) {
     return 'degraded';
   }
@@ -619,6 +636,7 @@ export function evaluatePoolMonitor({
 
   return {
     updatedAt: now,
+    dayKey: localDateKey(now),
     stale,
     stalePlatforms,
     health,
@@ -634,18 +652,34 @@ export function evaluatePoolMonitor({
 
 function nextExhaustedHysteresis(wasExhausted, pool) {
   const enteredExhausted = isPoolExhausted(pool);
-  const recoveryMetric = pool.avgEffectiveRemaining !== null && pool.avgEffectiveRemaining !== undefined
-    ? pool.avgEffectiveRemaining
-    : (pool.avgFiveHour !== null ? pool.avgFiveHour : pool.avgWeekly);
+  const recoveryMetric = pool.avgEffectiveRaw ?? pool.avgEffectiveRemaining
+    ?? pool.avgFiveHourRaw ?? pool.avgFiveHour
+    ?? pool.avgWeeklyRaw ?? pool.avgWeekly;
+  const maxEff = pool.maxEffectiveRaw ?? pool.maxEffectiveRemaining;
   const reachedRecovery = pool.usableCount > 0 && (
-    (recoveryMetric !== null && recoveryMetric >= 25) ||
-    (pool.maxEffectiveRemaining !== null && pool.maxEffectiveRemaining >= 25 && pool.hasHealthyUsableAccount)
+    (recoveryMetric !== null && recoveryMetric !== undefined && recoveryMetric >= 25) ||
+    (maxEff !== null && maxEff !== undefined && maxEff >= 25 && pool.hasHealthyUsableAccount)
   );
   if (wasExhausted) {
-    // Strict hysteresis deadband: MUST stay exhausted throughout 10..24% until >= 25%!
+    // Strict hysteresis deadband: MUST stay exhausted throughout 10..24.99% until >= 25%!
     return !reachedRecovery;
   }
   return enteredExhausted;
+}
+
+function buildPoolHeadline(label, pool, kind, q1Summary) {
+  const verb = kind === 'recovered' ? '恢复至' : '降至';
+  if (pool.usableCount === 0) {
+    return `${label} ${kind === 'recovered' ? '恢复可用' : '均余降至 0（无可用号）'} · q1 ${q1Summary}`;
+  }
+  if (pool.avgFiveHour === null) {
+    const val = pool.avgWeekly ?? pool.avgEffectiveRemaining ?? '—';
+    return `${label} 周均余${verb} ${val}% · q1 ${q1Summary}`;
+  }
+  if (pool.avgFiveHour === 0 && (pool.avgEffectiveRemaining ?? 0) > 0) {
+    return `${label} 有效均余${verb} ${pool.avgEffectiveRemaining}%（可用 ${pool.usableCount} 号） · q1 ${q1Summary}`;
+  }
+  return `${label} 5h 均余${verb} ${pool.avgFiveHour}% · q1 ${q1Summary}`;
 }
 
 function buildPendingAlerts(observed, delivered, evalResult) {
@@ -663,15 +697,14 @@ function buildPendingAlerts(observed, delivered, evalResult) {
     alerts.push({
       eventKey: 'codex_exhausted',
       severity: 'critical',
-      headline: `Codex 5h 均余降至 ${codex.usableCount === 0 ? '0（无可用号）' : `${codex.avgFiveHour}%`} · q1 ${q1Summary}`,
+      headline: buildPoolHeadline('Codex', codex, 'exhausted', q1Summary),
       commitDelivered: (d) => { d.codexExhausted = true; },
     });
   } else if (!observed.codexExhausted && delivered.codexExhausted) {
-    const recText = codex.avgFiveHour !== null ? `${codex.avgFiveHour}%` : `周 ${codex.avgWeekly ?? '—'}%`;
     alerts.push({
       eventKey: 'codex_recovered',
       severity: 'info',
-      headline: `Codex 5h 均余恢复至 ${recText} · q1 ${q1Summary}`,
+      headline: buildPoolHeadline('Codex', codex, 'recovered', q1Summary),
       commitDelivered: (d) => { d.codexExhausted = false; },
     });
   }
@@ -680,14 +713,14 @@ function buildPendingAlerts(observed, delivered, evalResult) {
     alerts.push({
       eventKey: 'agy_exhausted',
       severity: 'critical',
-      headline: `AGY 5h 均余降至 ${agy.usableCount === 0 ? '0（无可用号）' : `${agy.avgFiveHour}%`} · q1 ${q1Summary}`,
+      headline: buildPoolHeadline('AGY', agy, 'exhausted', q1Summary),
       commitDelivered: (d) => { d.agyExhausted = true; },
     });
   } else if (!observed.agyExhausted && delivered.agyExhausted) {
     alerts.push({
       eventKey: 'agy_recovered',
       severity: 'info',
-      headline: `AGY 5h 均余恢复至 ${agy.avgFiveHour ?? '—'}% · q1 ${q1Summary}`,
+      headline: buildPoolHeadline('AGY', agy, 'recovered', q1Summary),
       commitDelivered: (d) => { d.agyExhausted = false; },
     });
   }
@@ -758,6 +791,7 @@ function buildDiskFingerprint(result, recommendation, recommendationVersion, rec
     codexNextRec: result.platforms.codex.nextRecoveryAt,
     codexUsageToday: result.platforms.codex.usage?.todayTotalTokens,
     codexUsageWeek: result.platforms.codex.usage?.weekTotalTokens,
+    codexCacheHit: result.platforms.codex.usage?.todayCacheHitRate ?? null,
     agyUsable: result.platforms.antigravity.usableCount,
     agy5h: result.platforms.antigravity.avgFiveHour,
     agyEff: result.platforms.antigravity.avgEffectiveRemaining,
@@ -765,6 +799,7 @@ function buildDiskFingerprint(result, recommendation, recommendationVersion, rec
     agyNextRec: result.platforms.antigravity.nextRecoveryAt,
     agyUsageToday: result.platforms.antigravity.usage?.todayTotalTokens,
     agyUsageWeek: result.platforms.antigravity.usage?.weekTotalTokens,
+    agyCacheHit: result.platforms.antigravity.usage?.todayCacheHitRate ?? null,
     q1Status: result.platforms.codex.q1?.status,
     codexIntel: result.platforms.codex.resetIntel,
     agyIntel: result.platforms.antigravity.resetIntel,
@@ -776,22 +811,77 @@ function buildDiskFingerprint(result, recommendation, recommendationVersion, rec
   });
 }
 
-function toCompactMonitor(result, recommendation, recommendationVersion, recommendationHistory, platformFilter = null) {
-  const platforms = platformFilter
-    ? { [platformFilter]: result.platforms[platformFilter] }
-    : result.platforms;
+function scrubRolloverUsage(usage, platform) {
+  const base = usage && typeof usage === 'object' ? { ...usage } : {};
+  if (platform === 'codex') {
+    return {
+      ...base,
+      available: false,
+      stale: true,
+      staleReason: 'day_rollover',
+      todayTotalTokens: null,
+      todayOauthTokens: null,
+      todayApiKeyTokens: null,
+      todayInputTokens: null,
+      todayCachedTokens: null,
+      todayCacheHitRate: null,
+      todayRequests: null,
+      todayFailures: null,
+      estimatedDaysLeft: null,
+    };
+  }
   return {
-    updatedAt: result.updatedAt,
-    stale: result.stale,
-    stalePlatforms: [...(result.stalePlatforms || [])],
-    health: result.health,
-    healthLabel: result.healthLabel,
-    highlights: [...result.highlights],
+    ...base,
+    available: false,
+    stale: true,
+    staleReason: 'day_rollover',
+    todayTotalTokens: null,
+    todayNeonTokens: null,
+    todayHeliumTokens: null,
+    todayOtherTokens: null,
+    todayNeonEquivalentTokens: null,
+    todayInputTokens: null,
+    todayCacheReadTokens: null,
+    todayCacheHitRate: null,
+    estimatedDaysLeft: null,
+  };
+}
+
+function scrubRolloverUsageIfNeeded(result, at = Date.now()) {
+  if (!result || typeof result !== 'object') return result;
+  if (!result.dayKey || result.dayKey === localDateKey(at)) return result;
+  return {
+    ...result,
+    platforms: {
+      codex: {
+        ...result.platforms.codex,
+        usage: scrubRolloverUsage(result.platforms.codex?.usage, 'codex'),
+      },
+      antigravity: {
+        ...result.platforms.antigravity,
+        usage: scrubRolloverUsage(result.platforms.antigravity?.usage, 'antigravity'),
+      },
+    },
+  };
+}
+
+function toCompactMonitor(result, recommendation, recommendationVersion, recommendationHistory, platformFilter = null, at = Date.now()) {
+  const view = scrubRolloverUsageIfNeeded(result, at);
+  const platforms = platformFilter
+    ? { [platformFilter]: view.platforms[platformFilter] }
+    : view.platforms;
+  return redactValue({
+    updatedAt: view.updatedAt,
+    stale: view.stale,
+    stalePlatforms: [...(view.stalePlatforms || [])],
+    health: view.health,
+    healthLabel: view.healthLabel,
+    highlights: [...view.highlights],
     platforms,
     recommendationVersion,
     recommendation: cloneRecommendation(recommendation, recommendationVersion),
     recommendationHistory: recommendationHistory.slice(0, COMPACT_HISTORY_LIMIT).map(cloneHistoryEntry),
-  };
+  });
 }
 
 function pickAllowedRecInput(input, allowManualOverride) {
@@ -984,7 +1074,7 @@ export function createPoolMonitor({
     const fp = buildDiskFingerprint(result, recommendation, recommendationVersion, recommendationHistory);
     if (fp === lastDiskFingerprint) return;
     try {
-      writePolicySnapshotAtomic(snapshotPath, toCompactMonitor(result, recommendation, recommendationVersion, recommendationHistory));
+      writePolicySnapshotAtomic(snapshotPath, toCompactMonitor(result, recommendation, recommendationVersion, recommendationHistory, null, now()));
       lastDiskFingerprint = fp;
     } catch (err) {
       appendLog('error', `无法写入监控快照：${cleanRedactedText(err?.message || 'IO_ERR', 120)}`);
@@ -1125,6 +1215,8 @@ export function createPoolMonitor({
   }
 
   function snapshot() {
+    const at = now();
+    const view = scrubRolloverUsageIfNeeded(lastEval, at);
     const intelSnap = intel?.snapshot ? intel.snapshot() : {
       lastFetchedAt: null,
       fetching: false,
@@ -1132,17 +1224,17 @@ export function createPoolMonitor({
       events: [],
       localJumps: [],
     };
-    return {
-      updatedAt: lastEval.updatedAt,
+    return redactValue({
+      updatedAt: view.updatedAt,
       nextCheckAt,
-      stale: lastEval.stale,
-      stalePlatforms: [...(lastEval.stalePlatforms || [])],
-      health: lastEval.health,
-      healthLabel: lastEval.healthLabel,
-      highlights: [...lastEval.highlights],
+      stale: view.stale,
+      stalePlatforms: [...(view.stalePlatforms || [])],
+      health: view.health,
+      healthLabel: view.healthLabel,
+      highlights: [...view.highlights],
       platforms: {
-        codex: { ...lastEval.platforms.codex },
-        antigravity: { ...lastEval.platforms.antigravity },
+        codex: { ...view.platforms.codex },
+        antigravity: { ...view.platforms.antigravity },
       },
       recommendationVersion,
       recommendation: cloneRecommendation(recommendation, recommendationVersion),
@@ -1161,18 +1253,19 @@ export function createPoolMonitor({
       dispatchStats: dispatcher?.stats ? dispatcher.stats() : null,
       logs: [...logs],
       controlPort: getControlPort(),
-    };
+    });
   }
 
   function isEvalStale(at = now()) {
     if (lastEval.updatedAt === null || lastEval.stale) return true;
+    if (lastEval.dayKey && lastEval.dayKey !== localDateKey(at)) return true;
     const staleMs = Math.max(1, Number(config.staleMinutes) || 10) * MINUTE_MS;
     return (at - lastEval.updatedAt) > staleMs;
   }
 
   async function read() {
     await ready;
-    if (isEvalStale()) {
+    if (isEvalStale(now())) {
       await evaluate({ allowDispatch: false });
     }
     return snapshot();
@@ -1180,10 +1273,11 @@ export function createPoolMonitor({
 
   async function getCompactMonitor(platform = null) {
     await ready;
-    if (isEvalStale()) {
+    const at = now();
+    if (isEvalStale(at)) {
       await evaluate({ allowDispatch: false });
     }
-    return toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory, platform);
+    return toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory, platform, now());
   }
 
   async function refreshIntel() {
@@ -1489,17 +1583,19 @@ export function createPoolMonitor({
         success: false,
         accepted: false,
         applied: false,
+        ...(res?.code ? { code: res.code } : {}),
         reason: res?.reason || '情报上报被拒绝',
         snapshot: snapshot(),
       };
     }
     if (!disposed) await evaluate({ allowDispatch: true });
+    const compact = toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory, null, now());
     return {
       success: true,
       accepted: true,
       applied: true,
-      policy: toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory),
-      monitor: toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory),
+      policy: compact,
+      monitor: compact,
       snapshot: snapshot(),
     };
   }
@@ -1522,7 +1618,7 @@ export function createPoolMonitor({
     return {
       success: true,
       cleared: res.cleared,
-      monitor: toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory),
+      monitor: toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory, null, now()),
       snapshot: snapshot(),
     };
   }

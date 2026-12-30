@@ -86,7 +86,7 @@ export function formatManualOverridePushBody({ prev, next, reason, updatedBy }) 
     `变更：Astra ${formatSlot(prev?.astra)}→${formatSlot(next?.astra)} · Helium ${formatSlot(prev?.helium)}→${formatSlot(next?.helium)} · Neon ${formatSlot(prev?.neon)}→${formatSlot(next?.neon)} · Web ${formatSlot(prev?.webNeon)}→${formatSlot(next?.webNeon)}`,
     `操作：${singleLine(updatedBy || '手动覆盖', 60)}`,
     `备注：${singleLine(reason || '手动调整软推荐并发', 160)}`,
-    '囊括 Bot 与 worker（子代理不计入）；仅为软推荐非卡死上限，请据此调整后续调度并回写策略记录。',
+    '囊括对应模型的 Bot、worker 与子代理；仅为软推荐非卡死上限，请据此调整后续调度并回写策略记录。',
   ].join('\n');
 }
 
@@ -379,6 +379,7 @@ export function createSessionDispatcher({
     const normalizedKey = cleanText(eventKey || '') || 'status_alert';
     const isCritical = severity === 'critical';
     let reservedMain = false;
+    let countReserved = false;
     let usedCriticalBypass = false;
 
     if (!manual) {
@@ -402,6 +403,7 @@ export function createSessionDispatcher({
       inFlightMainEventKeys.add(normalizedKey);
       inFlightMainPushCount += 1;
       reservedMain = true;
+      countReserved = true;
       if (canCriticalBypass && effectiveCount >= maxDaily) {
         inFlightCriticalBypass = true;
         usedCriticalBypass = true;
@@ -422,10 +424,17 @@ export function createSessionDispatcher({
       }
 
       if (!manual) {
+        // Promote reserved count synchronously before await persist() to avoid double-counting during disk write.
         if (usedCriticalBypass) {
           state.criticalBypassUsedToday = true;
+          inFlightCriticalBypass = false;
+          usedCriticalBypass = false;
         }
         state.todayPushCount += 1;
+        if (countReserved) {
+          inFlightMainPushCount = Math.max(0, inFlightMainPushCount - 1);
+          countReserved = false;
+        }
         state.lastPushByEvent = { ...state.lastPushByEvent, [normalizedKey]: at };
       }
       state.lastPushAt = at;
@@ -437,8 +446,12 @@ export function createSessionDispatcher({
     } finally {
       if (reservedMain) {
         inFlightMainEventKeys.delete(normalizedKey);
+      }
+      if (countReserved) {
         inFlightMainPushCount = Math.max(0, inFlightMainPushCount - 1);
-        if (usedCriticalBypass) inFlightCriticalBypass = false;
+      }
+      if (usedCriticalBypass) {
+        inFlightCriticalBypass = false;
       }
     }
   }

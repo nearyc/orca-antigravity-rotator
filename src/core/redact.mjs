@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 const CTRL_MULTILINE_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
 const CTRL_SINGLE_RE = /[\u0000-\u001f\u007f]/g;
 
@@ -8,10 +10,11 @@ const GOOGLE_KEY_RE = /\bAIza[0-9A-Za-z_-]{16,}/g;
 const GITHUB_TOKEN_RE = /\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{16,})/g;
 const SLACK_TOKEN_RE = /\bxox[baprs]-[A-Za-z0-9-]{8,}/g;
 const SENSITIVE_KEY_NAME_RE = /^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|session[_-]?token|auth[_-]?token|cookie|token|secret|password|passwd|authorization)$/i;
-const KV_SECRET_RE = /(?<![A-Za-z0-9_])("?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|session[_-]?token|auth[_-]?token|cookie|token|secret|password|passwd|authorization)"?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;<>\]})]+)/gi;
+const KV_SECRET_RE = /(?<![A-Za-z0-9_])(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|session[_-]?token|auth[_-]?token|cookie|token|secret|password|passwd|authorization)["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;<>\]})]+)/gi;
 const SENSITIVE_PATH_RE = /\/(?:token|tokens|secret|secrets|apikey|api[_-]?key|auth|oauth|credentials?|password|passwd|session|cookie)(?:\/|$)/i;
 const LONG_TOKEN_SEG_RE = /(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9._~-]{24,}/;
-const STATUS_ID_PATH_RE = /\/status\/\d+(?:\/|$)/;
+const SAFE_EXTERNAL_ID_RE = /^[A-Za-z0-9:._-]{1,64}$/;
+const SAFE_ID_PREFIX_RE = /^[A-Za-z0-9_-]{1,16}$/;
 
 export function sanitizeSafeUrl(value) {
   if (typeof value !== 'string') return null;
@@ -40,12 +43,28 @@ export function sanitizeSafeUrl(value) {
       GOOGLE_KEY_RE.lastIndex = 0;
       GITHUB_TOKEN_RE.lastIndex = 0;
       SLACK_TOKEN_RE.lastIndex = 0;
-      if (LONG_TOKEN_SEG_RE.test(seg) && !STATUS_ID_PATH_RE.test(pathname)) return null;
+      if (LONG_TOKEN_SEG_RE.test(seg)) return null;
     }
     return `${parsed.origin}${pathname}`;
   } catch {
     return null;
   }
+}
+
+export function sanitizeSafeExternalId(rawId, prefix = 'ext') {
+  if (rawId === null || rawId === undefined) return '';
+  const text = String(rawId).replace(CTRL_SINGLE_RE, '').trim();
+  if (!text) return '';
+  if (
+    SAFE_EXTERNAL_ID_RE.test(text) &&
+    !LONG_TOKEN_SEG_RE.test(text) &&
+    redactSensitiveText(text) === text
+  ) {
+    return text;
+  }
+  const safePrefix = SAFE_ID_PREFIX_RE.test(String(prefix)) ? String(prefix) : 'ext';
+  const hash = createHash('sha256').update(text).digest('hex').slice(0, 16);
+  return `${safePrefix}_${hash}`;
 }
 
 export function redactSensitiveText(value) {

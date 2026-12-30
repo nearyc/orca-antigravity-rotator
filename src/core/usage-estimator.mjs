@@ -263,10 +263,20 @@ function readCodexLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, 
     const weekThreshold = isSeconds ? Math.floor(start7dMs / 1000) : start7dMs;
     const maxThreshold = isSeconds ? Math.floor(at / 1000) : at;
 
+    const bucketCols = db.prepare('PRAGMA table_info(request_usage_v1_buckets)').all();
+    const hasInputTokens = bucketCols.some((c) => c?.name === 'input_tokens');
+    const inputExpr = hasInputTokens
+      ? 'COALESCE(SUM(CASE WHEN timestamp >= ? THEN input_tokens ELSE 0 END), 0) AS today_input_tokens,'
+      : '0 AS today_input_tokens,';
+    const sqlParams = hasInputTokens
+      ? [todayThreshold, todayThreshold, todayThreshold, todayThreshold, todayThreshold, weekThreshold, maxThreshold]
+      : [todayThreshold, todayThreshold, todayThreshold, todayThreshold, weekThreshold, maxThreshold];
+
     const rows = db.prepare(`
       SELECT
         CASE WHEN account_id LIKE 'codex\\_apikey\\_%' ESCAPE '\\' OR account_id LIKE 'api-key-%' THEN 'api_key' ELSE 'oauth' END AS kind,
         COALESCE(SUM(CASE WHEN timestamp >= ? THEN total_tokens ELSE 0 END), 0) AS today_total_tokens,
+        ${inputExpr}
         COALESCE(SUM(CASE WHEN timestamp >= ? THEN cached_tokens ELSE 0 END), 0) AS today_cached_tokens,
         COALESCE(SUM(CASE WHEN timestamp >= ? THEN request_count ELSE 0 END), 0) AS today_request_count,
         COALESCE(SUM(CASE WHEN timestamp >= ? THEN failure_count ELSE 0 END), 0) AS today_failure_count,
@@ -274,10 +284,11 @@ function readCodexLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, 
       FROM request_usage_v1_buckets
       WHERE timestamp >= ? AND timestamp <= ?
       GROUP BY kind
-    `).all(todayThreshold, todayThreshold, todayThreshold, todayThreshold, weekThreshold, maxThreshold);
+    `).all(...sqlParams);
 
     let todayOauthTokens = 0;
     let todayApiKeyTokens = 0;
+    let todayInputTokens = 0;
     let todayCachedTokens = 0;
     let todayRequests = 0;
     let todayFailures = 0;
@@ -294,6 +305,7 @@ function readCodexLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, 
         todayOauthTokens += todayTotal;
         weekOauthTokens += weekTotal;
       }
+      if (hasInputTokens) todayInputTokens += safeNonNeg(row?.today_input_tokens);
       todayCachedTokens += safeNonNeg(row?.today_cached_tokens);
       todayRequests += safeNonNeg(row?.today_request_count);
       todayFailures += safeNonNeg(row?.today_failure_count);
@@ -301,6 +313,11 @@ function readCodexLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, 
 
     const todayTotalTokens = Math.round(todayOauthTokens + todayApiKeyTokens);
     const weekTotalTokens = Math.round(weekOauthTokens + weekApiKeyTokens);
+    const todayInputTokensRounded = hasInputTokens ? Math.round(todayInputTokens) : null;
+    const todayCachedTokensRounded = Math.round(todayCachedTokens);
+    const todayCacheHitRate = todayInputTokensRounded !== null && todayInputTokensRounded > 0
+      ? Math.max(0, Math.min(1, Math.round((todayCachedTokensRounded / todayInputTokensRounded) * 1000) / 1000))
+      : null;
 
     return {
       available: true,
@@ -309,7 +326,9 @@ function readCodexLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, 
       todayTotalTokens,
       todayOauthTokens: Math.round(todayOauthTokens),
       todayApiKeyTokens: Math.round(todayApiKeyTokens),
-      todayCachedTokens: Math.round(todayCachedTokens),
+      todayInputTokens: todayInputTokensRounded,
+      todayCachedTokens: todayCachedTokensRounded,
+      todayCacheHitRate,
       todayRequests: Math.round(todayRequests),
       todayFailures: Math.round(todayFailures),
       weekTotalTokens,
@@ -403,11 +422,14 @@ function parseScanCachePayload(obj, dedupMap, convId = '', { start7dMs = -Infini
       || resolveScanString(strings, row[1])
       || resolveScanString(strings, row[2])
       || '';
-    const tokens = safeNonNeg(row[7])
+    const inputTokens = safeNonNeg(row[7]);
+    const cacheReadTokens = safeNonNeg(row[10]);
+    const cacheWriteTokens = safeNonNeg(row[11]);
+    const tokens = inputTokens
       + safeNonNeg(row[8])
       + safeNonNeg(row[9])
-      + safeNonNeg(row[10])
-      + safeNonNeg(row[11]);
+      + cacheReadTokens
+      + cacheWriteTokens;
     // Cross-replica stable key: no filePath and no volatile row index i.
     const bucket = classifyScanModel(modelName);
     const key = useT
@@ -417,7 +439,7 @@ function parseScanCachePayload(obj, dedupMap, convId = '', { start7dMs = -Infini
           : `g:${tsMs}:${row[5]}:${row[6]}:${bucket}`);
     const prev = dedupMap.get(key);
     if (!prev || tokens > prev.tokens) {
-      dedupMap.set(key, { tsMs, bucket, tokens });
+      dedupMap.set(key, { tsMs, bucket, tokens, inputTokens, cacheReadTokens, cacheWriteTokens });
     }
     parsedAny = true;
   }
@@ -507,8 +529,18 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at
   const weekJson = weekFile.data;
   let partial = Boolean(todayFile.error || weekFile.error);
 
-  const overviewToday = todayJson?.day === todayKey && Number.isFinite(Number(todayJson?.kpi?.exact?.totalTokens))
-    ? safeNonNeg(todayJson.kpi.exact.totalTokens)
+  const exactToday = todayJson?.day === todayKey ? todayJson?.kpi?.exact : null;
+  const overviewToday = exactToday && Number.isFinite(Number(exactToday.totalTokens))
+    ? safeNonNeg(exactToday.totalTokens)
+    : null;
+  const overviewTodayInput = exactToday && Number.isFinite(Number(exactToday.inputTokens))
+    ? safeNonNeg(exactToday.inputTokens)
+    : null;
+  const overviewTodayCacheRead = exactToday && Number.isFinite(Number(exactToday.cacheReadTokens))
+    ? safeNonNeg(exactToday.cacheReadTokens)
+    : null;
+  const overviewTodayCacheWrite = exactToday && Number.isFinite(Number(exactToday.cacheWriteTokens))
+    ? safeNonNeg(exactToday.cacheWriteTokens)
     : null;
   // Require day === todayKey on 7d overview as well so stale overviews never inflate totals via Math.max.
   const overviewWeek = weekJson?.day === todayKey && Number.isFinite(Number(weekJson?.kpi?.exact?.totalTokens))
@@ -530,6 +562,9 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at
   }
 
   let scanTodayTotal = 0;
+  let scanTodayInput = 0;
+  let scanTodayCacheRead = 0;
+  let scanTodayCacheWrite = 0;
   let todayNeonTokens = 0;
   let todayHeliumTokens = 0;
   let todayOtherTokens = 0;
@@ -545,17 +580,30 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at
 
     if (entry.tsMs >= startTodayMs) {
       scanTodayTotal += entry.tokens;
+      scanTodayInput += entry.inputTokens || 0;
+      scanTodayCacheRead += entry.cacheReadTokens || 0;
+      scanTodayCacheWrite += entry.cacheWriteTokens || 0;
       if (entry.bucket === 'neon') todayNeonTokens += entry.tokens;
       else if (entry.bucket === 'helium') todayHeliumTokens += entry.tokens;
       else todayOtherTokens += entry.tokens;
     }
   }
 
-  const todayTotalTokens = Math.round(
-    overviewToday !== null
-      ? (scanTodayTotal > overviewToday ? scanTodayTotal : overviewToday)
-      : scanTodayTotal,
-  );
+  const useScanToday = overviewToday === null || scanTodayTotal > overviewToday;
+  const todayTotalTokens = Math.round(useScanToday ? scanTodayTotal : overviewToday);
+  let todayInputTokens = null;
+  let todayCacheReadTokens = null;
+  if (useScanToday) {
+    todayInputTokens = Math.round(scanTodayInput + scanTodayCacheRead + scanTodayCacheWrite);
+    todayCacheReadTokens = Math.round(scanTodayCacheRead);
+  } else if (overviewTodayInput !== null || overviewTodayCacheRead !== null || overviewTodayCacheWrite !== null) {
+    todayInputTokens = Math.round((overviewTodayInput ?? 0) + (overviewTodayCacheRead ?? 0) + (overviewTodayCacheWrite ?? 0));
+    todayCacheReadTokens = Math.round(overviewTodayCacheRead ?? 0);
+  }
+  const todayCacheHitRate = todayInputTokens !== null && todayInputTokens > 0
+    ? Math.max(0, Math.min(1, Math.round((todayCacheReadTokens / todayInputTokens) * 1000) / 1000))
+    : null;
+
   const weekTotalTokens = Math.round(
     overviewWeek !== null
       ? (scanWeekTotal > overviewWeek ? scanWeekTotal : overviewWeek)
@@ -567,6 +615,9 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at
     partial,
     source: 'cockpit_agy_usage',
     todayTotalTokens,
+    todayInputTokens,
+    todayCacheReadTokens,
+    todayCacheHitRate,
     todayNeonTokens: Math.round(todayNeonTokens),
     todayHeliumTokens: Math.round(todayHeliumTokens),
     todayOtherTokens: Math.round(todayOtherTokens),
@@ -606,6 +657,7 @@ export function createLocalUsageReader({
   cacheTtlMs = 60_000,
   useWorkerThread = true,
   workerTimeoutMs = 8_000,
+  scanFn = null,
 } = {}) {
   let cachedAt = null;
   let cachedDayKey = null;
@@ -617,42 +669,55 @@ export function createLocalUsageReader({
   const activeWorkers = new Set();
   let disposed = false;
 
+  function makeDayRolloverUsage() {
+    return {
+      codex: {
+        available: false,
+        stale: true,
+        staleReason: 'day_rollover',
+        todayTotalTokens: null,
+        todayOauthTokens: null,
+        todayApiKeyTokens: null,
+        todayInputTokens: null,
+        todayCachedTokens: null,
+        todayCacheHitRate: null,
+        todayRequests: null,
+        todayFailures: null,
+      },
+      antigravity: {
+        available: false,
+        stale: true,
+        staleReason: 'day_rollover',
+        todayTotalTokens: null,
+        todayNeonTokens: null,
+        todayHeliumTokens: null,
+        todayOtherTokens: null,
+        todayInputTokens: null,
+        todayCacheReadTokens: null,
+        todayCacheHitRate: null,
+      },
+    };
+  }
+
+  function makeScanTimeoutUsage() {
+    return {
+      codex: { available: false, stale: true, staleReason: 'scan_timeout', partial: true },
+      antigravity: { available: false, stale: true, staleReason: 'scan_timeout', partial: true },
+    };
+  }
+
   function markStale(base, at = now()) {
     const currentDayKey = localDateKey(at);
     // Cross-day rollover: NEVER report yesterday's cached usage as today's data.
     if (base && cachedDayKey && cachedDayKey !== currentDayKey) {
-      return {
-        codex: {
-          available: false,
-          stale: true,
-          staleReason: 'day_rollover',
-          todayTotalTokens: null,
-          todayOauthTokens: null,
-          todayApiKeyTokens: null,
-          todayCachedTokens: null,
-          todayRequests: null,
-          todayFailures: null,
-        },
-        antigravity: {
-          available: false,
-          stale: true,
-          staleReason: 'day_rollover',
-          todayTotalTokens: null,
-          todayNeonTokens: null,
-          todayHeliumTokens: null,
-          todayOtherTokens: null,
-        },
-      };
+      return makeDayRolloverUsage();
     }
     if (!base) {
-      return {
-        codex: { available: false, stale: true, partial: true },
-        antigravity: { available: false, stale: true, partial: true },
-      };
+      return makeScanTimeoutUsage();
     }
     return {
-      codex: { ...base.codex, stale: true },
-      antigravity: { ...base.antigravity, stale: true },
+      codex: { ...base.codex, stale: true, staleReason: 'scan_timeout' },
+      antigravity: { ...base.antigravity, stale: true, staleReason: 'scan_timeout' },
     };
   }
 
@@ -730,23 +795,40 @@ export function createLocalUsageReader({
     }
 
     const mySeq = ++scanSeq;
-    const runner = useWorkerThread
-      ? runScanInWorker(cockpitDir, at)
-      : readLocalTokenUsage({ cockpitDir, now: () => at });
+    const runner = typeof scanFn === 'function'
+      ? Promise.resolve().then(() => scanFn({ cockpitDir, at, seq: mySeq }))
+      : (useWorkerThread
+          ? runScanInWorker(cockpitDir, at)
+          : readLocalTokenUsage({ cockpitDir, now: () => at }));
 
     const task = runner
       .then((res) => {
-        if (disposed) return markStale(cachedResult, at);
+        const finishAt = now();
+        const finishDayKey = localDateKey(finishAt);
+        if (disposed) return markStale(cachedResult, finishAt);
+        if (finishDayKey !== currentDayKey) {
+          // Cross-midnight completion: never commit yesterday's scan as today's valid cache.
+          return makeDayRolloverUsage();
+        }
         if (mySeq > lastCommittedSeq) {
           lastCommittedSeq = mySeq;
-          cachedAt = at;
-          cachedDayKey = currentDayKey;
+          cachedAt = finishAt;
+          cachedDayKey = finishDayKey;
           cachedResult = res;
           return res;
         }
+        if (cachedResult && cachedDayKey && cachedDayKey !== finishDayKey) {
+          return makeDayRolloverUsage();
+        }
         return cachedResult ?? res;
       })
-      .catch(() => (mySeq >= lastCommittedSeq ? markStale(cachedResult, at) : (cachedResult ?? markStale(null, at))))
+      .catch(() => {
+        const errAt = now();
+        if (mySeq >= lastCommittedSeq) return markStale(cachedResult, errAt);
+        const errDayKey = localDateKey(errAt);
+        if (cachedResult && cachedDayKey && cachedDayKey !== errDayKey) return makeDayRolloverUsage();
+        return cachedResult ?? makeScanTimeoutUsage();
+      })
       .finally(() => {
         if (inFlight === task) {
           inFlight = null;
