@@ -1242,6 +1242,7 @@ export function createResetIntel({
         try {
           await storage?.set?.(INTEL_STORAGE_KEY, payload);
         } catch { /* ignore best-effort persist on refresh */ }
+        if (disposed) return false;
         sources = committedSources;
         averages = mergedAverages;
         lastFetchedAt = at;
@@ -1379,7 +1380,7 @@ export function createResetIntel({
 
   async function reportIntel(input = {}) {
     await ready;
-    if (disposed) return { success: false, accepted: false, applied: false, reason: 'disposed' };
+    if (disposed) return { success: false, accepted: false, applied: false, code: 'disposed', reason: '已停止' };
     const receivedAt = now();
     return enqueueIntelWrite(async () => {
       const at = now();
@@ -1542,7 +1543,7 @@ export function createResetIntel({
       };
 
       // Persist local copies FIRST without mutating memory; NEVER mutate events[].
-      if (disposed) return { success: false, accepted: false, applied: false, reason: 'disposed' };
+      if (disposed) return { success: false, accepted: false, applied: false, code: 'disposed', reason: '已停止' };
       const nextActiveReports = { ...liveActiveReports, [provider]: report };
       const nextReviewedEventIds = reviewedEventIds.includes(eventId)
         ? reviewedEventIds
@@ -1553,16 +1554,18 @@ export function createResetIntel({
           nextReviewedEventIds,
         }));
       } catch {
+        if (disposed) return { success: false, accepted: false, applied: false, code: 'disposed', reason: '已停止' };
         onLog(`辅会话研判落盘失败（写盘异常）：${provider}`);
         return { success: false, accepted: false, applied: false, code: 'storage_error', reason: '保存辅会话研判失败' };
       }
 
+      if (disposed) return { success: false, accepted: false, applied: false, code: 'disposed', reason: '已停止' };
       activeReports = nextActiveReports;
       reviewedEventIds = nextReviewedEventIds;
       onLog(`辅会话研判落盘：${provider} → ${level}/${mode}（${confidence}分）`);
       onChanged();
       return { success: true, accepted: true, applied: true, report };
-    }, { success: false, accepted: false, applied: false, reason: 'disposed' });
+    }, { success: false, accepted: false, applied: false, code: 'disposed', reason: '已停止' });
   }
 
   async function clearAuxReport(provider = 'all') {
@@ -1593,10 +1596,12 @@ export function createResetIntel({
           nextClearGeneration,
         }));
       } catch {
+        if (disposed) return { success: false, code: 'disposed', reason: '已停止' };
         onLog(`清除辅会话研判失败（写盘异常）：${parsedTarget}`);
         return { success: false, code: 'storage_error', reason: '清除状态持久化失败' };
       }
 
+      if (disposed) return { success: false, code: 'disposed', reason: '已停止' };
       activeReports = nextActiveReports;
       clearedAt = nextClearedAt;
       clearGeneration = nextClearGeneration;
@@ -1764,6 +1769,7 @@ export function createResetIntel({
       try {
         await storage?.set?.(INTEL_STORAGE_KEY, buildStoragePayload({ nextDispatchedAuxEvents: pruned }));
       } catch { /* ignore best-effort persist */ }
+      if (disposed) return;
       dispatchedAuxEvents = pruned;
     });
   }

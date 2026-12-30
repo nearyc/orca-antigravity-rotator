@@ -616,15 +616,21 @@ export function evaluatePoolMonitor({
 
   const codexIntelRaw = getIntelFor('codex');
   const agyIntelRaw = getIntelFor('antigravity');
+  const codexUsage = isUsageCrossDay(usage?.codex, now)
+    ? scrubRolloverUsage(usage.codex, 'codex')
+    : usage?.codex;
+  const agyUsage = isUsageCrossDay(usage?.antigravity, now)
+    ? scrubRolloverUsage(usage.antigravity, 'antigravity')
+    : usage?.antigravity;
 
   const codex = summarizePlatformPool('codex', codexState, now, staleMs, {
     calibration: cfg.quotaCalibration,
-    usage: usage?.codex,
+    usage: codexUsage,
     resetIntel: codexIntelRaw,
   });
   const antigravity = summarizePlatformPool('antigravity', antigravityState, now, staleMs, {
     calibration: cfg.quotaCalibration,
-    usage: usage?.antigravity,
+    usage: agyUsage,
     resetIntel: agyIntelRaw,
   });
 
@@ -767,6 +773,10 @@ function buildPendingAlerts(observed, delivered, evalResult) {
       severity: 'info',
       intelPlatform: 'codex',
       expectedEventId: codexEventId,
+      expectedLevel: codex.resetIntel.level ?? null,
+      expectedJudgedBy: codex.resetIntel.judgedBy ?? null,
+      expectedLocalJump: Boolean(codex.resetIntel.localJumpConfirmed),
+      expectedExpiresAt: Number.isFinite(codex.resetIntel.expiresAt) ? codex.resetIntel.expiresAt : null,
       headline: codex.resetIntel.localJumpConfirmed
         ? `Codex 本机回血实锤（${codex.resetIntel.level || 'L3'}）`
         : `Codex 命中重置信号（${codex.resetIntel.level}）`,
@@ -780,6 +790,10 @@ function buildPendingAlerts(observed, delivered, evalResult) {
       severity: 'info',
       intelPlatform: 'antigravity',
       expectedEventId: agyEventId,
+      expectedLevel: agy.resetIntel.level ?? null,
+      expectedJudgedBy: agy.resetIntel.judgedBy ?? null,
+      expectedLocalJump: Boolean(agy.resetIntel.localJumpConfirmed),
+      expectedExpiresAt: Number.isFinite(agy.resetIntel.expiresAt) ? agy.resetIntel.expiresAt : null,
       headline: agy.resetIntel.localJumpConfirmed
         ? `AGY 本机回血实锤（${agy.resetIntel.level || 'L3'}）`
         : `AGY 命中重置信号（${agy.resetIntel.level}）`,
@@ -871,20 +885,27 @@ function scrubRolloverUsage(usage, platform) {
   };
 }
 
+function isUsageCrossDay(usage, at) {
+  return Boolean(usage && Number.isFinite(usage.updatedAt) && localDateKey(usage.updatedAt) !== localDateKey(at));
+}
+
 function scrubRolloverUsageIfNeeded(result, at = Date.now()) {
   if (!result || typeof result !== 'object') return result;
-  if (!result.dayKey || result.dayKey === localDateKey(at)) return result;
+  const dayRolled = Boolean(result.dayKey && result.dayKey !== localDateKey(at));
+  const codexUsage = result.platforms?.codex?.usage;
+  const agyUsage = result.platforms?.antigravity?.usage;
+  const codexCross = dayRolled || isUsageCrossDay(codexUsage, at);
+  const agyCross = dayRolled || isUsageCrossDay(agyUsage, at);
+  if (!codexCross && !agyCross) return result;
   return {
     ...result,
     platforms: {
-      codex: {
-        ...result.platforms.codex,
-        usage: scrubRolloverUsage(result.platforms.codex?.usage, 'codex'),
-      },
-      antigravity: {
-        ...result.platforms.antigravity,
-        usage: scrubRolloverUsage(result.platforms.antigravity?.usage, 'antigravity'),
-      },
+      codex: codexCross
+        ? { ...result.platforms.codex, usage: scrubRolloverUsage(codexUsage, 'codex') }
+        : result.platforms.codex,
+      antigravity: agyCross
+        ? { ...result.platforms.antigravity, usage: scrubRolloverUsage(agyUsage, 'antigravity') }
+        : result.platforms.antigravity,
     },
   };
 }
@@ -1039,26 +1060,33 @@ export function createPoolMonitor({
       q1Blocked: Boolean(observedFlags.q1Blocked),
     } : null;
     return Promise.resolve()
-      .then(() => storage?.set?.(POLICY_STATE_STORAGE_KEY, {
-        health: lastEval.health,
-        updatedAt: lastEval.updatedAt,
-        observedFlags: observedSnapshot,
-        deliveredFlags: deliveredSnapshot,
-        alertFlags: deliveredSnapshot,
-      }))
+      .then(() => {
+        if (disposed) return;
+        return storage?.set?.(POLICY_STATE_STORAGE_KEY, {
+          health: lastEval.health,
+          updatedAt: lastEval.updatedAt,
+          observedFlags: observedSnapshot,
+          deliveredFlags: deliveredSnapshot,
+          alertFlags: deliveredSnapshot,
+        });
+      })
       .catch(() => {});
   }
 
   async function persistConfigStrict(nextConfig) {
+    if (disposed) return false;
     await storage?.set?.(POLICY_CONFIG_STORAGE_KEY, nextConfig);
+    return true;
   }
 
   async function persistRecommendationPayloadStrict(nextVersion, nextRec, nextHistory) {
+    if (disposed) return false;
     await storage?.set?.(POLICY_RECOMMENDATION_STORAGE_KEY, {
       recommendationVersion: nextVersion,
       recommendation: cloneRecommendation(nextRec, nextVersion),
       recommendationHistory: nextHistory.slice(0, RECOMMENDATION_HISTORY_LIMIT).map(cloneHistoryEntry),
     });
+    return true;
   }
 
   function hydrateFlagsObj(obj, fallbackAt) {
@@ -1156,13 +1184,25 @@ export function createPoolMonitor({
     if (disposed) return lastEval;
     const myEvalSeq = ++evalSeq;
     const shouldScanUsage = Boolean(usageReader?.read && (config.enabled || forceUsage));
-    const [codexState, antigravityState, usageSnap] = await Promise.all([
+    let [codexState, antigravityState, usageSnap] = await Promise.all([
       codex?.read ? codex.read().catch(() => null) : null,
       antigravity?.read ? antigravity.read().catch(() => null) : null,
       shouldScanUsage ? usageReader.read({ force: forceUsage }).catch(() => null) : null,
     ]);
     if (disposed || myEvalSeq < lastCommittedEvalSeq) return lastEval;
-    const evalAt = now();
+    let evalAt = now();
+
+    // Narrow cross-midnight window: usage cache hit at 23:59:59 while account read finishes at 00:00:01.
+    if (
+      shouldScanUsage &&
+      usageSnap &&
+      (isUsageCrossDay(usageSnap.codex, evalAt) || isUsageCrossDay(usageSnap.antigravity, evalAt))
+    ) {
+      const refreshedUsage = await usageReader.read({ force: true }).catch(() => null);
+      if (disposed || myEvalSeq < lastCommittedEvalSeq) return lastEval;
+      if (refreshedUsage) usageSnap = refreshedUsage;
+      evalAt = now();
+    }
 
     if (intel && config.enabled) {
       if (Array.isArray(codexState?.accounts)) {
@@ -1232,29 +1272,35 @@ export function createPoolMonitor({
       const pendingAlerts = buildPendingAlerts(observedFlags, deliveredFlags, nextEval);
 
       if (dispatcher && config.enabled && pendingAlerts.length > 0) {
-        const factsLine = buildFactsLine(codexPool, agyPool);
         for (const alert of pendingAlerts) {
           if (disposed) break;
           const sendAt = now();
           if (alert.intelPlatform && intel && typeof intel.getEffectiveIntelForPlatform === 'function') {
             const liveRaw = intel.getEffectiveIntelForPlatform(alert.intelPlatform, sendAt);
-            const stillValid = Boolean(
+            const liveCompact = compactIntelEntry(liveRaw);
+            const stillMatches = Boolean(
               liveRaw &&
+              liveCompact &&
               liveRaw.eventId === alert.expectedEventId &&
               (!Number.isFinite(liveRaw.expiresAt) || liveRaw.expiresAt > sendAt) &&
-              (liveRaw.level === 'L2' || liveRaw.level === 'L3' || (liveRaw.source === 'local_jump' && liveRaw.judgedBy === 'local_jump')),
+              liveCompact.level === alert.expectedLevel &&
+              liveCompact.judgedBy === alert.expectedJudgedBy &&
+              Boolean(liveCompact.localJumpConfirmed) === alert.expectedLocalJump &&
+              ((Number.isFinite(liveCompact.expiresAt) ? liveCompact.expiresAt : null) === alert.expectedExpiresAt),
             );
-            if (!stillValid) {
-              appendLog('skip', `跳过已过窗/失效情报告警：${alert.eventKey}`);
+            if (!stillMatches) {
+              appendLog('skip', `跳过裁决已变更/过窗情报告警：${alert.eventKey}`);
               continue;
             }
           }
+          const liveView = projectLiveEvalView(nextEval, sendAt, intel);
+          const liveFactsLine = buildFactsLine(liveView.platforms.codex, liveView.platforms.antigravity);
           appendLog('alert', `${alert.eventKey}｜${alert.headline}`);
           const pushRes = await dispatcher.pushAlertToMainSession({
             eventKey: alert.eventKey,
             severity: alert.severity,
             headline: alert.headline,
-            factsLine,
+            factsLine: liveFactsLine,
             manual: false,
           });
           if (disposed) break;
@@ -1446,7 +1492,10 @@ export function createPoolMonitor({
     }
     const nextConfig = sanitizePolicyConfig(patch, config);
     try {
-      await persistConfigStrict(nextConfig);
+      const persisted = await persistConfigStrict(nextConfig);
+      if (!persisted || disposed) {
+        return { success: false, code: 'disposed', reason: '监控引擎已停止', snapshot: snapshot() };
+      }
     } catch {
       appendLog('error', '保存监控配置失败，内存配置保持不变');
       return {
@@ -1607,7 +1656,19 @@ export function createPoolMonitor({
       };
     }
     try {
-      await persistRecommendationPayloadStrict(nextVersion, nextRecommendation, nextHistory);
+      const persisted = await persistRecommendationPayloadStrict(nextVersion, nextRecommendation, nextHistory);
+      if (!persisted || disposed) {
+        return {
+          success: false,
+          code: 'disposed',
+          pushedToMain: false,
+          pushError: null,
+          reason: '监控引擎已停止',
+          currentVersion: prevVersion,
+          recommendation: cloneRecommendation(prevRecommendation, prevVersion),
+          snapshot: snapshot(),
+        };
+      }
     } catch {
       appendLog('error', '保存并发推荐失败，未修改内存且未通知主会话');
       return {

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createCockpitCodexSource, createCockpitSource, normalizeCockpitCodexQuota } from './src/clients/cockpit-client.mjs';
-import { mapOrcaCliError, redactSensitiveText, redactValue, sanitizeSafeExternalId, sanitizeSafeUrl } from './src/core/redact.mjs';
+import { cleanRedactedText, mapOrcaCliError, redactSensitiveText, redactValue, sanitizeSafeExternalId, sanitizeSafeUrl } from './src/core/redact.mjs';
 import { formatAuxWakeBody } from './src/core/session-dispatcher.mjs';
 import {
   classifyIntelEvent,
@@ -2296,9 +2296,16 @@ test('R5 P2-2 + P2-3 + P2-4 + P2-6: AGY partial overview hitRate null, weekly-co
   await set1Started;
   const pEv2 = d1.pushAlertToMainSession({ eventKey: 'ev2', severity: 'info', headline: 'h2', factsLine: 'f2' });
   await ev2Sent;
+  // Yield event loop while write #1 is still blocked: write #2 MUST wait in persistQueue (never enter storage.set concurrently)!
+  await new Promise((res) => setImmediate(res));
+  await Promise.resolve();
+  assert.equal(setCallCount, 1, 'second write must wait behind first write in persistQueue');
+  assert.equal(inFlightWrites, 1);
+  assert.equal(maxConcurrentWrites, 1, 'dispatcher persistQueue must serialize storage writes');
   set1Gate();
   assert.equal((await pEv1).sent, true);
   assert.equal((await pEv2).sent, true);
+  assert.equal(setCallCount, 2);
   assert.equal(maxConcurrentWrites, 1, 'dispatcher persistQueue must serialize storage writes');
   assert.equal(dispStorage.raw.get('rotator-policy-dispatch-state')?.todayPushCount, 2);
   const dReload = createSessionDispatcher({
@@ -2474,7 +2481,8 @@ test('R6 P1-1 + P1-2 + P2-1 + P2-2: truncated quote redaction, live expired-inte
     snapshotPath: null,
     now: () => slowClk,
   });
-  await slowEvalMon.evaluate({ allowDispatch: false });
+  const slowEvalRes = await slowEvalMon.evaluate({ allowDispatch: false });
+  assert.equal(slowEvalRes.platforms.codex.resetIntel, null);
   assert.equal(slowEvalMon.snapshot().platforms.codex.resetIntel, null);
 
   // Mid-loop alert expiry: alert #1 (codex_exhausted) slow push crosses 10:05:00 -> alert #2 (reset_signal_codex) skipped with 0 sends!
@@ -2611,4 +2619,286 @@ test('R6 P1-1 + P1-2 + P2-1 + P2-2: truncated quote redaction, live expired-inte
   releaseAlertCli();
   assert.equal((await alertP).skipped, 'disposed');
   assert.equal(alertWrites, 0, '0 dispatcher writes permitted after pushAlertToMainSession returns post-dispose');
+});
+
+test('R7 P1-1 + P1-2 + P2-1 + P2-2: line-boundary KV redactor, full verdict-fingerprint alert guard (L2->aux L3->L2), dispose zero-write/zero-log, and narrow cross-midnight usage window', async (t) => {
+  // 1) R7-P1-1: Line-boundary KV scanner matrix + idempotent repeated cleanRedactedText + full HTTP/MCP/stdin pipeline
+  assert.equal(redactSensitiveText('token= access_token="DEMO_CANARY'), 'token= access_token="[REDACTED]"');
+  const multiRaw = 'token=\naccess_token="DEMO_CANARY\nsafe tail';
+  const multiPass1 = redactSensitiveText(multiRaw);
+  assert.equal(multiPass1, 'token=\naccess_token="[REDACTED]"\nsafe tail');
+  const flatPass1 = cleanRedactedText(multiRaw);
+  const flatPass2 = cleanRedactedText(flatPass1);
+  assert.equal(flatPass1, 'token= access_token="[REDACTED]" safe tail');
+  assert.equal(flatPass2, 'token= access_token="[REDACTED]" safe tail');
+  assert.equal(flatPass2.includes('DEMO_CANARY'), false);
+  assert.equal(flatPass2.includes('safe tail'), true);
+  assert.equal(redactSensitiveText('note ends with token='), 'note ends with token=');
+  assert.equal(redactSensitiveText('note="ends with token="'), 'note="ends with token="');
+  assert.equal(redactSensitiveText('token=secret=DEMO_CANARY'), 'token=secret=[REDACTED]');
+  assert.equal(redactSensitiveText(redactSensitiveText('token=abc')), 'token=[REDACTED]');
+  assert.equal(redactSensitiveText('token=[REDACTED]REAL_SECRET'), 'token=[REDACTED]');
+
+  const r7Sends = [];
+  const r7Store = makeMemoryStorage();
+  const r7Disp = createSessionDispatcher({
+    storage: r7Store,
+    now: () => BASE_NOW,
+    getConfig: () => ({ mainBotName: 'leader', mainChatId: 'c1', pushEnabled: false }),
+    execOrca: async (args, opts) => {
+      r7Sends.push({ to: args[args.indexOf('--to') + 1], stdin: opts?.stdin ?? '' });
+      return { delivered: true };
+    },
+  });
+  const r7Mon = createPoolMonitor({
+    storage: r7Store,
+    codex: { read: async () => makeState([makeAccount('c1', 60, 80, { planType: 'plus' })]) },
+    antigravity: { read: async () => makeState([makeAccount('g1', 70, 80, { planType: 'Google AI Pro' })]) },
+    dispatcher: r7Disp,
+    snapshotPath: null,
+    now: () => BASE_NOW,
+  });
+  await r7Mon.evaluate({ allowDispatch: false });
+  const stubCtrl = { read: async () => ({ platform: 'codex', accounts: [], poolSummary: {} }) };
+  const r7Srv = createControlServer({ antigravity: stubCtrl, codex: stubCtrl, policyEngine: r7Mon, preferredPort: 0 });
+  const r7Started = await r7Srv.start();
+  t.after(() => r7Srv.stop());
+  const r7Base = `http://127.0.0.1:${r7Started.port}`;
+
+  await r7Mon.setRecommendation(
+    { astra: 2, reason: 'R7_MAIN token= access_token="DEMO_CANARY\nsafe tail', source: 'manual', notifyMain: true },
+    { allowManualOverride: true },
+  );
+  assert.ok(r7Sends.some((s) => s.to === 'bot:leader' && s.stdin.includes('R7_MAIN') && s.stdin.includes('safe tail')));
+
+  const r7HttpRec = await (await fetch(`${r7Base}/recommendation`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ astra: 3, reason: 'R7_HTTP token=\naccess_token="DEMO_CANARY\nsafe tail' }),
+  })).json();
+  const r7HttpMon = await (await fetch(`${r7Base}/monitor`)).text();
+  const r7McpTrunc = await (await fetch(`${r7Base}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'rotator_set_recommendation', arguments: { astra: 4, reason: 'R7_MCP token=\naccess_token="DEMO_CANARY\nsafe tail' } },
+    }),
+  })).json();
+  const r7McpTruncParsed = JSON.parse(r7McpTrunc.result.content[0].text);
+  assert.equal(r7McpTruncParsed.recommendation.astra, 4);
+  assert.equal(r7McpTruncParsed.recommendation.reason.includes('safe tail'), true);
+
+  const r7McpTail = await (await fetch(`${r7Base}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 2, method: 'tools/call',
+      params: { name: 'rotator_set_recommendation', arguments: { astra: 5, reason: 'note ends with token=' } },
+    }),
+  })).json();
+  const r7McpTailParsed = JSON.parse(r7McpTail.result.content[0].text);
+  assert.equal(r7McpTailParsed.recommendation.reason, 'note ends with token=');
+
+  const r7AllExits = JSON.stringify({ r7Sends, r7HttpRec, r7HttpMon, r7McpTruncParsed, r7McpTailParsed, snap: r7Mon.snapshot() });
+  assert.equal(r7AllExits.includes('DEMO_CANARY'), false);
+  assert.equal(r7HttpRec.recommendation.reason.includes('safe tail'), true);
+  assert.equal(r7Mon.snapshot().recommendationHistory.some((h) => h.reason.includes('safe tail')), true);
+
+  // 2) R7-P1-2: Same eventId L2 -> aux L3 (expires 10:05) -> reverts to rule L2 mid-loop -> MUST NOT send stale L3 or mark eventId delivered!
+  const t10 = Date.parse('2026-12-30T10:00:00Z');
+  const t100459 = Date.parse('2026-12-30T10:04:59Z');
+  const t100500 = Date.parse('2026-12-30T10:05:00Z');
+  const t100501 = Date.parse('2026-12-30T10:05:01Z');
+  const t100505 = Date.parse('2026-12-30T10:05:05Z');
+  let vClk = t100459;
+  let v5h = 60;
+  let vHasNote = false;
+  const vSends = [];
+  const vStore = makeMemoryStorage();
+  const vIntel = createResetIntel({
+    storage: vStore,
+    now: () => vClk,
+    fetchFn: async (url) => (url.includes('codex-reset.com.cn')
+      ? { ok: true, json: async () => (vHasNote ? [{ id: 'same-id-l2', type: 'note', createdAt: new Date(t10).toISOString(), title: 'Soft cue L2' }] : []) }
+      : { ok: true, json: async () => ({ events: [], providers: {} }) }),
+  });
+  let vMon = null;
+  vMon = createPoolMonitor({
+    storage: vStore,
+    codex: { read: async () => makeState([makeAccount('c1', v5h, 80, { planType: 'plus' })], { at: vClk }) },
+    antigravity: { read: async () => makeState([makeAccount('g1', 70, 80, { planType: 'Google AI Pro' })], { at: vClk }) },
+    intel: vIntel,
+    dispatcher: createSessionDispatcher({
+      storage: vStore,
+      now: () => vClk,
+      getConfig: () => vMon?.getConfig?.() ?? {},
+      execOrca: async (args) => {
+        vSends.push(args[args.indexOf('--subject') + 1]);
+        if (vSends.length === 1) vClk = t100501; // aux L3 expires -> reverts to SAME eventId rule L2!
+        return { delivered: true };
+      },
+    }),
+    snapshotPath: null,
+    now: () => vClk,
+  });
+  await vMon.setConfig({ mainBotName: 'leader', mainChatId: 'c1', pushEnabled: true, maxDailyPushes: 10, pushCooldownMinutes: 1 });
+  await vMon.evaluate({ allowDispatch: true }); // baseline
+  vHasNote = true;
+  await vIntel.refresh();
+  const auxUp = await vIntel.reportIntel({
+    provider: 'codex', eventId: 'codex-reset-cn:same-id-l2', level: 'L3', mode: 'sprint',
+    windowEndAt: new Date(t100500).toISOString(), summary: 'Temp L3',
+  });
+  assert.equal(auxUp.accepted, true);
+  v5h = 5;
+  await vMon.evaluate({ allowDispatch: true });
+  assert.equal(vSends.length, 1, 'stale aux L3 alert MUST NOT fire after reverting to same-ID rule L2');
+  assert.match(vSends[0], /降至 5%/);
+  assert.equal(Boolean(vStore.raw.get('rotator-policy-state')?.deliveredFlags?.deliveredIntelMap?.['codex-reset-cn:same-id-l2']), false);
+
+  vClk = t100505;
+  await vMon.evaluate({ allowDispatch: true });
+  assert.equal(vSends.length, 2);
+  assert.match(vSends[1], /L2/);
+  assert.equal(vSends[1].includes('L3'), false);
+
+  // 3) R7-P2-1: persistState() microtask writes 0 after dispose(); reset-intel reportIntel/clearAuxReport invoke 0 onLog/onChanged post-dispose (resolve & reject)
+  let stateWritesAfterDispose = 0;
+  let stateDisposedFlag = false;
+  const psStore = makeMemoryStorage({}, {
+    onSet: async (k) => { if (stateDisposedFlag && k === 'rotator-policy-state') stateWritesAfterDispose += 1; },
+  });
+  const psMon = createPoolMonitor({
+    storage: psStore,
+    codex: { read: async () => makeState([makeAccount('c1', 60, 80, { planType: 'plus' })]) },
+    antigravity: { read: async () => makeState([]) },
+    snapshotPath: null,
+    now: () => BASE_NOW,
+  });
+  await psMon.ready;
+  const evalDisposingP = psMon.evaluate({ allowDispatch: true });
+  stateDisposedFlag = true;
+  psMon.dispose();
+  await evalDisposingP;
+  await new Promise((res) => setImmediate(res));
+  assert.equal(stateWritesAfterDispose, 0, 'persistState() microtask must not write after dispose()');
+
+  for (const rejectWrite of [false, true]) {
+    let logsAfterDispose = 0;
+    let changesAfterDispose = 0;
+    let intelDisposed = false;
+    let repWriteStartedRes;
+    const repWriteStarted = new Promise((res) => { repWriteStartedRes = res; });
+    let releaseRepWrite;
+    const repWriteGate = new Promise((res) => { releaseRepWrite = res; });
+    let holdWrite = true;
+    const dIntel = createResetIntel({
+      storage: makeMemoryStorage({}, {
+        onSet: async () => {
+          if (holdWrite) {
+            holdWrite = false;
+            repWriteStartedRes();
+            await repWriteGate;
+            if (rejectWrite) throw new Error('DISK_ERR');
+          }
+        },
+      }),
+      now: () => BASE_NOW,
+      onLog: () => { if (intelDisposed) logsAfterDispose += 1; },
+      onChanged: () => { if (intelDisposed) changesAfterDispose += 1; },
+    });
+    const repP = dIntel.reportIntel({ provider: 'codex', level: 'L2', summary: 'in-flight rep' });
+    await repWriteStarted;
+    intelDisposed = true;
+    dIntel.dispose();
+    releaseRepWrite();
+    const repOut = await repP;
+    assert.equal(repOut.code, 'disposed');
+    assert.equal(logsAfterDispose, 0);
+    assert.equal(changesAfterDispose, 0);
+
+    // clearAuxReport path
+    let clrLogsAfter = 0;
+    let clrChangesAfter = 0;
+    let clrDisposed = false;
+    let clrStartedRes;
+    const clrStarted = new Promise((res) => { clrStartedRes = res; });
+    let releaseClr;
+    const clrGate = new Promise((res) => { releaseClr = res; });
+    let holdClr = true;
+    const cIntel = createResetIntel({
+      storage: makeMemoryStorage({}, {
+        onSet: async () => {
+          if (holdClr) {
+            holdClr = false;
+            clrStartedRes();
+            await clrGate;
+            if (rejectWrite) throw new Error('DISK_ERR');
+          }
+        },
+      }),
+      now: () => BASE_NOW,
+      onLog: () => { if (clrDisposed) clrLogsAfter += 1; },
+      onChanged: () => { if (clrDisposed) clrChangesAfter += 1; },
+    });
+    const clrP = cIntel.clearAuxReport('codex');
+    await clrStarted;
+    clrDisposed = true;
+    cIntel.dispose();
+    releaseClr();
+    const clrOut = await clrP;
+    assert.equal(clrOut.code, 'disposed');
+    assert.equal(clrLogsAfter, 0);
+    assert.equal(clrChangesAfter, 0);
+  }
+
+  // 4) R7-P2-2: Narrow cross-midnight window (usage cache 23:59:59, codex.read finishes 00:00:01)
+  const yest235959 = Date.parse('2026-12-30T23:59:59+08:00');
+  const today000001 = Date.parse('2026-12-31T00:00:01+08:00');
+  let xClk = yest235959;
+  let usageReadCount = 0;
+  const xMon = createPoolMonitor({
+    storage: makeMemoryStorage(),
+    codex: {
+      read: async () => {
+        xClk = today000001; // crosses midnight while account read is in flight!
+        return makeState([makeAccount('c1', 60, 80, { planType: 'plus' })], { at: yest235959 });
+      },
+    },
+    antigravity: { read: async () => makeState([makeAccount('g1', 70, 80, { planType: 'Google AI Pro' })], { at: yest235959 }) },
+    usageReader: {
+      read: async ({ force } = {}) => {
+        usageReadCount += 1;
+        if (force) throw new Error('TIMEOUT'); // simulate forced new-day refresh failure
+        return {
+          codex: { available: true, todayTotalTokens: 888_888, todayCacheHitRate: 0.9, weekTotalTokens: 888_888, updatedAt: yest235959 },
+          antigravity: { available: true, todayTotalTokens: 222_222, todayCacheHitRate: 0.8, weekTotalTokens: 222_222, updatedAt: yest235959 },
+        };
+      },
+    },
+    snapshotPath: null,
+    now: () => xClk,
+  });
+  const xEval = await xMon.evaluate({ allowDispatch: false });
+  assert.equal(usageReadCount, 2, 'evaluate() must attempt forced re-read when usage.updatedAt is from yesterday');
+  assert.equal(xEval.platforms.codex.usage.staleReason, 'day_rollover');
+  assert.equal(xEval.platforms.codex.usage.todayTotalTokens, null);
+  assert.equal(xEval.platforms.antigravity.usage.staleReason, 'day_rollover');
+  assert.equal(xEval.platforms.antigravity.usage.todayTotalTokens, null);
+
+  // Direct evaluatePoolMonitor safety net: yesterday usage.updatedAt with today now is scrubbed immediately
+  const directCross = evaluatePoolMonitor({
+    codexState: makeState([makeAccount('c1', 60, 80, { planType: 'plus' })], { at: today000001 }),
+    antigravityState: makeState([], { at: today000001 }),
+    usage: {
+      codex: { available: true, todayTotalTokens: 999_999, updatedAt: yest235959 },
+      antigravity: { available: true, todayTotalTokens: 111_111, updatedAt: yest235959 },
+    },
+    now: today000001,
+  });
+  assert.equal(directCross.platforms.codex.usage.staleReason, 'day_rollover');
+  assert.equal(directCross.platforms.codex.usage.todayTotalTokens, null);
+  assert.equal(directCross.platforms.antigravity.usage.staleReason, 'day_rollover');
+  assert.equal(directCross.platforms.antigravity.usage.todayTotalTokens, null);
 });

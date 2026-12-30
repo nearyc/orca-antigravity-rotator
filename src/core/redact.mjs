@@ -9,8 +9,14 @@ const SK_TOKEN_RE = /\bsk-(?:proj-)?[A-Za-z0-9._-]{8,}/g;
 const GOOGLE_KEY_RE = /\bAIza[0-9A-Za-z_-]{16,}/g;
 const GITHUB_TOKEN_RE = /\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{16,})/g;
 const SLACK_TOKEN_RE = /\bxox[baprs]-[A-Za-z0-9-]{8,}/g;
-const SENSITIVE_KEY_NAME_RE = /^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|session[_-]?token|auth[_-]?token|cookie|token|secret|password|passwd|authorization)$/i;
-const KV_SECRET_RE = /(?<![A-Za-z0-9_])(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|session[_-]?token|auth[_-]?token|cookie|token|secret|password|passwd|authorization)["']?\s*[:=]\s*)("[^"\r\n]*(?:"|(?=\r|\n|$))|'[^'\r\n]*(?:'|(?=\r|\n|$))|[^\s,;<>\]})"']+)/gi;
+const SENSITIVE_KEYS_GROUP = '(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|session[_-]?token|auth[_-]?token|cookie|token|secret|password|passwd|authorization)';
+const SENSITIVE_KEY_NAME_RE = new RegExp(`^${SENSITIVE_KEYS_GROUP}$`, 'i');
+const KV_PREFIX_RE = new RegExp(`(?<![A-Za-z0-9_])(["']?${SENSITIVE_KEYS_GROUP}["']?[ \\t]*[:=][ \\t]*)`, 'gi');
+const GENERIC_ASSIGN_START_RE = /^(?:["'][A-Za-z_][A-Za-z0-9_-]*["']|[A-Za-z_][A-Za-z0-9_-]*)[ \t]*[:=]/;
+const SENSITIVE_ASSIGN_START_RE = new RegExp(`^["']?${SENSITIVE_KEYS_GROUP}["']?[ \\t]*[:=]`, 'i');
+const REDACTED_MARKER_RE = /^(?:"\[REDACTED\]"|'\[REDACTED\]'|\[REDACTED\](?=$|[\s,;<>\]})"']))/;
+const KV_DELIM_SET = new Set([',', ';', '}', ']', ')', '>', '<']);
+const UNQUOTED_STOP_RE = /[\s,;<>\]})"']/;
 const SENSITIVE_PATH_RE = /\/(?:token|tokens|secret|secrets|apikey|api[_-]?key|auth|oauth|credentials?|password|passwd|session|cookie)(?:\/|$)/i;
 const LONG_TOKEN_SEG_RE = /(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9._~-]{24,}/;
 const SAFE_EXTERNAL_ID_RE = /^[A-Za-z0-9:._-]{1,64}$/;
@@ -67,6 +73,77 @@ export function sanitizeSafeExternalId(rawId, prefix = 'ext') {
   return `${safePrefix}_${hash}`;
 }
 
+function redactKvLine(line) {
+  if (!line) return line;
+  let out = '';
+  let cursor = 0;
+  KV_PREFIX_RE.lastIndex = 0;
+  while (cursor < line.length) {
+    KV_PREFIX_RE.lastIndex = cursor;
+    const match = KV_PREFIX_RE.exec(line);
+    if (!match) {
+      out += line.slice(cursor);
+      break;
+    }
+    const prefix = match[1];
+    const start = match.index;
+    const keyEnd = start + prefix.length;
+    out += line.slice(cursor, keyEnd);
+
+    const rest = line.slice(keyEnd);
+    const markerMatch = REDACTED_MARKER_RE.exec(rest);
+    if (markerMatch) {
+      out += markerMatch[0];
+      cursor = keyEnd + markerMatch[0].length;
+      continue;
+    }
+    if (rest === '' || KV_DELIM_SET.has(rest[0])) {
+      cursor = keyEnd;
+      continue;
+    }
+    if (
+      (/[ \t]$/.test(prefix) && GENERIC_ASSIGN_START_RE.test(rest)) ||
+      SENSITIVE_ASSIGN_START_RE.test(rest)
+    ) {
+      cursor = keyEnd;
+      continue;
+    }
+
+    const first = rest[0];
+    if (first === '"' || first === "'") {
+      if (rest.length === 1) {
+        out += first;
+        cursor = keyEnd + 1;
+        continue;
+      }
+      const closeIdx = rest.indexOf(first, 1);
+      if (closeIdx > 0) {
+        out += `${first}[REDACTED]${first}`;
+        cursor = keyEnd + closeIdx + 1;
+      } else {
+        out += `${first}[REDACTED]${first}`;
+        cursor = line.length;
+      }
+      continue;
+    }
+
+    const scanOffset = rest.startsWith('[REDACTED]') ? 10 : 0;
+    const stopIdx = rest.slice(scanOffset).search(UNQUOTED_STOP_RE);
+    const endRel = stopIdx === -1 ? rest.length : scanOffset + stopIdx;
+    out += '[REDACTED]';
+    cursor = keyEnd + endRel;
+  }
+  return out;
+}
+
+function redactKvSecrets(text) {
+  const parts = text.split(/(\r\n|\n|\r)/);
+  for (let i = 0; i < parts.length; i += 2) {
+    parts[i] = redactKvLine(parts[i]);
+  }
+  return parts.join('');
+}
+
 export function redactSensitiveText(value) {
   if (value === null || value === undefined) return '';
   let text = String(value).replace(CTRL_MULTILINE_RE, '');
@@ -85,22 +162,9 @@ export function redactSensitiveText(value) {
     .replace(GOOGLE_KEY_RE, '[REDACTED]')
     .replace(GITHUB_TOKEN_RE, '[REDACTED]')
     .replace(SLACK_TOKEN_RE, '[REDACTED]')
-    .replace(BEARER_RE, '$1 [REDACTED]')
-    .replace(KV_SECRET_RE, (_, prefix, rawVal) => {
-      if (rawVal.startsWith('"')) {
-        return rawVal.length >= 2 && rawVal.endsWith('"')
-          ? `${prefix}"[REDACTED]"`
-          : `${prefix}"[REDACTED]`;
-      }
-      if (rawVal.startsWith("'")) {
-        return rawVal.length >= 2 && rawVal.endsWith("'")
-          ? `${prefix}'[REDACTED]'`
-          : `${prefix}'[REDACTED]`;
-      }
-      return `${prefix}[REDACTED]`;
-    });
+    .replace(BEARER_RE, '$1 [REDACTED]');
 
-  return text;
+  return redactKvSecrets(text);
 }
 
 export function redactValue(value, depth = 0, maxDepth = 24) {
