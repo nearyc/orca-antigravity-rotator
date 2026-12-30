@@ -57,7 +57,44 @@ export const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'rotator_policy',
+    description: 'Get compact dynamic concurrency tier, slot limits, pool summary, and active reset intel.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        platform: {
+          type: 'string',
+          enum: ['codex', 'antigravity'],
+          description: 'Omit to inspect both platforms.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'rotator_intel_report',
+    description: 'Submit structured reset-intel review verdict from auxiliary session or operator.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        provider: { type: 'string', enum: ['codex', 'antigravity'] },
+        level: { type: 'string', enum: ['L0', 'L1', 'L2', 'L3'] },
+        confidence: { type: 'number', minimum: 0, maximum: 100 },
+        mode: { type: 'string', enum: ['sprint', 'soft_sprint', 'cooldown', 'none'] },
+        windowEndAt: { type: ['number', 'string'] },
+        ttlHours: { type: 'number' },
+        summary: { type: 'string' },
+        sourceUrl: { type: 'string' },
+        eventId: { type: 'string' },
+      },
+      required: ['provider', 'level', 'summary'],
+      additionalProperties: false,
+    },
+  },
 ];
+
+const BASE_MCP_TOOL_NAMES = new Set(['rotator_status', 'rotator_recover']);
 
 function normalizePlatform(value) {
   const cleaned = cleanText(value).toLowerCase();
@@ -188,6 +225,7 @@ function jsonRpcError(id, code, message) {
 export function createControlServer({
   antigravity,
   codex,
+  policyEngine = null,
   preferredPort = DEFAULT_CONTROL_PORT,
   log = () => {},
 } = {}) {
@@ -196,6 +234,16 @@ export function createControlServer({
   let generation = 0;
 
   const controllers = { antigravity, codex };
+  const exposedTools = policyEngine
+    ? MCP_TOOLS
+    : MCP_TOOLS.filter((tool) => BASE_MCP_TOOL_NAMES.has(tool.name));
+
+  async function getPolicy(platform = null) {
+    if (!policyEngine) {
+      throw Object.assign(new Error('Policy engine is not enabled.'), { statusCode: 503 });
+    }
+    return policyEngine.getCompactPolicy(platform);
+  }
 
   async function getStatus(platform = null) {
     if (platform) {
@@ -361,7 +409,7 @@ export function createControlServer({
       return { jsonrpc: '2.0', id, result: {} };
     }
     if (method === 'tools/list') {
-      return { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } };
+      return { jsonrpc: '2.0', id, result: { tools: exposedTools } };
     }
     if (method === 'tools/call') {
       const toolName = params?.name;
@@ -396,6 +444,43 @@ export function createControlServer({
             jsonrpc: '2.0',
             id,
             result: { content: [{ type: 'text', text: JSON.stringify(data) }] },
+          };
+        }
+        if (toolName === 'rotator_policy' && policyEngine) {
+          const platform = args.platform === undefined ? null : normalizePlatform(args.platform);
+          if (args.platform !== undefined && !platform) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: JSON.stringify({ error: 'platform must be "codex" or "antigravity".' }) }],
+              },
+            };
+          }
+          const data = await getPolicy(platform);
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { content: [{ type: 'text', text: JSON.stringify(data) }] },
+          };
+        }
+        if (toolName === 'rotator_intel_report' && policyEngine) {
+          const res = await policyEngine.reportIntel(args);
+          if (!res?.success) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: JSON.stringify({ error: res?.reason || 'Invalid intel report.' }) }],
+              },
+            };
+          }
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { content: [{ type: 'text', text: JSON.stringify({ success: true, policy: res.policy }) }] },
           };
         }
         return jsonRpcError(id, -32601, `Unknown tool: ${toolName}`);
@@ -474,6 +559,91 @@ export function createControlServer({
         writeJson(res, code, result);
       } catch (err) {
         writeJson(res, 500, { error: err?.message || 'Recovery failed.' });
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/policy') {
+      const rawPlatform = parsedUrl.searchParams.get('platform');
+      const platform = rawPlatform ? normalizePlatform(rawPlatform) : null;
+      if (rawPlatform && !platform) {
+        writeJson(res, 400, { error: 'platform must be "codex" or "antigravity".' });
+        return;
+      }
+      try {
+        writeJson(res, 200, await getPolicy(platform));
+      } catch (err) {
+        writeJson(res, err?.statusCode || 500, { error: err?.message || 'Policy read failed.' });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/intel') {
+      if (!policyEngine) {
+        writeJson(res, 503, { error: 'Policy engine is not enabled.' });
+        return;
+      }
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        writeJson(res, 400, { error: err?.message || 'Invalid JSON body.' });
+        return;
+      }
+      try {
+        const resIntel = await policyEngine.reportIntel(body);
+        if (!resIntel?.success) {
+          writeJson(res, 400, { success: false, error: resIntel?.reason || 'Invalid intel report.' });
+          return;
+        }
+        writeJson(res, 200, { success: true, policy: resIntel.policy });
+      } catch (err) {
+        writeJson(res, 500, { error: err?.message || 'Intel report failed.' });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/intel/refresh') {
+      if (!policyEngine) {
+        writeJson(res, 503, { error: 'Policy engine is not enabled.' });
+        return;
+      }
+      try {
+        const refreshed = await policyEngine.refreshIntel();
+        const policy = await policyEngine.getCompactPolicy();
+        writeJson(res, 200, {
+          success: refreshed.success,
+          errors: refreshed.errors ?? [],
+          policy,
+        });
+      } catch (err) {
+        writeJson(res, 500, { error: err?.message || 'Intel refresh failed.' });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/policy/override') {
+      if (!policyEngine) {
+        writeJson(res, 503, { error: 'Policy engine is not enabled.' });
+        return;
+      }
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        writeJson(res, 400, { error: err?.message || 'Invalid JSON body.' });
+        return;
+      }
+      try {
+        const resOverride = await policyEngine.setOverride(body);
+        if (!resOverride?.success) {
+          writeJson(res, 400, { success: false, error: resOverride?.reason || 'Invalid override.' });
+          return;
+        }
+        const policy = await policyEngine.getCompactPolicy();
+        writeJson(res, 200, { success: true, override: resOverride.snapshot?.override ?? null, policy });
+      } catch (err) {
+        writeJson(res, 500, { error: err?.message || 'Override update failed.' });
       }
       return;
     }
@@ -571,6 +741,7 @@ export function createControlServer({
     stop,
     getPort: () => boundPort,
     getStatus,
+    getPolicy,
     recoverPlatform,
   };
 }

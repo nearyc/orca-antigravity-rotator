@@ -12,7 +12,31 @@ import {
 import { orcaCommandEnv, resolveOrcaBinary, runOrca } from './clients/orca-cli.mjs';
 import { createAutoContinueRunner, isRateLimitPausedTurn } from './core/auto-continue.mjs';
 import { POLL_SECONDS } from './core/config.mjs';
+import {
+  createConcurrencyPolicy,
+  DEFAULT_BASE_SLOTS,
+  DEFAULT_POLICY_CONFIG,
+  DEFAULT_POLICY_SNAPSHOT_PATH,
+  evaluateConcurrencyPolicy,
+  sanitizePolicyConfig,
+  summarizePlatformPool,
+  TIER_LABELS,
+} from './core/concurrency-policy.mjs';
 import { createControlServer, DEFAULT_CONTROL_PORT } from './core/control-server.mjs';
+import {
+  classifyIntelEvent,
+  createResetIntel,
+  INTEL_SOURCES,
+  parseCodexResetRecords,
+  parseGeminiResetEvents,
+  parseSiResetSummary,
+} from './core/reset-intel.mjs';
+import {
+  createSessionDispatcher,
+  DEFAULT_DISPATCH_CONFIG,
+  formatMainPushBody,
+  isSubstantialTransition,
+} from './core/session-dispatcher.mjs';
 import { parseAccountResult } from './providers/antigravity/accounts.mjs';
 import { createAntigravityController } from './providers/antigravity/controller.mjs';
 import { defaultAgySettingsPath, readProviderState, writeProviderMode } from './providers/antigravity/fallback.mjs';
@@ -81,6 +105,7 @@ export {
   applyOpenAiRelayFallback,
   AUTO_REDEEM_WINDOW_MS,
   captureDshSnapshot,
+  classifyIntelEvent,
   classifyLmfpdSample,
   classifyPelicanItem,
   codexAuthPaths,
@@ -91,13 +116,20 @@ export {
   createCodexController,
   createCodexIqMonitor,
   createCodexSseRelay,
+  createConcurrencyPolicy,
   createControlServer,
   createDeepSeekController,
   createQ1Monitor,
   createQ1Proxy,
+  createResetIntel,
+  createSessionDispatcher,
   decryptCockpitAccountFile,
+  DEFAULT_BASE_SLOTS,
   DEFAULT_CONTROL_PORT,
+  DEFAULT_DISPATCH_CONFIG,
   DEFAULT_IQ_CONFIG,
+  DEFAULT_POLICY_CONFIG,
+  DEFAULT_POLICY_SNAPSHOT_PATH,
   DEFAULT_Q1_CONFIG,
   DEFAULT_Q1_PROXY_PORT,
   DEFAULT_Q1_UPSTREAM_URL,
@@ -110,21 +142,28 @@ export {
   deleteDshModel,
   detectCockpitManagedMode,
   ensureCockpitSilentGroup,
+  evaluateConcurrencyPolicy,
   evaluateQ1Round,
   executeAntigravityCockpitSync,
   executeCodexCockpitSync,
   executeDshSync,
   findExpiringResetCreditCandidate,
+  formatMainPushBody,
+  INTEL_SOURCES,
   isCodexApiKeyAccount,
   isRateLimitPausedTurn,
+  isSubstantialTransition,
   matchesBlockedModel,
   mergeCordisPatchEntries,
   mergeProfilePackageJson,
   orcaCommandEnv,
   parseAccountResult,
   parseCodexOrcaSnapshot,
+  parseCodexResetRecords,
   parseCodexSelectResult,
   parseCordisPatchYaml,
+  parseGeminiResetEvents,
+  parseSiResetSummary,
   patchCodexConfigPreamble,
   planAntigravityCockpitSync,
   planCodexCockpitSync,
@@ -146,9 +185,12 @@ export {
   restoreDshSnapshot,
   restoreOpenAiRelayFallback,
   sanitizeIqConfig,
+  sanitizePolicyConfig,
   sanitizeQ1Config,
   serializeCordisPatchYaml,
   setDshDefaultModel,
+  summarizePlatformPool,
+  TIER_LABELS,
   toggleDshModel,
   updateDshQuickSettings,
   upsertDshModel,
@@ -188,6 +230,10 @@ export function createWorker(orca, {
   codexSseRelay = undefined,
   enableControlServer = undefined,
   controlPort = DEFAULT_CONTROL_PORT,
+  enablePolicyEngine = undefined,
+  policyFetch = undefined,
+  policySnapshotPath = undefined,
+  policyExecOrca = undefined,
   dshProfilesDir = undefined,
   dshFetch = undefined,
 } = {}) {
@@ -237,15 +283,102 @@ export function createWorker(orca, {
   // Legacy Antigravity-only unit test harnesses pass a mock `run` without Codex options.
   const codexAutoActive = enableCodex ?? (run === runOrca || Boolean(runCodex) || Boolean(readCockpitCodex));
   const controlActive = enableControlServer ?? (run === runOrca);
-  const controlServer = controlActive
+  const policyActive = enablePolicyEngine ?? (run === runOrca);
+  let controlServer = null;
+  let policyEngine = null;
+  let intelTimer = null;
+  let intelTimerMs = null;
+  let workerDisposed = false;
+
+  const resolvedSnapshotPath = policySnapshotPath !== undefined
+    ? policySnapshotPath
+    : (run === runOrca ? DEFAULT_POLICY_SNAPSHOT_PATH : null);
+
+  if (policyActive) {
+    const resetIntel = createResetIntel({
+      storage: orca.storage,
+      fetchFn: policyFetch ?? globalThis.fetch,
+      now,
+      onLog: (msg) => {
+        policyEngine?.appendLog?.('intel', msg);
+        orca.log(msg);
+      },
+    });
+    const sessionDispatcher = createSessionDispatcher({
+      storage: orca.storage,
+      execOrca: policyExecOrca ?? run,
+      now,
+      getConfig: () => policyEngine?.getConfig?.() ?? DEFAULT_POLICY_CONFIG,
+      onLog: (msg) => {
+        policyEngine?.appendLog?.('dispatch', msg);
+        orca.log(msg);
+      },
+    });
+    policyEngine = createConcurrencyPolicy({
+      storage: orca.storage,
+      antigravity,
+      codex,
+      intel: resetIntel,
+      dispatcher: sessionDispatcher,
+      snapshotPath: resolvedSnapshotPath,
+      getControlPort: () => controlServer?.getPort?.() ?? null,
+      now,
+      onChanged: () => {
+        if (!workerDisposed) orca.panels.post('policy.changed', policyEngine.snapshot());
+      },
+    });
+  }
+
+  function rescheduleIntelTimer() {
+    if (!policyActive || !policyEngine || workerDisposed) return;
+    const pollMinutes = Math.max(5, Number(policyEngine.getConfig()?.pollMinutes) || 15);
+    const nextMs = pollMinutes * 60_000;
+    if (intelTimer !== null && intelTimerMs === nextMs) return;
+    if (intelTimer !== null) {
+      cancel(intelTimer);
+      intelTimer = null;
+    }
+    intelTimerMs = nextMs;
+    policyEngine.setNextCheckAt(now() + nextMs);
+    intelTimer = schedule(() => {
+      if (workerDisposed || !policyEngine) return;
+      policyEngine.setNextCheckAt(now() + nextMs);
+      if (policyEngine.getConfig()?.enabled) {
+        return policyEngine.refreshIntel();
+      }
+      return undefined;
+    }, nextMs);
+  }
+
+  controlServer = controlActive
     ? createControlServer({
         antigravity,
         codex,
+        policyEngine,
         preferredPort: controlPort,
         log: (msg) => orca.log(msg),
       })
     : null;
   if (controlServer) void controlServer.start();
+
+  const disabledPolicySnapshot = () => ({
+    tier: 'BALANCED',
+    tierLabel: TIER_LABELS.BALANCED,
+    prevTier: null,
+    changedAt: null,
+    updatedAt: null,
+    nextCheckAt: null,
+    stale: true,
+    slots: { ...DEFAULT_BASE_SLOTS.BALANCED },
+    reasons: ['策略引擎未启用'],
+    platforms: { codex: null, antigravity: null },
+    override: null,
+    intel: { lastFetchedAt: null, fetching: false, sources: [], events: [], localJumps: [] },
+    config: { ...DEFAULT_POLICY_CONFIG },
+    dispatchStats: null,
+    logs: [],
+    controlPort: null,
+  });
 
   const subscriptions = [
     orca.commands.register('rotate-now', () => antigravity.manualSelect('recommended')),
@@ -317,25 +450,74 @@ export function createWorker(orca, {
     orca.panels.handle('proxyMonitor.readProxyBridgeLog', () => proxyMonitor.readProxyBridgeLog()),
     orca.panels.handle('proxyMonitor.startMihomo', () => proxyMonitor.startMihomo()),
     orca.panels.handle('proxyMonitor.updateMihomo', () => proxyMonitor.updateMihomo()),
+    orca.panels.handle('policy.read', () => (policyEngine ? policyEngine.read() : disabledPolicySnapshot())),
+    orca.panels.handle('policy.refreshIntel', () => (
+      policyEngine ? policyEngine.refreshIntel() : { success: false, snapshot: disabledPolicySnapshot(), errors: ['策略引擎未启用'] }
+    )),
+    orca.panels.handle('policy.setConfig', async (input) => {
+      if (!policyEngine) return { success: false, reason: '策略引擎未启用', snapshot: disabledPolicySnapshot() };
+      const res = await policyEngine.setConfig(input);
+      rescheduleIntelTimer();
+      return res;
+    }),
+    orca.panels.handle('policy.setOverride', (input) => (
+      policyEngine ? policyEngine.setOverride(input) : { success: false, snapshot: disabledPolicySnapshot() }
+    )),
+    orca.panels.handle('policy.reportIntel', (input) => (
+      policyEngine ? policyEngine.reportIntel(input) : { success: false, snapshot: disabledPolicySnapshot() }
+    )),
+    orca.panels.handle('policy.listOrcaSessions', () => (
+      policyEngine ? policyEngine.listOrcaSessions() : { ok: false, checkedAt: now(), bots: [], error: '策略引擎未启用' }
+    )),
+    orca.panels.handle('policy.wakeAuxNow', () => (
+      policyEngine ? policyEngine.wakeAuxNow() : { success: false, error: '策略引擎未启用', snapshot: disabledPolicySnapshot() }
+    )),
+    orca.panels.handle('policy.testMainPush', () => (
+      policyEngine ? policyEngine.testMainPush() : { success: false, error: '策略引擎未启用', snapshot: disabledPolicySnapshot() }
+    )),
+    orca.panels.handle('policy.clearLogs', () => (
+      policyEngine ? policyEngine.clearLogs() : { success: false, snapshot: disabledPolicySnapshot() }
+    )),
   ];
 
   void antigravity.refresh(false, false);
   if (codexAutoActive) void codex.refresh(false, false);
   if (run === runOrca || dshProfilesDir) void deepseek.refresh();
+  if (policyEngine) {
+    void policyEngine.ready.then(() => {
+      if (workerDisposed) return;
+      rescheduleIntelTimer();
+      void policyEngine.evaluate({ allowDispatch: false });
+      if (run === runOrca && policyEngine.getConfig()?.enabled) {
+        void policyEngine.refreshIntel();
+      }
+    });
+  }
 
   const timer = schedule(() => {
     const agyTask = antigravity.refresh(true, false);
-    if (codexAutoActive) void codex.refresh(true, false);
+    const codexTask = codexAutoActive ? codex.refresh(true, false) : null;
+    if (policyEngine) {
+      const waitList = codexTask ? [agyTask, codexTask] : [agyTask];
+      void Promise.allSettled(waitList).then(() => {
+        if (!workerDisposed) void policyEngine.evaluate({ allowDispatch: true });
+      });
+    }
     return agyTask;
   }, POLL_SECONDS * 1000);
 
   return {
     dispose() {
+      workerDisposed = true;
       antigravity.dispose();
       codex.dispose();
       deepseek.dispose();
       proxyMonitor.dispose();
       void controlServer?.stop();
+      if (intelTimer !== null) {
+        cancel(intelTimer);
+        intelTimer = null;
+      }
       cancel(timer);
       for (const subscription of subscriptions) subscription?.dispose();
     },
