@@ -417,6 +417,7 @@ export function createAntigravityController(orca, {
         const probe = proxy.url ? (proxyProbes[proxy.url] ?? null) : null;
         return {
           id, label: prefs.masked ? `账号 ${index + 1}` : email || `账号 ${index + 1}（邮箱未提供）`,
+          planType: rawEntry?.planType ?? null,
           active, selected: rawEntry?.selected ?? active, excluded,
           updatedAt, fiveHour, weekly, valid, low, score, scoreBreakdown, switchable,
           unswitchableReason: rawEntry?.unswitchableReason ?? null,

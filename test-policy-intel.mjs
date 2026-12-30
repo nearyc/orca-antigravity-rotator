@@ -1,27 +1,37 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { createCockpitSource } from './src/clients/cockpit-client.mjs';
 import {
   classifyIntelEvent,
-  createConcurrencyPolicy,
+  computeEstimatedDaysLeft,
   createControlServer,
+  createLocalUsageReader,
+  createPoolMonitor,
   createResetIntel,
   createSessionDispatcher,
   createWorker,
-  DEFAULT_BASE_SLOTS,
-  evaluateConcurrencyPolicy,
-  formatMainPushBody,
-  isSubstantialTransition,
+  DEFAULT_QUOTA_CALIBRATION,
+  estimatePoolCapacity,
+  evaluatePoolMonitor,
+  formatAlertPushBody,
+  formatManualOverridePushBody,
   parseCodexResetRecords,
   parseGeminiResetEvents,
   parseSiResetSummary,
+  readLocalTokenUsage,
+  RECOMMENDATION_SCOPE_NOTE,
+  resolveAgyPlanSpec,
+  resolveCodexPlanSpec,
   summarizePlatformPool,
 } from './src/worker.mjs';
 
 const MINUTE = 60_000;
 const HOUR = 3_600_000;
+const DAY = 86_400_000;
 const BASE_NOW = Date.parse('2026-12-30T10:00:00+08:00');
 
 function makeMemoryStorage(initial = {}) {
@@ -39,615 +49,572 @@ function makeAccount(id, fiveHour, weekly, extra = {}) {
     valid: extra.valid ?? true,
     excluded: extra.excluded ?? false,
     skipped: extra.skipped ?? false,
+    inApiPool: extra.inApiPool ?? true,
     isApiKeyAccount: extra.isApiKeyAccount ?? false,
     planType: extra.planType ?? null,
     tags: extra.tags ?? [],
     iq: extra.iq ?? null,
-    fiveHour: { remaining: fiveHour, valid: extra.fiveHourValid ?? true, resetsAt: extra.fiveHourResetsAt ?? BASE_NOW + 4 * HOUR },
-    weekly: { remaining: weekly, valid: extra.weeklyValid ?? true, resetsAt: extra.weeklyResetsAt ?? BASE_NOW + 72 * HOUR },
+    fiveHour: {
+      remaining: fiveHour,
+      valid: extra.fiveHourValid ?? true,
+      resetsAt: extra.fiveHourResetsAt ?? BASE_NOW + 4 * HOUR,
+    },
+    weekly: {
+      remaining: weekly,
+      valid: extra.weeklyValid ?? true,
+      resetsAt: extra.weeklyResetsAt ?? BASE_NOW + 72 * HOUR,
+    },
   };
 }
 
-function makeState(accounts, { at = BASE_NOW, apiFallback = false, fallbackMode = 'off', providerMode = 'account', q1Blocked = false, cockpitManaged = false, iq = null } = {}) {
+function makeState(accounts, {
+  at = BASE_NOW,
+  q1 = { gptBlocked: false, status: 'ok' },
+  cockpitManaged = false,
+  iq = null,
+  nextRecoveryAt = at + 2 * HOUR,
+} = {}) {
   return {
     checkedAt: at,
     syncedAt: at,
-    apiFallback,
-    fallbackMode,
-    providerMode,
     cockpitManaged,
-    q1: q1Blocked ? { gptBlocked: true, status: 'blocked' } : { gptBlocked: false, status: 'ok' },
+    q1,
     iq,
-    poolSummary: { nextRecoveryAt: at + 2 * HOUR },
+    poolSummary: { nextRecoveryAt },
     accounts,
   };
 }
 
-test('reset-intel parses all three JSON sources, classifies L0/L1/L2/L3, cross-checks, and caps at 25', async () => {
-  const codexRecords = [
-    {
-      id: 'c-note',
-      date: '2026-12-30',
-      type: 'note',
-      title: 'Tibo 提问什么时候合适？',
-      note: 'Maybe soon',
-      url: 'https://x.com/tibo/status/1',
-      createdAt: new Date(BASE_NOW - 2 * HOUR).toISOString(),
-      posts: [{ textZh: '大家觉得什么时候重置合适？' }],
-    },
-    {
-      id: 'c-pending',
-      type: 'pending_reset',
-      title: 'Pending reset wave',
-      note: 'Tracking queue',
-      url: 'https://x.com/tibo/status/2',
-      createdAt: new Date(BASE_NOW - 1 * HOUR).toISOString(),
-    },
-    {
-      id: 'c-future-reset',
-      type: 'reset',
-      title: 'Scheduled reset wave',
-      note: 'Next wave tomorrow 08:00 UTC',
-      url: 'https://x.com/tibo/status/3',
-      createdAt: new Date(BASE_NOW - 3 * HOUR).toISOString(),
-    },
-    {
-      id: 'c-gift',
-      type: 'gift',
-      title: 'Gift credits',
-      note: 'Old gift',
-      url: 'https://x.com/tibo/status/4',
-      createdAt: new Date(BASE_NOW - 72 * HOUR).toISOString(),
-    },
-    ...Array.from({ length: 28 }, (_, i) => ({
-      id: `c-hist-${i}`,
-      type: 'reset',
-      title: `History #${i}`,
-      note: 'Completed earlier',
-      url: `https://x.com/tibo/status/h-${i}`,
-      createdAt: new Date(BASE_NOW - (80 + i) * HOUR).toISOString(),
-    })),
-  ];
+function localDateKey(ms) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
 
-  const geminiEvents = {
-    events: [
-      {
-        iso: new Date(BASE_NOW - 10 * HOUR).toISOString(),
-        title: 'Quota reset promised',
-        scope: 'gemini-pro',
-        source: 'https://x.com/gemini/status/10',
-        author: 'Google',
-        quote: 'Rolling out a fresh quota reset shortly',
-        kind: 'promise',
-      },
-      {
-        iso: new Date(BASE_NOW - 5 * HOUR).toISOString(),
-        title: 'Last one for a bit',
-        scope: 'gemini-pro',
-        source: 'https://x.com/gemini/status/11',
-        author: 'Google',
-        quote: 'One final push, no more resets after this',
-        kind: 'reset',
-      },
-    ],
-  };
-
-  const siSummary = {
-    providers: {
-      codex: {
-        lastResetAt: new Date(BASE_NOW - 3 * HOUR).toISOString(),
-        lastResetType: 'reset',
-        lastResetNote: 'Cross-checked wave',
-        lastResetUrl: 'https://x.com/tibo/status/3',
-        avgIntervalDays: 2.5,
-      },
-      gemini: {
-        lastResetAt: new Date(BASE_NOW - 5 * HOUR).toISOString(),
-        lastResetType: 'reset',
-        lastResetNote: 'Gemini wrap-up',
-        lastResetUrl: 'https://x.com/gemini/status/11',
-        avgIntervalDays: 4.2,
-      },
-    },
-  };
-
-  // Validate pure parsers
-  assert.equal(parseCodexResetRecords(codexRecords).length, 32);
-  assert.equal(parseGeminiResetEvents(geminiEvents).length, 2);
-  assert.equal(parseSiResetSummary(siSummary).averages.codex, 2.5);
-  assert.equal(parseSiResetSummary(siSummary).averages.antigravity, 4.2);
-
-  // Cooldown L0 rule
-  const l0 = classifyIntelEvent({
-    source: 'codex-reset-cn',
-    kind: 'note',
-    at: BASE_NOW - 4 * HOUR,
-    title: 'last one for a bit',
-  }, { now: BASE_NOW });
-  assert.equal(l0.level, 'L0');
-  assert.equal(l0.mode, 'cooldown');
-  assert.equal(l0.confidence, 90);
-
-  // Codex note -> L2 soft_sprint 70 needsAuxReview
-  const l2Note = classifyIntelEvent({
-    source: 'codex-reset-cn',
-    kind: 'note',
-    at: BASE_NOW - 2 * HOUR,
-    title: '什么时候合适？',
-  }, { now: BASE_NOW });
-  assert.equal(l2Note.level, 'L2');
-  assert.equal(l2Note.mode, 'soft_sprint');
-  assert.equal(l2Note.confidence, 70);
-  assert.equal(l2Note.ttlHours, 8);
-  assert.equal(l2Note.needsAuxReview, true);
-
-  // Codex pending_reset -> L2 soft_sprint 65
-  const l2Pending = classifyIntelEvent({
-    source: 'codex-reset-cn',
-    kind: 'pending_reset',
-    at: BASE_NOW - 1 * HOUR,
-    title: 'Pending',
-  }, { now: BASE_NOW });
-  assert.equal(l2Pending.level, 'L2');
-  assert.equal(l2Pending.confidence, 65);
-  assert.equal(l2Pending.ttlHours, 6);
-  assert.equal(l2Pending.needsAuxReview, true);
-
-  // Full refresh with DI fetchFn
-  const storage = makeMemoryStorage();
-  const intel = createResetIntel({
-    storage,
+test('cockpit-client passes planType when present and omits it when empty', async () => {
+  const read = createCockpitSource({
     now: () => BASE_NOW,
-    fetchFn: async (url) => {
-      if (url.includes('codex-reset.com.cn')) return { ok: true, json: async () => codexRecords };
-      if (url.includes('geminireset.net')) return { ok: true, json: async () => geminiEvents };
-      if (url.includes('si-reset.com')) return { ok: true, json: async () => siSummary };
-      throw new Error(`unexpected URL ${url}`);
+    discover: async () => ({}),
+    request: async (_server, cmd) => {
+      if (cmd.operation === 'list') {
+        return [
+          { id: 'a', email: 'a@example.test', plan: 'Google AI Pro' },
+          { id: 'b', email: 'b@example.test', plan: '   ' },
+          { id: 'c', email: 'c@example.test' },
+        ];
+      }
+      return null;
     },
   });
-
-  const res = await intel.refresh();
-  assert.equal(res.success, true);
-  assert.equal(res.errors.length, 0);
-  assert.equal(res.snapshot.events.length, 25);
-  assert.ok(res.snapshot.events[0].at >= res.snapshot.events[1].at);
-
-  const crossChecked = res.snapshot.events.find((e) => e.id === 'c-future-reset');
-  assert.ok(crossChecked);
-  assert.equal(crossChecked.crossChecked, true);
-  assert.equal(crossChecked.level, 'L3');
-  assert.equal(crossChecked.mode, 'sprint');
-
-  // Gemini cooldown event beats older promise for antigravity
-  const agyEffective = intel.getEffectiveIntelForPlatform('antigravity', BASE_NOW);
-  assert.equal(agyEffective.level, 'L0');
-  assert.equal(agyEffective.mode, 'cooldown');
-
-  // Codex pending_reset is newest non-L1 for codex
-  const codexEffective = intel.getEffectiveIntelForPlatform('codex', BASE_NOW);
-  assert.equal(codexEffective.level, 'L2');
-  assert.equal(codexEffective.mode, 'soft_sprint');
-  assert.equal(intel.getUnreviewedAuxEvents(BASE_NOW).length, 2);
-
-  // Single-source failure preserves prior events from failed source and succeeds for healthy sources
-  const partialIntel = createResetIntel({
-    storage,
-    now: () => BASE_NOW + 60_000,
-    fetchFn: async (url) => {
-      if (url.includes('codex-reset.com.cn')) throw new Error('network down');
-      if (url.includes('geminireset.net')) return { ok: true, json: async () => geminiEvents };
-      return { ok: true, json: async () => siSummary };
-    },
-  });
-  const partialRes = await partialIntel.refresh();
-  assert.equal(partialRes.success, true);
-  assert.equal(partialRes.errors.length, 1);
-  assert.ok(partialRes.snapshot.events.some((e) => e.source === 'codex-reset-cn'));
-  assert.ok(partialRes.snapshot.events.some((e) => e.source === 'geminireset'));
+  const res = await read({ activeEmail: 'a@example.test', refresh: false });
+  assert.equal(res.accounts[0].planType, 'Google AI Pro');
+  assert.equal(Object.hasOwn(res.accounts[1], 'planType'), false);
+  assert.equal(Object.hasOwn(res.accounts[2], 'planType'), false);
 });
 
-test('detectLocalPoolJump ignores natural cycle resets and API keys, triggers L3 100 on >=2 mid-cycle jumps', async () => {
-  let at = BASE_NOW;
-  const storage = makeMemoryStorage();
-  const intel = createResetIntel({ storage, now: () => at });
-  await intel.ready;
+test('usage-estimator resolves plan specs, calculates Codex/AGY remaining capacity, and respects custom calibration', () => {
+  // Codex specs
+  assert.deepEqual(resolveCodexPlanSpec('plus'), { tierKey: 'plus', label: 'Plus', multiplier: 1, hasFiveHourLimit: true });
+  assert.deepEqual(resolveCodexPlanSpec('chatgptplusplan'), { tierKey: 'plus', label: 'Plus', multiplier: 1, hasFiveHourLimit: true });
+  assert.deepEqual(resolveCodexPlanSpec('team'), { tierKey: 'plus', label: 'Plus', multiplier: 1, hasFiveHourLimit: true });
+  assert.deepEqual(resolveCodexPlanSpec('business'), { tierKey: 'plus', label: 'Plus', multiplier: 1, hasFiveHourLimit: true });
+  assert.deepEqual(resolveCodexPlanSpec('pro_100'), { tierKey: 'pro100', label: 'Pro 100', multiplier: 5, hasFiveHourLimit: false });
+  assert.deepEqual(resolveCodexPlanSpec('pro 200'), { tierKey: 'pro200', label: 'Pro 200', multiplier: 10, hasFiveHourLimit: false });
+  assert.deepEqual(resolveCodexPlanSpec('pro-500'), { tierKey: 'pro500', label: 'Pro 500', multiplier: 25, hasFiveHourLimit: false });
+  assert.deepEqual(resolveCodexPlanSpec('business_premium'), { tierKey: 'business_premium', label: 'Business Premium', multiplier: 2, hasFiveHourLimit: false });
+  assert.deepEqual(resolveCodexPlanSpec('free'), { tierKey: 'free', label: 'Free', multiplier: 0.2, hasFiveHourLimit: true });
 
-  // Baseline read: resetsAt far in the future (+40h) for a1, a2, api1; near (+1h) for natural1, natural2
-  const initial = [
-    makeAccount('a1', 50, 40, { weeklyResetsAt: at + 40 * HOUR }),
-    makeAccount('a2', 50, 60, { weeklyResetsAt: at + 40 * HOUR }),
-    makeAccount('api-key-1', 50, 10, { isApiKeyAccount: true, weeklyResetsAt: at + 40 * HOUR }),
-    makeAccount('n1', 50, 30, { weeklyResetsAt: at + 1 * HOUR }),
-    makeAccount('n2', 50, 30, { weeklyResetsAt: at + 1 * HOUR }),
-  ];
-  assert.equal(intel.detectLocalPoolJump('codex', initial, at), null);
+  // AGY specs
+  assert.deepEqual(resolveAgyPlanSpec('Google AI Pro'), { tierKey: 'pro', label: 'AI Pro', multiplier: 1 });
+  assert.deepEqual(resolveAgyPlanSpec('Google AI Ultra 5x'), { tierKey: 'ultra5x', label: 'Ultra 5×', multiplier: 5 });
+  assert.deepEqual(resolveAgyPlanSpec('Ultra 20x'), { tierKey: 'ultra20x', label: 'Ultra 20×', multiplier: 20 });
+  assert.deepEqual(resolveAgyPlanSpec('free'), { tierKey: 'free', label: 'Free', multiplier: 0.2 });
 
-  // Natural expiry + API key jump + only 1 mid-cycle jump -> must NOT trigger
-  at += 5 * MINUTE;
-  const step1 = [
-    makeAccount('a1', 100, 98, { weeklyResetsAt: at + 40 * HOUR }), // jumped +58 to 98
-    makeAccount('a2', 50, 65, { weeklyResetsAt: at + 40 * HOUR }), // small +5
-    makeAccount('api-key-1', 100, 100, { isApiKeyAccount: true, weeklyResetsAt: at + 40 * HOUR }), // ignored
-    makeAccount('n1', 100, 100, { weeklyResetsAt: at + 168 * HOUR }), // natural expiry (<2h)
-    makeAccount('n2', 100, 100, { weeklyResetsAt: at + 168 * HOUR }), // natural expiry (<2h)
-  ];
-  assert.equal(intel.detectLocalPoolJump('codex', step1, at), null);
+  // Codex pool: 1 Plus (capped by 5h), 1 Pro 100 (no 5h cap), 1 Pro 200 (no 5h field)
+  const codexCap = estimatePoolCapacity('codex', [
+    makeAccount('p1', 0, 80, { planType: 'plus' }),
+    makeAccount('pr100', 10, 50, { planType: 'pro_100' }),
+    { id: 'pr200', planType: 'pro_200', fiveHour: null, weekly: { remaining: 60, valid: true } },
+  ], DEFAULT_QUOTA_CALIBRATION);
 
-  // Now a2 and a3 jump mid-cycle (prepare a3 first, reset a2 baseline lower)
-  at += 5 * MINUTE;
-  intel.detectLocalPoolJump('codex', [
-    makeAccount('a1', 50, 50, { weeklyResetsAt: at + 40 * HOUR }),
-    makeAccount('a2', 50, 60, { weeklyResetsAt: at + 40 * HOUR }),
-  ], at);
+  assert.equal(codexCap.model, 'gpt-6.3-astra');
+  assert.equal(codexCap.accountCount, 3);
+  assert.deepEqual(codexCap.planBreakdown, { plus: 1, pro100: 1, pro200: 1 });
+  // Weekly caps: 140M * (1 + 5 + 10) = 2240M
+  assert.equal(codexCap.totalWeeklyCapTokens, 2_240_000_000);
+  // Remaining weekly: 140M*0.8 + 700M*0.5 + 1400M*0.6 = 112M + 350M + 840M = 1302M
+  assert.equal(codexCap.remainingWeeklyTokens, 1_302_000_000);
+  // Remaining 5h: Plus 0 + Pro100 350M + Pro200 840M = 1190M
+  assert.equal(codexCap.remainingFiveHourTokens, 1_190_000_000);
 
-  at += 5 * MINUTE;
-  const jump = intel.detectLocalPoolJump('codex', [
-    makeAccount('a1', 100, 96, { weeklyResetsAt: at + 168 * HOUR }), // +46 to 96
-    makeAccount('a2', 100, 99, { weeklyResetsAt: at + 168 * HOUR }), // +39 to 99
-  ], at);
-  assert.ok(jump);
-  assert.equal(jump.kind, 'local_jump');
-  assert.equal(jump.level, 'L3');
-  assert.equal(jump.mode, 'sprint');
-  assert.equal(jump.confidence, 100);
-  assert.equal(jump.judgedBy, 'local_jump');
-  assert.equal(jump.jumpedCount, 2);
+  // AGY pool with custom calibration (Helium multiplier 2.5x, Pro base 200M)
+  const agyCap = estimatePoolCapacity('antigravity', [
+    makeAccount('g1', 50, 100, { planType: 'Google AI Pro' }),
+    makeAccount('g2', 100, 50, { planType: 'Ultra 5x' }),
+    makeAccount('g3', 100, 10, { planType: 'Ultra 20x' }),
+  ], {
+    agyProWeeklyNeonTokens: 200_000_000,
+    agyHeliumMultiplier: 2.5,
+    agyFiveHourRatio: 0.34,
+  });
 
-  // Cap localJumps at 10
-  for (let i = 0; i < 12; i++) {
-    at += MINUTE;
-    intel.detectLocalPoolJump('codex', [
-      makeAccount('a1', 50, 40, { weeklyResetsAt: at + 40 * HOUR }),
-      makeAccount('a2', 50, 40, { weeklyResetsAt: at + 40 * HOUR }),
-    ], at);
-    at += MINUTE;
-    intel.detectLocalPoolJump('codex', [
-      makeAccount('a1', 100, 99, { weeklyResetsAt: at + 168 * HOUR }),
-      makeAccount('a2', 100, 99, { weeklyResetsAt: at + 168 * HOUR }),
-    ], at);
-  }
-  assert.equal(intel.snapshot().localJumps.length, 10);
+  assert.deepEqual(agyCap.models, ['gemini-4-neon', 'gemini-helium']);
+  assert.equal(agyCap.heliumMultiplier, 2.5);
+  assert.deepEqual(agyCap.planBreakdown, { pro: 1, ultra5x: 1, ultra20x: 1 });
+  // Weekly Neon caps: 200M * (1 + 5 + 20) = 5200M
+  assert.equal(agyCap.totalWeeklyNeonCapTokens, 5_200_000_000);
+  // Remaining weekly Neon: 200M*1.0 + 1000M*0.5 + 4000M*0.1 = 1100M
+  assert.equal(agyCap.remainingWeeklyNeonTokens, 1_100_000_000);
+  assert.equal(agyCap.remainingWeeklyHeliumTokens, 2_750_000_000);
+  // Remaining 5h Neon: g1 min(68M*0.5=34M, 200M)=34M, g2 min(340M, 500M)=340M, g3 min(1360M, 400M)=400M -> 774M
+  assert.equal(agyCap.remainingFiveHourNeonTokens, 774_000_000);
+  assert.equal(agyCap.remainingFiveHourHeliumTokens, 1_935_000_000);
+
+  // Days left estimation
+  assert.equal(computeEstimatedDaysLeft('codex', { remainingWeeklyTokens: 1_400_000_000 }, {
+    available: true, todayOauthTokens: 500_000_000, weekOauthTokens: 2_800_000_000,
+  }), 2.8);
+  assert.equal(computeEstimatedDaysLeft('codex', { remainingWeeklyTokens: 1_400_000_000 }, {
+    available: true, todayOauthTokens: 0, weekOauthTokens: 0,
+  }), null);
+  assert.equal(computeEstimatedDaysLeft('antigravity', { remainingWeeklyNeonTokens: 1_000_000_000 }, {
+    available: true, todayNeonTokens: 200_000_000, todayHeliumTokens: 400_000_000, weekNeonTokens: 700_000_000, weekHeliumTokens: 1_400_000_000,
+  }, { agyHeliumMultiplier: 2.0 }), 2.5);
 });
 
-test('concurrency-policy enforces 6 tiers, account filtering, hysteresis, stale cap, cushions, L0 block, and override TTL', async () => {
-  // Filtering: skip excluded/skipped/api-key/invalid/隔离3天/弱智/iqStatus
-  const filteredPool = summarizePlatformPool('codex', makeState([
-    makeAccount('ok1', 80, 90),
-    makeAccount('skip1', 10, 10, { skipped: true }),
-    makeAccount('excl1', 10, 10, { excluded: true }),
-    makeAccount('api1', 10, 10, { isApiKeyAccount: true }),
-    makeAccount('inv1', 10, 10, { valid: false }),
-    makeAccount('tag1', 10, 10, { tags: ['隔离3天'] }),
-    makeAccount('tag2', 10, 10, { tags: ['弱智'] }),
-    makeAccount('iq1', 10, 10, { iq: { status: 'quarantined' } }),
-    makeAccount('iq2', 10, 10, { iq: { status: 'retesting' } }),
-  ]), BASE_NOW);
-  assert.equal(filteredPool.usableCount, 1);
-  assert.equal(filteredPool.eligibleCount, 5);
-  assert.equal(filteredPool.quarantinedCount, 4);
-  assert.equal(filteredPool.avgFiveHour, 80);
-  assert.equal(filteredPool.avgWeekly, 90);
-  assert.equal(filteredPool.bottleneckWindow, 'fiveHour');
+test('readLocalTokenUsage reads temp Cockpit SQLite fixtures read-only and degrades gracefully when missing', async () => {
+  // Missing directory -> available: false without throwing
+  const missing = await readLocalTokenUsage({ cockpitDir: join(tmpdir(), 'nonexistent-cockpit-xyz-12345'), now: () => BASE_NOW });
+  assert.deepEqual(missing, { codex: { available: false }, antigravity: { available: false } });
 
-  // 1. EMERGENCY immediately bypasses minDwellMinutes (both empty w/o fallback)
-  const emergency1 = evaluateConcurrencyPolicy({
-    codexState: makeState([]),
-    antigravityState: makeState([]),
-    prevState: { tier: 'FULL', baseTier: 'FULL', changedAt: BASE_NOW - MINUTE },
-    now: BASE_NOW,
-  });
-  assert.equal(emergency1.tier, 'EMERGENCY');
-  assert.deepEqual(emergency1.slots, DEFAULT_BASE_SLOTS.EMERGENCY);
-
-  // 2. EMERGENCY when Codex empty & q1Blocked even if Antigravity healthy
-  const emergency2 = evaluateConcurrencyPolicy({
-    codexState: makeState([], { q1Blocked: true }),
-    antigravityState: makeState([makeAccount('g1', 90, 90)]),
-    prevState: { tier: 'FULL', baseTier: 'FULL', changedAt: BASE_NOW - 10_000 },
-    now: BASE_NOW,
-  });
-  assert.equal(emergency2.tier, 'EMERGENCY');
-
-  // 3. Hysteresis: FULL stays FULL at 60%, drops to BALANCED at 54%
-  const fullHold = evaluateConcurrencyPolicy({
-    codexState: makeState([makeAccount('c1', 60, 80)]),
-    antigravityState: makeState([makeAccount('g1', 70, 80)]),
-    prevState: { tier: 'FULL', baseTier: 'FULL', changedAt: BASE_NOW - 20 * MINUTE },
-    now: BASE_NOW,
-  });
-  assert.equal(fullHold.tier, 'FULL');
-
-  const fullDrop = evaluateConcurrencyPolicy({
-    codexState: makeState([makeAccount('c1', 54, 80)]),
-    antigravityState: makeState([makeAccount('g1', 70, 80)]),
-    prevState: { tier: 'FULL', baseTier: 'FULL', changedAt: BASE_NOW - 20 * MINUTE },
-    now: BASE_NOW,
-  });
-  assert.equal(fullDrop.tier, 'BALANCED');
-
-  // 4. Hysteresis: CONSERVATIVE needs >=32% AND >=10m dwell to relax to BALANCED
-  const consHoldPct = evaluateConcurrencyPolicy({
-    codexState: makeState([makeAccount('c1', 30, 50)]),
-    antigravityState: makeState([makeAccount('g1', 80, 80)]),
-    prevState: { tier: 'CONSERVATIVE', baseTier: 'CONSERVATIVE', changedAt: BASE_NOW - 30 * MINUTE },
-    now: BASE_NOW,
-  });
-  assert.equal(consHoldPct.tier, 'CONSERVATIVE');
-
-  const consHoldDwell = evaluateConcurrencyPolicy({
-    codexState: makeState([makeAccount('c1', 40, 50)]),
-    antigravityState: makeState([makeAccount('g1', 80, 80)]),
-    prevState: { tier: 'CONSERVATIVE', baseTier: 'CONSERVATIVE', changedAt: BASE_NOW - 5 * MINUTE },
-    now: BASE_NOW,
-  });
-  assert.equal(consHoldDwell.tier, 'CONSERVATIVE');
-
-  const consRelax = evaluateConcurrencyPolicy({
-    codexState: makeState([makeAccount('c1', 40, 50)]),
-    antigravityState: makeState([makeAccount('g1', 80, 80)]),
-    prevState: { tier: 'CONSERVATIVE', baseTier: 'CONSERVATIVE', changedAt: BASE_NOW - 11 * MINUTE },
-    now: BASE_NOW,
-  });
-  assert.equal(consRelax.tier, 'BALANCED');
-
-  // 5. Stale cap: both snapshots >10m old -> capped at CONSERVATIVE, blocks SPRINT
-  const staleRes = evaluateConcurrencyPolicy({
-    codexState: makeState([makeAccount('c1', 95, 95)], { at: BASE_NOW - 15 * MINUTE }),
-    antigravityState: makeState([makeAccount('g1', 95, 95)], { at: BASE_NOW - 15 * MINUTE }),
-    intel: { codex: { level: 'L3', mode: 'sprint', confidence: 95, summary: 'big reset' } },
-    now: BASE_NOW,
-  });
-  assert.equal(staleRes.stale, true);
-  assert.equal(staleRes.tier, 'CONSERVATIVE');
-
-  // 6. Per-platform L3 sprint (Codex only boosts astra, not helium/webNeon)
-  const codexSprint = evaluateConcurrencyPolicy({
-    codexState: makeState([makeAccount('c1', 50, 40)]),
-    antigravityState: makeState([makeAccount('g1', 50, 60)]),
-    intel: { codex: { level: 'L3', mode: 'sprint', confidence: 90, summary: 'reset wave' } },
-    now: BASE_NOW,
-  });
-  assert.equal(codexSprint.tier, 'SPRINT');
-  assert.deepEqual(codexSprint.slots, { astra: 4, helium: 3, webNeon: 1 });
-
-  // 7. L2 soft_sprint hard 30% weekly cushion (25% blocked; 35% allowed +1 on hit platform only)
-  const l2Blocked = evaluateConcurrencyPolicy({
-    codexState: makeState([makeAccount('c1', 80, 25)]),
-    antigravityState: makeState([makeAccount('g1', 80, 80)]),
-    intel: { codex: { level: 'L2', mode: 'soft_sprint', confidence: 70, summary: 'hint' } },
-    now: BASE_NOW,
-  });
-  assert.equal(l2Blocked.tier, 'BALANCED');
-  assert.ok(l2Blocked.reasons.some((r) => r.includes('30%')));
-
-  const l2Allowed = evaluateConcurrencyPolicy({
-    codexState: makeState([makeAccount('c1', 80, 35)]),
-    antigravityState: makeState([makeAccount('g1', 80, 80)]),
-    intel: { codex: { level: 'L2', mode: 'soft_sprint', confidence: 70, summary: 'hint' } },
-    now: BASE_NOW,
-  });
-  assert.equal(l2Allowed.tier, 'SOFT_SPRINT');
-  assert.deepEqual(l2Allowed.slots, { astra: 3, helium: 3, webNeon: 1 });
-
-  // 8. L3 10% weekly cushion + CONSERVATIVE prevents sprint
-  const l3Blocked = evaluateConcurrencyPolicy({
-    codexState: makeState([makeAccount('c1', 90, 9)]),
-    antigravityState: makeState([makeAccount('g1', 90, 90)]),
-    intel: { codex: { level: 'L3', mode: 'sprint', confidence: 90, summary: 'reset' } },
-    now: BASE_NOW,
-  });
-  assert.equal(l3Blocked.tier, 'CONSERVATIVE');
-
-  // 9. L0 cooldown suppresses sprint and writes reason
-  const l0Block = evaluateConcurrencyPolicy({
-    codexState: makeState([makeAccount('c1', 90, 90)]),
-    antigravityState: makeState([makeAccount('g1', 90, 90)]),
-    intel: { codex: { level: 'L0', mode: 'cooldown', confidence: 90, summary: 'last one for a bit' } },
-    now: BASE_NOW,
-  });
-  assert.equal(l0Block.tier, 'FULL');
-  assert.ok(l0Block.reasons.some((r) => r.includes('官方收口')));
-
-  // 10. Manual override TTL auto-expiration & atomic snapshot write to temp dir
-  const tmpDir = mkdtempSync(join(tmpdir(), 'policy-snap-'));
+  const tmpDir = mkdtempSync(join(tmpdir(), 'cockpit-usage-test-'));
   try {
-    const snapPath = join(tmpDir, 'policy-snapshot.json');
-    let at = BASE_NOW;
-    const storage = makeMemoryStorage();
-    const intel = createResetIntel({ storage, now: () => at });
-    const policy = createConcurrencyPolicy({
-      storage,
-      antigravity: { read: async () => makeState([makeAccount('g1', 50, 80)], { at }) },
-      codex: { read: async () => makeState([makeAccount('c1', 50, 80)], { at }) },
-      intel,
-      snapshotPath: snapPath,
-      now: () => at,
-    });
-    await policy.setOverride({ platform: 'codex', mode: 'sprint', ttlHours: 1, note: 'manual test' });
-    assert.equal((await policy.read()).tier, 'SPRINT');
-    assert.equal(existsSync(snapPath), true);
-    const onDisk = JSON.parse(readFileSync(snapPath, 'utf8'));
-    assert.equal(onDisk.tier, 'SPRINT');
-    assert.equal(onDisk.logs, undefined);
+    // 1. Codex SQLite fixture
+    const codexDbPath = join(tmpDir, 'codex_local_access_logs.sqlite');
+    const codexDb = new DatabaseSync(codexDbPath);
+    codexDb.exec(`
+      CREATE TABLE request_usage_v1_buckets (
+        account_id TEXT,
+        timestamp INTEGER,
+        total_tokens INTEGER,
+        cached_tokens INTEGER,
+        request_count INTEGER,
+        failure_count INTEGER
+      );
+    `);
+    const insertCodex = codexDb.prepare(
+      'INSERT INTO request_usage_v1_buckets (account_id, timestamp, total_tokens, cached_tokens, request_count, failure_count) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    insertCodex.run('oauth_acc_1', BASE_NOW - 2 * HOUR, 600_000, 100_000, 10, 1);
+    insertCodex.run('codex_apikey_1', BASE_NOW - HOUR, 150_000, 20_000, 4, 0);
+    insertCodex.run('oauth_acc_2', BASE_NOW - 3 * DAY, 1_000_000, 200_000, 20, 2);
+    insertCodex.run('oauth_old', BASE_NOW - 10 * DAY, 9_000_000, 0, 99, 0); // Outside 7d window
+    codexDb.close();
 
-    at += 61 * MINUTE;
-    await policy.evaluate({ allowDispatch: false });
-    assert.equal((await policy.read()).tier, 'BALANCED');
-    assert.equal((await policy.read()).override, null);
+    // 2. AGY overview JSON + scan-cache-v6 SQLite (12-tuple `t` with dedup + 14-tuple `g` fallback)
+    const agyDir = join(tmpDir, 'antigravity_token_usage');
+    const cliCacheDir = join(agyDir, 'cli_cache');
+    mkdirSync(cliCacheDir, { recursive: true });
+    writeFileSync(join(agyDir, 'account-overview-v1-today.json'), JSON.stringify({
+      day: localDateKey(BASE_NOW),
+      kpi: { exact: { totalTokens: 1_000 } },
+    }));
+    writeFileSync(join(agyDir, 'account-overview-v1-7d.json'), JSON.stringify({
+      kpi: { exact: { totalTokens: 5_000 } },
+    }));
+
+    const scan1 = new DatabaseSync(join(agyDir, 'scan-cache-v6-a.sqlite'));
+    scan1.exec('CREATE TABLE cache (id TEXT PRIMARY KEY, payload TEXT);');
+    const tPayload = {
+      strings: ['gemini-4-neon', 'gemini-helium', 'claude-sonnet'],
+      t: [
+        [BASE_NOW - HOUR, 1, 0, 1, 0, 'sessA', 'msg1', 100, 50, 20, 30, 0],     // 200 neon (today)
+        [BASE_NOW - HOUR, 1, 0, 1, 0, 'sessA', 'msg1', 100, 50, 20, 30, 0],     // dup ignored
+        [BASE_NOW - HOUR, 2, 0, 2, 0, 'sessA', 'msg2', 300, 100, 0, 0, 0],      // 400 helium (today)
+        [BASE_NOW - 2 * DAY, 3, 0, 3, 0, 'sessB', 'msg1', 500, 0, 0, 0, 0],     // 500 other (7d)
+      ],
+    };
+    scan1.prepare('INSERT INTO cache (id, payload) VALUES (?, ?)').run('a', JSON.stringify(tPayload));
+    scan1.close();
+
+    const scan2 = new DatabaseSync(join(cliCacheDir, 'scan-cache-v6-g.sqlite'));
+    scan2.exec('CREATE TABLE cache (id TEXT PRIMARY KEY, payload TEXT);');
+    const gPayload = {
+      strings: ['gemini-4-neon-exp', 'gemini-helium-fast'],
+      g: [
+        [BASE_NOW - 30 * MINUTE, 1, 0, 0, 0, 'sessC', 'msg1', 400, 100, 50, 50, 0, 0, 0], // 600 neon (today)
+        [BASE_NOW - 3 * DAY, 0, 2, 0, 0, 'sessD', 'msg1', 700, 200, 0, 0, 0, 0, 0],       // 900 helium (7d)
+      ],
+    };
+    scan2.prepare('INSERT INTO cache (id, payload) VALUES (?, ?)').run('g', JSON.stringify(gPayload));
+    scan2.close();
+
+    // Old scan file (>7d mtime) must be ignored
+    const oldScanPath = join(agyDir, 'scan-cache-v6-old.sqlite');
+    const oldScan = new DatabaseSync(oldScanPath);
+    oldScan.exec('CREATE TABLE cache (id TEXT PRIMARY KEY, payload TEXT);');
+    oldScan.prepare('INSERT INTO cache (id, payload) VALUES (?, ?)').run('old', JSON.stringify({
+      strings: ['gemini-4-neon'],
+      t: [[BASE_NOW - HOUR, 1, 0, 1, 0, 'oldS', 'oldM', 999_999, 0, 0, 0, 0]],
+    }));
+    oldScan.close();
+    const oldTime = new Date(BASE_NOW - 10 * DAY);
+    utimesSync(oldScanPath, oldTime, oldTime);
+
+    const reader = createLocalUsageReader({ cockpitDir: tmpDir, now: () => BASE_NOW, cacheTtlMs: 60_000 });
+    const usage = await reader.read();
+
+    assert.equal(usage.codex.available, true);
+    assert.equal(usage.codex.source, 'cockpit_codex_logs');
+    assert.equal(usage.codex.todayOauthTokens, 600_000);
+    assert.equal(usage.codex.todayApiKeyTokens, 150_000);
+    assert.equal(usage.codex.todayTotalTokens, 750_000);
+    assert.equal(usage.codex.todayRequests, 14);
+    assert.equal(usage.codex.todayFailures, 1);
+    assert.equal(usage.codex.weekOauthTokens, 1_600_000);
+    assert.equal(usage.codex.weekApiKeyTokens, 150_000);
+    assert.equal(usage.codex.weekTotalTokens, 1_750_000);
+    assert.equal(usage.codex.avgDailyTokens, 250_000);
+
+    // AGY: scan today = 200+400+600 = 1200 (> overviewToday 1000) -> use 1200
+    //      scan 7d = 1200+500+900 = 2600 (< overviewWeek 5000) -> keep overview 5000
+    assert.equal(usage.antigravity.available, true);
+    assert.equal(usage.antigravity.source, 'cockpit_agy_usage');
+    assert.equal(usage.antigravity.todayNeonTokens, 800);
+    assert.equal(usage.antigravity.todayHeliumTokens, 400);
+    assert.equal(usage.antigravity.todayOtherTokens, 0);
+    assert.equal(usage.antigravity.todayTotalTokens, 1_200);
+    assert.equal(usage.antigravity.weekNeonTokens, 800);
+    assert.equal(usage.antigravity.weekHeliumTokens, 1_300);
+    assert.equal(usage.antigravity.weekTotalTokens, 5_000);
+    assert.equal(usage.antigravity.avgDailyTokens, Math.round(5_000 / 7));
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('session-dispatcher enforces 3-line format, cooldown, daily cap, emergency bypass, aux dedup, and temp cleanup', async () => {
+test('reset-intel dedupes codex-reset-cn 【本站注】 and note overlap, caps summary at 160, and keeps L0/L2/L3 + local_jump', async () => {
+  const longBody = '官方刚刚发布了额度恢复说明，请各位开发者留意窗口生效时间与剩余次数，'.repeat(8);
+  const parsed = parseCodexResetRecords([
+    {
+      id: 'dup-1',
+      type: 'note',
+      title: 'Tibo 最新说明',
+      note: 'Tibo 暗示今晚可能再次重置额度',
+      url: 'https://x.com/tibo/status/99',
+      createdAt: new Date(BASE_NOW - HOUR).toISOString(),
+      posts: [
+        { textZh: 'Tibo 暗示今晚可能再次重置额度。【本站注】Tibo 暗示今晚可能再次重置额度' },
+      ],
+    },
+    {
+      id: 'long-1',
+      type: 'note',
+      title: '超长公告',
+      note: '',
+      url: 'https://x.com/tibo/status/100',
+      createdAt: new Date(BASE_NOW - 2 * HOUR).toISOString(),
+      posts: [{ textZh: `${longBody}【本站注】重复尾注内容` }],
+    },
+  ]);
+
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].summary.includes('【本站注】'), false);
+  // Deduped: phrase should appear once, not twice
+  assert.equal(parsed[0].summary.split('Tibo 暗示今晚可能再次重置额度').length - 1, 1);
+  assert.ok(parsed[1].summary.length <= 160);
+  assert.equal(parsed[1].summary.includes('【本站注】'), false);
+
+  // Also test geminireset + si-reset + fallback URL
+  assert.equal(parseGeminiResetEvents({ events: [{ iso: new Date(BASE_NOW - HOUR).toISOString(), kind: 'promise', title: 'Reset soon' }] }).length, 1);
+  assert.equal(parseSiResetSummary({ providers: { codex: { avgIntervalDays: 3.1, lastResetAt: BASE_NOW - HOUR } } }).averages.codex, 3.1);
+  assert.equal(classifyIntelEvent({ source: 'codex-reset-cn', kind: 'note', at: BASE_NOW - HOUR, title: 'last one for a bit' }, { now: BASE_NOW }).level, 'L0');
+
+  let calledFallback = false;
   let at = BASE_NOW;
-  const sentCalls = [];
-  const tempPathsSeen = [];
-  let shouldFailSend = false;
+  const storage = makeMemoryStorage();
+  const intel = createResetIntel({
+    storage,
+    now: () => at,
+    fetchFn: async (url) => {
+      if (url.includes('codex-reset.com.cn')) return { ok: true, json: async () => parsed };
+      if (url.includes('geminireset.net')) throw new Error('primary down');
+      if (url.includes('gemini-resets.com')) {
+        calledFallback = true;
+        return { ok: true, json: async () => ({ events: [{ id: 'g1', iso: new Date(at - HOUR).toISOString(), kind: 'reset', title: 'Wave', quote: 'upcoming wave tonight' }] }) };
+      }
+      return { ok: true, json: async () => ({ providers: {} }) };
+    },
+  });
+  const ref = await intel.refresh();
+  assert.equal(ref.success, true);
+  assert.equal(calledFallback, true);
+  assert.equal('setOverride' in intel, false);
+
+  // Local jump detection triggers L3 100
+  intel.detectLocalPoolJump('codex', [
+    makeAccount('a1', 50, 40, { weeklyResetsAt: at + 40 * HOUR }),
+    makeAccount('a2', 50, 50, { weeklyResetsAt: at + 40 * HOUR }),
+  ], at);
+  at += 5 * MINUTE;
+  const jump = intel.detectLocalPoolJump('codex', [
+    makeAccount('a1', 100, 98, { weeklyResetsAt: at + 168 * HOUR }),
+    makeAccount('a2', 100, 96, { weeklyResetsAt: at + 168 * HOUR }),
+  ], at);
+  assert.equal(jump?.level, 'L3');
+  assert.equal(jump?.confidence, 100);
+});
+
+test('pool-monitor outputs pure objective snapshot without hardcoded slots, backfills nextRecoveryAt, and sends fluctuation alerts', async () => {
+  // Verify pure summary filters out bad/api-key/out-of-pool accounts and backfills nextRecoveryAt in managed mode
+  const codexPool = summarizePlatformPool('codex', makeState([
+    makeAccount('ok1', 0, 80, { planType: 'plus', fiveHourResetsAt: BASE_NOW + 90 * MINUTE }),
+    makeAccount('ok2', 0, 88, { planType: 'plus', fiveHourResetsAt: BASE_NOW + 30 * MINUTE }),
+    makeAccount('out', 100, 100, { inApiPool: false }),
+    makeAccount('api1', 100, 100, { isApiKeyAccount: true }),
+    makeAccount('quar1', 100, 100, { tags: ['隔离3天'] }),
+  ], { cockpitManaged: true, nextRecoveryAt: null, q1: { gptBlocked: false, status: 'healthy', lastCheckedAt: BASE_NOW, routingStatus: { linked: true } } }), BASE_NOW);
+
+  assert.equal(codexPool.managedMode, true);
+  assert.equal(codexPool.usableCount, 2);
+  assert.equal(codexPool.eligibleCount, 3);
+  assert.equal(codexPool.quarantinedCount, 1);
+  assert.equal(codexPool.avgFiveHour, 0);
+  assert.equal(codexPool.avgWeekly, 84);
+  assert.equal(codexPool.nextRecoveryAt, BASE_NOW + 30 * MINUTE);
+  assert.equal(codexPool.q1.status, 'ok');
+  assert.equal(codexPool.q1.linked, true);
+  assert.equal(codexPool.q1.summary, '正常');
+
+  // Verify pure evaluation has zero hardcoded slots / tier / override fields
+  const evalRes = evaluatePoolMonitor({
+    codexState: makeState([makeAccount('c1', 0, 84, { planType: 'plus' })]),
+    antigravityState: makeState([makeAccount('g1', 66, 73, { planType: 'Google AI Pro' })]),
+    intel: { codex: { level: 'L0', mode: 'cooldown', confidence: 90, summary: 'wrap up' } },
+    now: BASE_NOW,
+  });
+  assert.equal('slots' in evalRes, false);
+  assert.equal('tier' in evalRes, false);
+  assert.equal('override' in evalRes, false);
+  assert.equal(evalRes.health, 'degraded');
+  assert.equal(evalRes.healthLabel, '低水位/受限');
+  assert.ok(evalRes.highlights.some((h) => h.includes('Astra')));
+  assert.ok(evalRes.highlights.some((h) => h.includes('Neon')));
+
+  // Verify alert dispatch on transitions + recommendation blackboard & manual override push bypass
+  let at = BASE_NOW;
+  const sends = [];
+  const storage = makeMemoryStorage();
+  let codex5h = 60;
+  let q1Blocked = false;
+
+  const execOrca = async (args) => {
+    if (args[0] === 'orchestration' && args[1] === 'send') {
+      const subject = args[args.indexOf('--subject') + 1];
+      const bodyFile = args[args.indexOf('--body-file') + 1];
+      const body = readFileSync(bodyFile, 'utf8');
+      sends.push({ subject, body });
+      return { delivered: true };
+    }
+    return {};
+  };
+
+  let monitorRef = null;
+  const dispatcher = createSessionDispatcher({
+    storage,
+    execOrca,
+    now: () => at,
+    getConfig: () => monitorRef?.getConfig?.() ?? {},
+  });
+  const intel = createResetIntel({ storage, now: () => at });
+  monitorRef = createPoolMonitor({
+    storage,
+    antigravity: { read: async () => makeState([makeAccount('g1', 70, 80, { planType: 'Google AI Pro' })], { at }) },
+    codex: { read: async () => makeState([makeAccount('c1', codex5h, 84, { planType: 'plus' })], { at, q1: { gptBlocked: q1Blocked, status: q1Blocked ? 'blocked' : 'healthy', lastCheckedAt: at } }) },
+    intel,
+    dispatcher,
+    snapshotPath: null,
+    now: () => at,
+  });
+
+  await monitorRef.setConfig({ mainBotName: 'leader', mainChatId: 'chat-main', pushEnabled: false });
+  // First evaluate captures baseline (no alert spam)
+  await monitorRef.evaluate({ allowDispatch: true });
+  assert.equal(sends.length, 0);
+
+  // Manual recommendation override MUST bypass pushEnabled: false and push immediately!
+  const manualRes = await monitorRef.setRecommendation({
+    astra: 2,
+    helium: 4,
+    neon: 1,
+    webNeon: 2,
+    reason: '主人手动提速',
+    source: 'manual',
+    updatedBy: '主人',
+  });
+  assert.equal(manualRes.success, true);
+  assert.equal(manualRes.pushedToMain, true);
+  assert.equal(manualRes.pushError, null);
+  assert.equal(manualRes.recommendation.scopeNote, RECOMMENDATION_SCOPE_NOTE);
+  assert.equal(manualRes.snapshot.recommendationHistory.length, 1);
+  assert.equal(manualRes.snapshot.recommendationHistory[0].source, 'manual');
+  assert.equal(manualRes.snapshot.recommendationHistory[0].pushedToMain, true);
+  assert.equal(sends.length, 1);
+  assert.match(sends[0].subject, /\[号池推荐手动覆盖\] Astra 2 \/ Helium 4 \/ Neon 1 \/ Web 2/);
+  assert.match(sends[0].body, /Astra —→2 · Helium —→4 · Neon —→1 · Web —→2/);
+  assert.match(sends[0].body, /囊括 Bot 与 worker/);
+
+  // Validation rejects out-of-range / float / empty payloads
+  assert.equal((await monitorRef.setRecommendation({ astra: 21, reason: 'bad' })).success, false);
+  assert.equal((await monitorRef.setRecommendation({ helium: 1.5, reason: 'bad' })).success, false);
+  assert.equal((await monitorRef.setRecommendation({ reason: 'empty' })).success, false);
+
+  // Clear all 4 via null is accepted and logged
+  const clearRes = await monitorRef.setRecommendation({ astra: null, helium: null, neon: null, webNeon: null, reason: '清空软推荐', source: 'main_session' });
+  assert.equal(clearRes.success, true);
+  assert.equal(clearRes.pushedToMain, false);
+  assert.equal(clearRes.snapshot.recommendationHistory.length, 2);
+  assert.equal(clearRes.snapshot.recommendation.astra, null);
+
+  // Unbound main bot still persists recommendation & history with pushedToMain: false
+  await monitorRef.setConfig({ mainBotName: '', pushEnabled: true });
+  const unboundRes = await monitorRef.setRecommendation({ astra: 1, helium: 2, neon: 0, webNeon: 1, reason: '未绑定测试', source: 'manual' });
+  assert.equal(unboundRes.success, true);
+  assert.equal(unboundRes.pushedToMain, false);
+  assert.ok(unboundRes.pushError);
+  assert.equal(unboundRes.snapshot.recommendationHistory.length, 3);
+
+  // Re-bind and enable push -> fluctuation events fire! (allow up to 5 pushes/day for all 4 transitions)
+  await monitorRef.setConfig({ mainBotName: 'leader', mainChatId: 'chat-main', pushEnabled: true, maxDailyPushes: 5 });
+  at += 5 * MINUTE;
+  codex5h = 0;
+  q1Blocked = true;
+  await monitorRef.evaluate({ allowDispatch: true });
+  assert.ok(sends.some((s) => s.subject.includes('Codex 5h 均余降至 0%')));
+  assert.ok(sends.some((s) => s.subject.includes('q1 降智已熔断')));
+
+  at += 10 * MINUTE;
+  codex5h = 50;
+  q1Blocked = false;
+  await monitorRef.evaluate({ allowDispatch: true });
+  assert.ok(sends.some((s) => s.subject.includes('Codex 5h 均余恢复至 50%')));
+  assert.ok(sends.some((s) => s.subject.includes('q1 恢复正常')));
+});
+
+test('session-dispatcher sorts chats (Home first, then lastActivityAt desc), sorts bots by latest activity, caches 60s, and enforces alert cooldown/cap', async () => {
+  let at = BASE_NOW;
+  let botListCalls = 0;
+  const tempPaths = [];
+  let shouldFail = false;
 
   const execOrca = async (args) => {
     if (args[0] === 'bot' && args[1] === 'list') {
+      botListCalls += 1;
       return {
         bots: [
-          { id: 'b1', name: 'main-bot', agent: 'antigravity', paused: false },
-          { id: 'b2', name: 'aux-bot', agent: 'codex', paused: false },
-          { id: 'b3', name: 'broken-bot', agent: 'codex', paused: false },
+          { id: 'b-old', name: 'quiet-bot', agent: 'codex', paused: false },
+          { id: 'b-new', name: 'busy-bot', agent: 'antigravity', paused: false },
         ],
       };
     }
     if (args[0] === 'bot' && args[1] === 'chats') {
       const bot = args[3];
-      if (bot === 'broken-bot') throw new Error('chat read failed');
+      if (bot === 'quiet-bot') {
+        return { chats: [{ id: 'q-home', title: 'Home', home: true, lastActivityAt: at - 5 * HOUR, closed: false }] };
+      }
       return {
         chats: [
-          { id: `${bot}-home`, title: 'Home', home: true, lastActivityAt: at, closed: false },
-          { id: `${bot}-closed`, title: 'Old', home: false, lastActivityAt: at - HOUR, closed: true },
+          { id: 'b-older', title: 'Older', home: false, lastActivityAt: at - 2 * HOUR, closed: false },
+          { id: 'b-home', title: 'Home', home: true, lastActivityAt: at - 3 * HOUR, closed: false },
+          { id: 'b-newest', title: 'Newest', home: false, lastActivityAt: at - 1 * MINUTE, closed: false },
+          { id: 'b-closed', title: 'Closed', home: false, lastActivityAt: at, closed: true },
         ],
       };
     }
     if (args[0] === 'orchestration' && args[1] === 'send') {
-      const bodyIdx = args.indexOf('--body-file');
-      const bodyFile = args[bodyIdx + 1];
-      tempPathsSeen.push(bodyFile);
-      const body = readFileSync(bodyFile, 'utf8');
-      if (shouldFailSend) throw new Error('send failed');
-      sentCalls.push({ args, body });
+      const bodyFile = args[args.indexOf('--body-file') + 1];
+      tempPaths.push(bodyFile);
+      if (shouldFail) throw new Error('send failed');
       return { delivered: true };
     }
-    throw new Error(`unexpected args: ${args.join(' ')}`);
-  };
-
-  let cfg = {
-    pushEnabled: false,
-    mainBotName: 'main-bot',
-    mainChatId: 'main-bot-home',
-    auxAutoWake: true,
-    auxBotName: 'aux-bot',
-    auxChatId: '',
-    auxDailySweepCount: 1,
-    pushCooldownMinutes: 45,
-    maxDailyPushes: 3,
+    throw new Error(`unexpected ${args.join(' ')}`);
   };
 
   const dispatcher = createSessionDispatcher({
     storage: makeMemoryStorage(),
     execOrca,
     now: () => at,
-    getConfig: () => cfg,
+    getConfig: () => ({
+      pushEnabled: true,
+      mainBotName: 'busy-bot',
+      mainChatId: 'b-home',
+      pushCooldownMinutes: 45,
+      maxDailyPushes: 2,
+    }),
   });
 
-  // 1. listOrcaBotsAndChats filters closed chats and survives single-bot failure
-  const listed = await dispatcher.listOrcaBotsAndChats();
-  assert.equal(listed.ok, true);
-  assert.equal(listed.bots.length, 3);
-  assert.equal(listed.bots[0].chats.length, 1);
-  assert.equal(listed.bots[2].chats.length, 0);
+  const list1 = await dispatcher.listOrcaBotsAndChats();
+  assert.equal(botListCalls, 1);
+  assert.equal(list1.bots[0].name, 'busy-bot');
+  assert.equal(list1.bots[1].name, 'quiet-bot');
+  assert.deepEqual(list1.bots[0].chats.map((c) => c.id), ['b-home', 'b-newest', 'b-older']);
 
-  // 2. Non-substantial transition check & exact 3-line format
-  assert.equal(isSubstantialTransition('FULL', 'BALANCED'), false);
-  assert.equal(isSubstantialTransition('BALANCED', 'FULL'), false);
-  assert.equal(isSubstantialTransition('BALANCED', 'SPRINT'), true);
-  assert.equal(isSubstantialTransition('BALANCED', 'CONSERVATIVE'), true);
-  assert.equal(isSubstantialTransition('CONSERVATIVE', 'EMERGENCY'), true);
+  // Cached within 60s
+  at += 30_000;
+  await dispatcher.listOrcaBotsAndChats();
+  assert.equal(botListCalls, 1);
 
-  const sampleBody = formatMainPushBody({
-    prevTier: 'BALANCED',
-    tier: 'SPRINT',
-    slots: { astra: 4, helium: 5, webNeon: 2 },
-    reason: 'Codex 命中 L3 重置预告（90分）',
+  // force bypasses cache
+  await dispatcher.listOrcaBotsAndChats({ force: true });
+  assert.equal(botListCalls, 2);
+
+  // 3-line format helpers
+  const alertBody = formatAlertPushBody({ headline: 'Codex 5h 均余降至 0% · q1 正常', factsLine: 'Codex 剩 18.8亿 Astra（5h 0亿）' });
+  assert.equal(alertBody.split('\n').length, 3);
+  assert.match(alertBody, /rotator_monitor/);
+
+  const overrideBody = formatManualOverridePushBody({
+    prev: { astra: 1, helium: 2, neon: 1, webNeon: 0 },
+    next: { astra: 2, helium: 4, neon: 1, webNeon: 1 },
+    reason: '加速',
+    updatedBy: '主人',
   });
-  assert.equal(sampleBody.split('\n').length, 3);
-  assert.match(sampleBody, /^\[号池策略\] BALANCED→SPRINT｜建议并发 Astra 4 \/ Helium 5 \/ Web 2$/m);
+  assert.equal(overrideBody.split('\n').length, 4);
 
-  // 3. pushEnabled: false blocks auto push
-  const blockedDisabled = await dispatcher.pushToMainSession({
-    prevTier: 'BALANCED',
-    tier: 'SPRINT',
-    slots: DEFAULT_BASE_SLOTS.SPRINT,
-    reason: 'test',
-  });
-  assert.equal(blockedDisabled.skipped, 'push_disabled');
-
-  // Enable push
-  cfg = { ...cfg, pushEnabled: true };
-
-  // Non-substantial transition skipped
-  const nonSub = await dispatcher.pushToMainSession({
-    prevTier: 'FULL',
-    tier: 'BALANCED',
-    slots: DEFAULT_BASE_SLOTS.BALANCED,
-    reason: 'normal',
-  });
-  assert.equal(nonSub.skipped, 'non_substantial_transition');
-
-  // Push #1 succeeds
-  const p1 = await dispatcher.pushToMainSession({
-    prevTier: 'BALANCED',
-    tier: 'SPRINT',
-    slots: DEFAULT_BASE_SLOTS.SPRINT,
-    reason: 'L3',
-  });
-  assert.equal(p1.sent, true);
-  assert.equal(p1.body.split('\n').length, 3);
-
-  // Cooldown blocks same target tier within 45m
+  // Alert cooldown + daily cap + critical bypass once
+  assert.equal((await dispatcher.pushAlertToMainSession({ eventKey: 'e1', severity: 'info', headline: 'h1', factsLine: 'f1' })).sent, true);
   at += 10 * MINUTE;
-  const pCool = await dispatcher.pushToMainSession({
-    prevTier: 'BALANCED',
-    tier: 'SPRINT',
-    slots: DEFAULT_BASE_SLOTS.SPRINT,
-    reason: 'L3 again',
-  });
-  assert.equal(pCool.skipped, 'cooldown');
-
-  // Push #2 & #3 hit daily cap of 3
+  assert.equal((await dispatcher.pushAlertToMainSession({ eventKey: 'e1', severity: 'info', headline: 'h1b', factsLine: 'f1' })).skipped, 'cooldown');
+  assert.equal((await dispatcher.pushAlertToMainSession({ eventKey: 'e2', severity: 'info', headline: 'h2', factsLine: 'f2' })).sent, true);
   at += 10 * MINUTE;
-  assert.equal((await dispatcher.pushToMainSession({ prevTier: 'SPRINT', tier: 'CONSERVATIVE', slots: DEFAULT_BASE_SLOTS.CONSERVATIVE, reason: 'low' })).sent, true);
-  at += 10 * MINUTE;
-  assert.equal((await dispatcher.pushToMainSession({ prevTier: 'CONSERVATIVE', tier: 'BALANCED', slots: DEFAULT_BASE_SLOTS.BALANCED, reason: 'ok' })).sent, true);
+  assert.equal((await dispatcher.pushAlertToMainSession({ eventKey: 'e3', severity: 'info', headline: 'h3', factsLine: 'f3' })).skipped, 'daily_cap');
+  assert.equal((await dispatcher.pushAlertToMainSession({ eventKey: 'codex_exhausted', severity: 'critical', headline: 'crit', factsLine: 'fc' })).sent, true);
   at += 50 * MINUTE;
-  assert.equal((await dispatcher.pushToMainSession({ prevTier: 'BALANCED', tier: 'SPRINT', slots: DEFAULT_BASE_SLOTS.SPRINT, reason: 'capped' })).skipped, 'daily_cap');
+  assert.equal((await dispatcher.pushAlertToMainSession({ eventKey: 'codex_exhausted', severity: 'critical', headline: 'crit2', factsLine: 'fc' })).skipped, 'daily_cap');
 
-  // First EMERGENCY bypasses daily cap once; second EMERGENCY blocked
-  assert.equal((await dispatcher.pushToMainSession({ prevTier: 'BALANCED', tier: 'EMERGENCY', slots: DEFAULT_BASE_SLOTS.EMERGENCY, reason: 'empty' })).sent, true);
-  at += 50 * MINUTE;
-  assert.equal((await dispatcher.pushToMainSession({ prevTier: 'BALANCED', tier: 'EMERGENCY', slots: DEFAULT_BASE_SLOTS.EMERGENCY, reason: 'empty2' })).skipped, 'daily_cap');
+  // Manual override still bypasses daily cap!
+  assert.equal((await dispatcher.pushManualOverrideToMainSession({ prev: {}, next: { astra: 3 }, reason: 'force', updatedBy: '主人' })).sent, true);
 
-  // 4. Aux wake dedup by eventId & prompt constraints
-  const aux1 = await dispatcher.wakeAuxSession({
-    events: [{ eventId: 'ev-1', provider: 'codex', kind: 'note', title: 'Maybe reset?', summary: 'Check post', url: 'https://x.com/1' }],
-    reason: '复核线索',
-    controlPort: 18472,
-  });
-  assert.equal(aux1.sent, true);
-  assert.match(sentCalls.at(-1).body, /127\.0\.0\.1:18472\/intel/);
-  assert.match(sentCalls.at(-1).body, /严禁改代码/);
-  assert.equal(sentCalls.at(-1).args.includes('new'), true);
-
-  const auxDup = await dispatcher.wakeAuxSession({
-    events: [{ eventId: 'ev-1', provider: 'codex', kind: 'note', title: 'Maybe reset?' }],
-    reason: '复核线索',
-    controlPort: 18472,
-  });
-  assert.equal(auxDup.skipped, 'already_dispatched');
-
-  // 5. Temp file cleanup even on failure
-  shouldFailSend = true;
-  const failed = await dispatcher.pushToMainSession({
-    prevTier: 'BALANCED',
-    tier: 'SPRINT',
-    slots: DEFAULT_BASE_SLOTS.SPRINT,
-    reason: 'manual fail',
-    manual: true,
-  });
-  assert.equal(failed.sent, false);
-  for (const path of tempPathsSeen) {
-    assert.equal(existsSync(path), false, `temp file leaked: ${path}`);
-  }
+  // Temp files cleaned up even when execOrca fails
+  shouldFail = true;
+  assert.equal((await dispatcher.pushManualOverrideToMainSession({ prev: {}, next: { astra: 1 }, reason: 'fail' })).sent, false);
+  for (const p of tempPaths) assert.equal(existsSync(p), false);
 });
 
-test('control-server HTTP routes and MCP rotator_policy / rotator_intel_report work end-to-end', async (t) => {
+test('control-server exposes /monitor, /policy, /recommendation and MCP rotator_monitor / rotator_policy / rotator_set_recommendation / rotator_intel_report', async (t) => {
   const storage = makeMemoryStorage();
+  const sends = [];
+  const dispatcher = createSessionDispatcher({
+    storage,
+    now: () => BASE_NOW,
+    getConfig: () => ({ mainBotName: 'leader', mainChatId: 'chat-1', pushEnabled: false }),
+    execOrca: async (args) => {
+      if (args[0] === 'orchestration' && args[1] === 'send') {
+        sends.push(args[args.indexOf('--subject') + 1]);
+        return { delivered: true };
+      }
+      return {};
+    },
+  });
   const intel = createResetIntel({
     storage,
     now: () => BASE_NOW,
@@ -659,11 +626,12 @@ test('control-server HTTP routes and MCP rotator_policy / rotator_intel_report w
       return { ok: true, json: async () => ({ providers: {} }) };
     },
   });
-  const policyEngine = createConcurrencyPolicy({
+  const policyEngine = createPoolMonitor({
     storage,
-    antigravity: { read: async () => makeState([makeAccount('g1', 55, 80)]) },
-    codex: { read: async () => makeState([makeAccount('c1', 55, 80)]) },
+    antigravity: { read: async () => makeState([makeAccount('g1', 66, 73, { planType: 'Google AI Pro' })]) },
+    codex: { read: async () => makeState([makeAccount('c1', 55, 80, { planType: 'plus' })]) },
     intel,
+    dispatcher,
     snapshotPath: null,
     now: () => BASE_NOW,
   });
@@ -675,54 +643,21 @@ test('control-server HTTP routes and MCP rotator_policy / rotator_intel_report w
   t.after(() => srv.stop());
   const base = `http://127.0.0.1:${started.port}`;
 
-  // Origin guard applies to /policy too
-  assert.equal((await fetch(`${base}/policy`, { headers: { Origin: 'https://evil.example' } })).status, 403);
+  // Origin guard applies to /monitor, /policy, /recommendation
+  assert.equal((await fetch(`${base}/monitor`, { headers: { Origin: 'https://evil.example' } })).status, 403);
+  assert.equal((await fetch(`${base}/recommendation`, { method: 'POST', headers: { Origin: 'https://evil.example' }, body: '{}' })).status, 403);
 
-  // GET /policy returns compact object (no logs, no full events)
+  // GET /monitor and GET /policy return identical compact objective JSON (no logs/tier/slots)
+  const m1 = await (await fetch(`${base}/monitor`)).json();
   const p1 = await (await fetch(`${base}/policy`)).json();
-  assert.equal(p1.tier, 'BALANCED');
-  assert.equal(p1.logs, undefined);
-  assert.equal(p1.events, undefined);
-  assert.equal((await fetch(`${base}/policy?platform=bad`)).status, 400);
+  assert.deepEqual(m1, p1);
+  assert.equal(m1.health, 'healthy');
+  assert.equal(m1.logs, undefined);
+  assert.equal(m1.slots, undefined);
+  assert.equal(m1.recommendation.source, 'unset');
+  assert.equal((await fetch(`${base}/monitor?platform=bad`)).status, 400);
 
-  // POST /intel/refresh pulls 3 sources
-  const refRes = await (await fetch(`${base}/intel/refresh`, { method: 'POST' })).json();
-  assert.equal(refRes.success, true);
-
-  // POST /intel reports L3 and immediately recomputes policy -> SPRINT (codex astra boosted)
-  const postIntel = await (await fetch(`${base}/intel`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      provider: 'codex',
-      level: 'L3',
-      confidence: 92,
-      mode: 'sprint',
-      summary: '官方确认本轮重置窗口开启',
-      eventId: 'codex-reset-cn:1',
-    }),
-  })).json();
-  assert.equal(postIntel.success, true);
-  assert.equal(postIntel.policy.tier, 'SPRINT');
-  assert.equal(postIntel.policy.slots.astra, 4);
-  assert.equal(postIntel.policy.slots.helium, 3);
-
-  // POST /policy/override sets cooldown then clears with auto
-  const ovRes = await (await fetch(`${base}/policy/override`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ platform: 'codex', mode: 'cooldown', ttlHours: 2, note: 'manual pause' }),
-  })).json();
-  assert.equal(ovRes.success, true);
-  assert.equal(ovRes.policy.tier, 'BALANCED');
-
-  await fetch(`${base}/policy/override`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ platform: 'all', mode: 'auto' }),
-  });
-
-  // MCP tools/list exposes all 4 tools when policyEngine wired
+  // MCP tools/list exposes all 6 tools
   const tools = await (await fetch(`${base}/mcp`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -730,49 +665,89 @@ test('control-server HTTP routes and MCP rotator_policy / rotator_intel_report w
   })).json();
   assert.deepEqual(
     tools.result.tools.map((x) => x.name),
-    ['rotator_status', 'rotator_recover', 'rotator_policy', 'rotator_intel_report'],
+    ['rotator_status', 'rotator_recover', 'rotator_monitor', 'rotator_policy', 'rotator_set_recommendation', 'rotator_intel_report'],
   );
 
-  // MCP rotator_policy (filtered platform)
-  const mcpPolicy = await (await fetch(`${base}/mcp`, {
+  // MCP rotator_set_recommendation writes blackboard & history (no push for main_session)
+  const setRecMcp = await (await fetch(`${base}/mcp`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/call',
-      params: { name: 'rotator_policy', arguments: { platform: 'codex' } },
+      params: {
+        name: 'rotator_set_recommendation',
+        arguments: { astra: 2, helium: 3, neon: 1, webNeon: 1, reason: '双池均衡', updatedBy: '带头大哥 neon' },
+      },
     }),
   })).json();
-  const compact = JSON.parse(mcpPolicy.result.content[0].text);
-  assert.ok(compact.platforms.codex);
-  assert.equal(compact.platforms.antigravity, undefined);
+  const setRecParsed = JSON.parse(setRecMcp.result.content[0].text);
+  assert.equal(setRecParsed.success, true);
+  assert.equal(setRecParsed.pushedToMain, false);
+  assert.equal(setRecParsed.recommendation.astra, 2);
+  assert.equal(sends.length, 0);
 
-  // MCP rotator_intel_report
-  const mcpReport = await (await fetch(`${base}/mcp`, {
+  // POST /recommendation with source: 'manual' pushes directly despite pushEnabled: false
+  const postRec = await (await fetch(`${base}/recommendation`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ astra: 3, helium: 5, neon: 2, webNeon: 2, reason: '冲刺阶段', source: 'manual', updatedBy: '主人' }),
+  })).json();
+  assert.equal(postRec.success, true);
+  assert.equal(postRec.pushedToMain, true);
+  assert.equal(sends.length, 1);
+
+  // Add 5 more updates to verify compact MCP rotator_monitor caps recommendationHistory at 5
+  for (let i = 0; i < 5; i++) {
+    await fetch(`${base}/recommendation`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ astra: i, reason: `step ${i}` }),
+    });
+  }
+  const mcpMonitor = await (await fetch(`${base}/mcp`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       jsonrpc: '2.0',
       id: 3,
       method: 'tools/call',
+      params: { name: 'rotator_monitor', arguments: { platform: 'codex' } },
+    }),
+  })).json();
+  const compact = JSON.parse(mcpMonitor.result.content[0].text);
+  assert.ok(compact.platforms.codex);
+  assert.equal(compact.platforms.antigravity, undefined);
+  assert.equal(compact.recommendationHistory.length, 5);
+  assert.equal(compact.recommendation.astra, 4);
+
+  // MCP rotator_intel_report updates monitor health
+  const mcpReport = await (await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
       params: {
         name: 'rotator_intel_report',
-        arguments: { provider: 'codex', level: 'L0', confidence: 95, mode: 'cooldown', summary: 'Official wrap-up' },
+        arguments: { provider: 'codex', level: 'L3', confidence: 95, mode: 'sprint', summary: 'Official reset wave' },
       },
     }),
   })).json();
   const reportParsed = JSON.parse(mcpReport.result.content[0].text);
   assert.equal(reportParsed.success, true);
-  assert.equal(reportParsed.policy.tier, 'BALANCED');
+  assert.equal(reportParsed.policy.health, 'attention');
 });
 
-test('worker wires all 9 frozen policy.* IPC handlers with isolated DI and cleans up timers on dispose', async () => {
+test('worker wires all monitor IPC handlers with isolated cockpitUsageDir DI and cleans up timers', async () => {
   const storage = makeMemoryStorage();
   const handlers = new Map();
   const scheduled = [];
   const cancelled = [];
   let nextTimerId = 1;
+  let botListCalls = 0;
 
   const orca = {
     storage,
@@ -794,10 +769,16 @@ test('worker wires all 9 frozen policy.* IPC handlers with isolated DI and clean
     enablePolicyEngine: true,
     enableControlServer: false,
     policySnapshotPath: null,
+    cockpitUsageDir: null,
     policyFetch: async () => ({ ok: true, json: async () => [] }),
     policyExecOrca: async (args) => {
-      if (args[0] === 'bot' && args[1] === 'list') return { bots: [{ id: '1', name: 'commander', agent: 'antigravity', paused: false }] };
-      if (args[0] === 'bot' && args[1] === 'chats') return { chats: [{ id: 'chat-1', title: 'Home', home: true, lastActivityAt: BASE_NOW }] };
+      if (args[0] === 'bot' && args[1] === 'list') {
+        botListCalls += 1;
+        return { bots: [{ id: '1', name: 'commander', agent: 'antigravity', paused: false }] };
+      }
+      if (args[0] === 'bot' && args[1] === 'chats') {
+        return { chats: [{ id: 'chat-1', title: 'Home', home: true, lastActivityAt: BASE_NOW }] };
+      }
       return { delivered: true };
     },
     now: () => BASE_NOW,
@@ -807,12 +788,12 @@ test('worker wires all 9 frozen policy.* IPC handlers with isolated DI and clean
     cancelOnce: () => {},
   });
 
-  // Verify all 9 frozen IPC handlers exist
   for (const name of [
     'policy.read',
+    'policy.refreshAll',
     'policy.refreshIntel',
     'policy.setConfig',
-    'policy.setOverride',
+    'policy.setRecommendation',
     'policy.reportIntel',
     'policy.listOrcaSessions',
     'policy.wakeAuxNow',
@@ -821,33 +802,41 @@ test('worker wires all 9 frozen policy.* IPC handlers with isolated DI and clean
   ]) {
     assert.ok(handlers.has(name), `missing handler ${name}`);
   }
+  assert.equal(handlers.has('policy.setOverride'), false);
 
   const snap = await handlers.get('policy.read')();
   for (const field of [
-    'tier', 'tierLabel', 'prevTier', 'changedAt', 'updatedAt', 'nextCheckAt',
-    'stale', 'slots', 'reasons', 'platforms', 'override', 'intel',
+    'updatedAt', 'nextCheckAt', 'stale', 'health', 'healthLabel', 'highlights',
+    'platforms', 'recommendation', 'recommendationHistory', 'intel',
     'config', 'dispatchStats', 'logs', 'controlPort',
   ]) {
-    assert.ok(Object.hasOwn(snap, field), `missing PolicyPanelSnapshot field: ${field}`);
+    assert.ok(Object.hasOwn(snap, field), `missing MonitorSnapshot field: ${field}`);
   }
+  assert.equal('slots' in snap, false);
+  assert.equal('tier' in snap, false);
 
-  const cfgRes = await handlers.get('policy.setConfig')({ mainBotName: 'commander', auxBotName: 'commander', pollMinutes: 20 });
+  const cfgRes = await handlers.get('policy.setConfig')({ mainBotName: 'commander', auxBotName: 'commander', intelPollMinutes: 20 });
   assert.equal(cfgRes.success, true);
-  assert.equal(cfgRes.snapshot.config.pollMinutes, 20);
+  assert.equal(cfgRes.snapshot.config.intelPollMinutes, 20);
 
-  const listRes = await handlers.get('policy.listOrcaSessions')();
-  assert.equal(listRes.ok, true);
-  assert.equal(listRes.bots[0].name, 'commander');
+  // listOrcaSessions caches and refreshes on { refresh: true }
+  await handlers.get('policy.listOrcaSessions')();
+  await handlers.get('policy.listOrcaSessions')();
+  assert.equal(botListCalls, 1);
+  await handlers.get('policy.listOrcaSessions')({ refresh: true });
+  assert.equal(botListCalls, 2);
 
+  assert.equal((await handlers.get('policy.refreshAll')()).success, true);
   assert.equal((await handlers.get('policy.refreshIntel')()).success, true);
-  assert.equal((await handlers.get('policy.setOverride')({ platform: 'all', mode: 'cooldown', ttlHours: 1 })).success, true);
+  const recRes = await handlers.get('policy.setRecommendation')({ astra: 2, helium: 4, neon: 1, webNeon: 1, source: 'manual', reason: 'test' });
+  assert.equal(recRes.success, true);
+  assert.equal(recRes.pushedToMain, true);
   assert.equal((await handlers.get('policy.reportIntel')({ provider: 'codex', level: 'L0', summary: 'test' })).success, true);
   assert.equal((await handlers.get('policy.testMainPush')()).success, true);
   assert.equal((await handlers.get('policy.wakeAuxNow')()).success, true);
   assert.equal((await handlers.get('policy.clearLogs')()).snapshot.logs.length, 0);
 
   worker.dispose();
-  // Every scheduled interval timer must be cancelled on dispose
   for (const t of scheduled) {
     assert.ok(cancelled.includes(t.id), `timer ${t.id} (${t.ms}ms) not cancelled on dispose`);
   }

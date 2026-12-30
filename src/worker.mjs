@@ -1,3 +1,5 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { createCockpitCli, resolveCockpitCliPath } from './clients/cockpit-cli.mjs';
 import { createCockpitCodexSource, createCockpitSource } from './clients/cockpit-client.mjs';
 import {
@@ -14,13 +16,16 @@ import { createAutoContinueRunner, isRateLimitPausedTurn } from './core/auto-con
 import { POLL_SECONDS } from './core/config.mjs';
 import {
   createConcurrencyPolicy,
-  DEFAULT_BASE_SLOTS,
+  createPoolMonitor,
   DEFAULT_POLICY_CONFIG,
   DEFAULT_POLICY_SNAPSHOT_PATH,
+  DEFAULT_RECOMMENDATION,
   evaluateConcurrencyPolicy,
+  evaluatePoolMonitor,
+  HEALTH_LABELS,
+  RECOMMENDATION_SCOPE_NOTE,
   sanitizePolicyConfig,
   summarizePlatformPool,
-  TIER_LABELS,
 } from './core/concurrency-policy.mjs';
 import { createControlServer, DEFAULT_CONTROL_PORT } from './core/control-server.mjs';
 import {
@@ -34,9 +39,19 @@ import {
 import {
   createSessionDispatcher,
   DEFAULT_DISPATCH_CONFIG,
-  formatMainPushBody,
-  isSubstantialTransition,
+  formatAlertPushBody,
+  formatManualOverridePushBody,
 } from './core/session-dispatcher.mjs';
+import {
+  computeEstimatedDaysLeft,
+  createLocalUsageReader,
+  DEFAULT_QUOTA_CALIBRATION,
+  estimatePoolCapacity,
+  readLocalTokenUsage,
+  resolveAgyPlanSpec,
+  resolveCodexPlanSpec,
+  sanitizeQuotaCalibration,
+} from './core/usage-estimator.mjs';
 import { parseAccountResult } from './providers/antigravity/accounts.mjs';
 import { createAntigravityController } from './providers/antigravity/controller.mjs';
 import { defaultAgySettingsPath, readProviderState, writeProviderMode } from './providers/antigravity/fallback.mjs';
@@ -110,6 +125,7 @@ export {
   classifyPelicanItem,
   codexAuthPaths,
   compileModelPattern,
+  computeEstimatedDaysLeft,
   consumeCodexResetCredit,
   createAutoContinueRunner,
   createCockpitCli,
@@ -119,12 +135,13 @@ export {
   createConcurrencyPolicy,
   createControlServer,
   createDeepSeekController,
+  createLocalUsageReader,
+  createPoolMonitor,
   createQ1Monitor,
   createQ1Proxy,
   createResetIntel,
   createSessionDispatcher,
   decryptCockpitAccountFile,
-  DEFAULT_BASE_SLOTS,
   DEFAULT_CONTROL_PORT,
   DEFAULT_DISPATCH_CONFIG,
   DEFAULT_IQ_CONFIG,
@@ -133,6 +150,8 @@ export {
   DEFAULT_Q1_CONFIG,
   DEFAULT_Q1_PROXY_PORT,
   DEFAULT_Q1_UPSTREAM_URL,
+  DEFAULT_QUOTA_CALIBRATION,
+  DEFAULT_RECOMMENDATION,
   defaultAgySettingsPath,
   defaultCockpitAccountGroupsPath,
   defaultCockpitLocalAccessPath,
@@ -142,17 +161,20 @@ export {
   deleteDshModel,
   detectCockpitManagedMode,
   ensureCockpitSilentGroup,
+  estimatePoolCapacity,
   evaluateConcurrencyPolicy,
+  evaluatePoolMonitor,
   evaluateQ1Round,
   executeAntigravityCockpitSync,
   executeCodexCockpitSync,
   executeDshSync,
   findExpiringResetCreditCandidate,
-  formatMainPushBody,
+  formatAlertPushBody,
+  formatManualOverridePushBody,
+  HEALTH_LABELS,
   INTEL_SOURCES,
   isCodexApiKeyAccount,
   isRateLimitPausedTurn,
-  isSubstantialTransition,
   matchesBlockedModel,
   mergeCordisPatchEntries,
   mergeProfilePackageJson,
@@ -174,12 +196,16 @@ export {
   readCockpitLocalAccess,
   readCodexConfigState,
   readDshProfileSnapshot,
+  readLocalTokenUsage,
   readProviderState,
   readQ1ApiKey,
   readQ1ProviderRoutingStatus,
+  RECOMMENDATION_SCOPE_NOTE,
+  resolveAgyPlanSpec,
   resolveCockpitCliPath,
   resolveCodexAccountHome,
   resolveCodexCliCommand,
+  resolveCodexPlanSpec,
   resolveOrcaBinary,
   restoreCustomProviderFallback,
   restoreDshSnapshot,
@@ -187,10 +213,10 @@ export {
   sanitizeIqConfig,
   sanitizePolicyConfig,
   sanitizeQ1Config,
+  sanitizeQuotaCalibration,
   serializeCordisPatchYaml,
   setDshDefaultModel,
   summarizePlatformPool,
-  TIER_LABELS,
   toggleDshModel,
   updateDshQuickSettings,
   upsertDshModel,
@@ -234,6 +260,7 @@ export function createWorker(orca, {
   policyFetch = undefined,
   policySnapshotPath = undefined,
   policyExecOrca = undefined,
+  cockpitUsageDir = undefined,
   dshProfilesDir = undefined,
   dshFetch = undefined,
 } = {}) {
@@ -293,6 +320,9 @@ export function createWorker(orca, {
   const resolvedSnapshotPath = policySnapshotPath !== undefined
     ? policySnapshotPath
     : (run === runOrca ? DEFAULT_POLICY_SNAPSHOT_PATH : null);
+  const resolvedUsageDir = cockpitUsageDir !== undefined
+    ? cockpitUsageDir
+    : (run === runOrca ? join(homedir(), '.cockpit_tools') : null);
 
   if (policyActive) {
     const resetIntel = createResetIntel({
@@ -314,12 +344,17 @@ export function createWorker(orca, {
         orca.log(msg);
       },
     });
-    policyEngine = createConcurrencyPolicy({
+    const usageReader = createLocalUsageReader({
+      cockpitDir: resolvedUsageDir,
+      now,
+    });
+    policyEngine = createPoolMonitor({
       storage: orca.storage,
       antigravity,
       codex,
       intel: resetIntel,
       dispatcher: sessionDispatcher,
+      usageReader,
       snapshotPath: resolvedSnapshotPath,
       getControlPort: () => controlServer?.getPort?.() ?? null,
       now,
@@ -331,7 +366,7 @@ export function createWorker(orca, {
 
   function rescheduleIntelTimer() {
     if (!policyActive || !policyEngine || workerDisposed) return;
-    const pollMinutes = Math.max(5, Number(policyEngine.getConfig()?.pollMinutes) || 15);
+    const pollMinutes = Math.max(5, Number(policyEngine.getConfig()?.intelPollMinutes) || 15);
     const nextMs = pollMinutes * 60_000;
     if (intelTimer !== null && intelTimerMs === nextMs) return;
     if (intelTimer !== null) {
@@ -362,19 +397,17 @@ export function createWorker(orca, {
   if (controlServer) void controlServer.start();
 
   const disabledPolicySnapshot = () => ({
-    tier: 'BALANCED',
-    tierLabel: TIER_LABELS.BALANCED,
-    prevTier: null,
-    changedAt: null,
     updatedAt: null,
     nextCheckAt: null,
     stale: true,
-    slots: { ...DEFAULT_BASE_SLOTS.BALANCED },
-    reasons: ['策略引擎未启用'],
+    health: 'degraded',
+    healthLabel: HEALTH_LABELS.degraded,
+    highlights: ['监控引擎未启用'],
     platforms: { codex: null, antigravity: null },
-    override: null,
+    recommendation: { ...DEFAULT_RECOMMENDATION },
+    recommendationHistory: [],
     intel: { lastFetchedAt: null, fetching: false, sources: [], events: [], localJumps: [] },
-    config: { ...DEFAULT_POLICY_CONFIG },
+    config: { ...DEFAULT_POLICY_CONFIG, quotaCalibration: { ...DEFAULT_QUOTA_CALIBRATION } },
     dispatchStats: null,
     logs: [],
     controlPort: null,
@@ -451,29 +484,41 @@ export function createWorker(orca, {
     orca.panels.handle('proxyMonitor.startMihomo', () => proxyMonitor.startMihomo()),
     orca.panels.handle('proxyMonitor.updateMihomo', () => proxyMonitor.updateMihomo()),
     orca.panels.handle('policy.read', () => (policyEngine ? policyEngine.read() : disabledPolicySnapshot())),
+    orca.panels.handle('policy.refreshAll', () => (
+      policyEngine ? policyEngine.refreshAll() : { success: false, snapshot: disabledPolicySnapshot() }
+    )),
     orca.panels.handle('policy.refreshIntel', () => (
-      policyEngine ? policyEngine.refreshIntel() : { success: false, snapshot: disabledPolicySnapshot(), errors: ['策略引擎未启用'] }
+      policyEngine ? policyEngine.refreshIntel() : { success: false, snapshot: disabledPolicySnapshot(), errors: ['监控引擎未启用'] }
     )),
     orca.panels.handle('policy.setConfig', async (input) => {
-      if (!policyEngine) return { success: false, reason: '策略引擎未启用', snapshot: disabledPolicySnapshot() };
+      if (!policyEngine) return { success: false, reason: '监控引擎未启用', snapshot: disabledPolicySnapshot() };
       const res = await policyEngine.setConfig(input);
       rescheduleIntelTimer();
       return res;
     }),
-    orca.panels.handle('policy.setOverride', (input) => (
-      policyEngine ? policyEngine.setOverride(input) : { success: false, snapshot: disabledPolicySnapshot() }
+    orca.panels.handle('policy.setRecommendation', (input) => (
+      policyEngine
+        ? policyEngine.setRecommendation(input)
+        : {
+            success: false,
+            pushedToMain: false,
+            pushError: '监控引擎未启用',
+            reason: '监控引擎未启用',
+            recommendation: { ...DEFAULT_RECOMMENDATION },
+            snapshot: disabledPolicySnapshot(),
+          }
     )),
     orca.panels.handle('policy.reportIntel', (input) => (
       policyEngine ? policyEngine.reportIntel(input) : { success: false, snapshot: disabledPolicySnapshot() }
     )),
-    orca.panels.handle('policy.listOrcaSessions', () => (
-      policyEngine ? policyEngine.listOrcaSessions() : { ok: false, checkedAt: now(), bots: [], error: '策略引擎未启用' }
+    orca.panels.handle('policy.listOrcaSessions', (input) => (
+      policyEngine ? policyEngine.listOrcaSessions({ force: Boolean(input?.refresh) }) : { ok: false, checkedAt: now(), bots: [], error: '监控引擎未启用' }
     )),
     orca.panels.handle('policy.wakeAuxNow', () => (
-      policyEngine ? policyEngine.wakeAuxNow() : { success: false, error: '策略引擎未启用', snapshot: disabledPolicySnapshot() }
+      policyEngine ? policyEngine.wakeAuxNow() : { success: false, error: '监控引擎未启用', snapshot: disabledPolicySnapshot() }
     )),
     orca.panels.handle('policy.testMainPush', () => (
-      policyEngine ? policyEngine.testMainPush() : { success: false, error: '策略引擎未启用', snapshot: disabledPolicySnapshot() }
+      policyEngine ? policyEngine.testMainPush() : { success: false, error: '监控引擎未启用', snapshot: disabledPolicySnapshot() }
     )),
     orca.panels.handle('policy.clearLogs', () => (
       policyEngine ? policyEngine.clearLogs() : { success: false, snapshot: disabledPolicySnapshot() }

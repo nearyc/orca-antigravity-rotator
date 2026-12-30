@@ -6,8 +6,8 @@ import { cleanText } from './switch-history.mjs';
 
 const MINUTE_MS = 60_000;
 const LIST_CONCURRENCY = 4;
+const LIST_CACHE_TTL_MS = 60_000;
 const DISPATCHED_IDS_LIMIT = 100;
-const HIGH_TIERS = new Set(['SPRINT', 'SOFT_SPRINT', 'FULL', 'BALANCED']);
 
 export const DISPATCH_STORAGE_KEY = 'rotator-policy-dispatch-state';
 
@@ -17,7 +17,7 @@ export const DEFAULT_DISPATCH_CONFIG = Object.freeze({
   mainChatId: '',
   auxAutoWake: false,
   auxBotName: '',
-  auxChatId: '',
+  auxChatId: 'new',
   auxDailySweepCount: 1,
   pushCooldownMinutes: 45,
   maxDailyPushes: 3,
@@ -57,23 +57,24 @@ async function runWithConcurrency(items, limit, fn) {
   return results;
 }
 
-export function isSubstantialTransition(prevTier, tier) {
-  if (!prevTier || !tier || prevTier === tier) return false;
-  if (tier === 'EMERGENCY' || prevTier === 'EMERGENCY') return true;
-  if (tier === 'SPRINT' || tier === 'SOFT_SPRINT') return true;
-  if (HIGH_TIERS.has(prevTier) && tier === 'CONSERVATIVE') return true;
-  if (prevTier === 'CONSERVATIVE' && HIGH_TIERS.has(tier)) return true;
-  return false;
+function formatSlot(value) {
+  return value === null || value === undefined ? '—' : String(value);
 }
 
-export function formatMainPushBody({ prevTier, tier, slots, reason }) {
-  const astra = Number.isFinite(slots?.astra) ? slots.astra : 0;
-  const helium = Number.isFinite(slots?.helium) ? slots.helium : 0;
-  const web = Number.isFinite(slots?.webNeon) ? slots.webNeon : 0;
+export function formatAlertPushBody({ headline, factsLine }) {
   return [
-    `[号池策略] ${prevTier}→${tier}｜建议并发 Astra ${astra} / Helium ${helium} / Web ${web}`,
-    `依据：${singleLine(reason || '号池容量变化')}`,
-    '详情请拉 rotator_policy（本提醒静默同步，无需回复）',
+    `[号池监控] ${singleLine(headline || '号池状态变动', 120)}`,
+    `现状：${singleLine(factsLine || '请调用 rotator_monitor 查看明细', 160)}`,
+    '请调用 rotator_monitor 获取明细并自行调整模式（本提醒静默同步，无需回复）',
+  ].join('\n');
+}
+
+export function formatManualOverridePushBody({ prev, next, reason, updatedBy }) {
+  return [
+    `变更：Astra ${formatSlot(prev?.astra)}→${formatSlot(next?.astra)} · Helium ${formatSlot(prev?.helium)}→${formatSlot(next?.helium)} · Neon ${formatSlot(prev?.neon)}→${formatSlot(next?.neon)} · Web ${formatSlot(prev?.webNeon)}→${formatSlot(next?.webNeon)}`,
+    `操作：${singleLine(updatedBy || '手动覆盖', 60)}`,
+    `备注：${singleLine(reason || '手动调整软推荐并发', 160)}`,
+    '囊括 Bot 与 worker（子代理不计入）；仅为软推荐非卡死上限，请据此调整后续调度并回写策略记录。',
   ].join('\n');
 }
 
@@ -119,14 +120,15 @@ export function createSessionDispatcher({
   now = Date.now,
   getConfig = () => DEFAULT_DISPATCH_CONFIG,
   onLog = () => {},
+  listCacheTtlMs = LIST_CACHE_TTL_MS,
 } = {}) {
   let state = {
     dateKey: localDateKey(now()),
     todayPushCount: 0,
-    emergencyBypassUsedToday: false,
+    criticalBypassUsedToday: false,
     lastPushAt: null,
-    lastPushTier: null,
-    lastPushByTier: {},
+    lastPushEvent: null,
+    lastPushByEvent: {},
     lastPushSummary: null,
     todayAuxWakeCount: 0,
     lastAuxWakeAt: null,
@@ -135,12 +137,15 @@ export function createSessionDispatcher({
     dispatchedEventIds: [],
   };
 
+  let cachedList = null;
+  let cachedListAt = null;
+
   function ensureToday(at = now()) {
     const key = localDateKey(at);
     if (state.dateKey !== key) {
       state.dateKey = key;
       state.todayPushCount = 0;
-      state.emergencyBypassUsedToday = false;
+      state.criticalBypassUsedToday = false;
       state.todayAuxWakeCount = 0;
       state.completedSweepSlots = [];
     }
@@ -162,10 +167,14 @@ export function createSessionDispatcher({
       state = {
         dateKey: typeof saved.dateKey === 'string' ? saved.dateKey : localDateKey(now()),
         todayPushCount: Number.isFinite(saved.todayPushCount) ? Math.max(0, Math.floor(saved.todayPushCount)) : 0,
-        emergencyBypassUsedToday: Boolean(saved.emergencyBypassUsedToday),
+        criticalBypassUsedToday: Boolean(saved.criticalBypassUsedToday ?? saved.emergencyBypassUsedToday),
         lastPushAt: Number.isFinite(saved.lastPushAt) ? saved.lastPushAt : null,
-        lastPushTier: typeof saved.lastPushTier === 'string' ? saved.lastPushTier : null,
-        lastPushByTier: saved.lastPushByTier && typeof saved.lastPushByTier === 'object' ? { ...saved.lastPushByTier } : {},
+        lastPushEvent: typeof saved.lastPushEvent === 'string'
+          ? saved.lastPushEvent
+          : (typeof saved.lastPushTier === 'string' ? saved.lastPushTier : null),
+        lastPushByEvent: saved.lastPushByEvent && typeof saved.lastPushByEvent === 'object'
+          ? { ...saved.lastPushByEvent }
+          : (saved.lastPushByTier && typeof saved.lastPushByTier === 'object' ? { ...saved.lastPushByTier } : {}),
         lastPushSummary: typeof saved.lastPushSummary === 'string' ? saved.lastPushSummary : null,
         todayAuxWakeCount: Number.isFinite(saved.todayAuxWakeCount) ? Math.max(0, Math.floor(saved.todayAuxWakeCount)) : 0,
         lastAuxWakeAt: Number.isFinite(saved.lastAuxWakeAt) ? saved.lastAuxWakeAt : null,
@@ -179,8 +188,12 @@ export function createSessionDispatcher({
     })
     .catch(() => {});
 
-  async function listOrcaBotsAndChats() {
-    const checkedAt = now();
+  async function listOrcaBotsAndChats({ force = false } = {}) {
+    const at = now();
+    if (!force && cachedList && cachedListAt !== null && (at - cachedListAt) < listCacheTtlMs) {
+      return cachedList;
+    }
+
     try {
       const listRes = unwrapOrcaResult(await execOrca(['bot', 'list', '--json']));
       const rawBots = Array.isArray(listRes?.bots) ? listRes.bots : [];
@@ -198,67 +211,52 @@ export function createSessionDispatcher({
               title: cleanText(c.title || '') || (c.home ? 'Home' : c.id),
               home: Boolean(c.home),
               lastActivityAt: Number.isFinite(c.lastActivityAt) ? c.lastActivityAt : null,
-            }));
+            }))
+            .sort((a, b) => Number(b.home) - Number(a.home) || (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
         } catch {
           chats = [];
         }
+        const latestActivityAt = chats.reduce((max, c) => Math.max(max, c.lastActivityAt ?? 0), 0);
         return {
           id: cleanText(bot?.id || '') || name,
           name,
           agent: cleanText(bot?.agent || '') || 'unknown',
           paused: Boolean(bot?.paused),
           chats,
+          _latestActivityAt: latestActivityAt,
         };
       });
-      return {
+
+      const sortedBots = bots
+        .filter(Boolean)
+        .sort((a, b) => b._latestActivityAt - a._latestActivityAt)
+        .map(({ _latestActivityAt, ...rest }) => rest);
+
+      const result = {
         ok: true,
-        checkedAt,
-        bots: bots.filter(Boolean),
+        checkedAt: at,
+        bots: sortedBots,
       };
+      cachedList = result;
+      cachedListAt = at;
+      return result;
     } catch (err) {
       return {
         ok: false,
-        checkedAt,
+        checkedAt: at,
         bots: [],
         error: cleanText(err?.message || '无法读取 Orca Bot 列表'),
       };
     }
   }
 
-  async function pushToMainSession({ prevTier, tier, slots, reason, manual = false } = {}) {
-    await ready;
-    const at = now();
-    ensureToday(at);
+  async function sendToMain({ subject, body, prefix = 'rotator-main-push' }) {
     const cfg = { ...DEFAULT_DISPATCH_CONFIG, ...(getConfig() || {}) };
     const mainBotName = cleanText(cfg.mainBotName);
     const mainChatId = cleanText(cfg.mainChatId);
-
-    if (!mainBotName) return { sent: false, skipped: 'no_main_bot' };
-
-    if (!manual) {
-      if (!cfg.pushEnabled) return { sent: false, skipped: 'push_disabled' };
-      if (!isSubstantialTransition(prevTier, tier)) return { sent: false, skipped: 'non_substantial_transition' };
-
-      const cooldownMs = Math.max(1, Number(cfg.pushCooldownMinutes) || 45) * MINUTE_MS;
-      const lastForTier = state.lastPushByTier?.[tier];
-      if (Number.isFinite(lastForTier) && at - lastForTier < cooldownMs) {
-        return { sent: false, skipped: 'cooldown' };
-      }
-
-      const maxDaily = Math.max(1, Number(cfg.maxDailyPushes) || 3);
-      const isEmergencyBypass = tier === 'EMERGENCY' && !state.emergencyBypassUsedToday;
-      if (state.todayPushCount >= maxDaily && !isEmergencyBypass) {
-        return { sent: false, skipped: 'daily_cap' };
-      }
+    if (!mainBotName) {
+      return { sent: false, skipped: 'no_main_bot', error: '未绑定主会话 Bot，请先在设置中绑定' };
     }
-
-    const body = formatMainPushBody({
-      prevTier: prevTier || tier,
-      tier,
-      slots,
-      reason: manual ? (reason || '手动连通性测试推送') : reason,
-    });
-    const subject = `[号池策略] ${prevTier || tier}→${tier}`;
     const args = [
       'orchestration',
       'send',
@@ -275,30 +273,89 @@ export function createSessionDispatcher({
     ];
     let tmpFile = null;
     try {
-      tmpFile = writeTempBodyFile('rotator-main-push', body);
+      tmpFile = writeTempBodyFile(prefix, body);
       args[args.length - 2] = tmpFile;
       await execOrca(args);
-
-      if (!manual) {
-        const maxDaily = Math.max(1, Number(cfg.maxDailyPushes) || 3);
-        const isEmergencyBypass = tier === 'EMERGENCY' && !state.emergencyBypassUsedToday && state.todayPushCount >= maxDaily;
-        if (isEmergencyBypass) state.emergencyBypassUsedToday = true;
-        state.todayPushCount += 1;
-        state.lastPushByTier = { ...state.lastPushByTier, [tier]: at };
-      }
-      state.lastPushAt = at;
-      state.lastPushTier = cleanText(tier || '') || null;
-      state.lastPushSummary = body.split('\n')[0];
-      await persist();
-      onLog(`已推送主会话：${subject}`);
-      return { sent: true, subject, body, manual };
+      return { sent: true, subject, body };
     } catch (err) {
-      const error = cleanText(err?.message || '推送主会话失败');
-      onLog(`推送主会话失败：${error}`);
-      return { sent: false, error };
+      return { sent: false, error: cleanText(err?.message || '推送主会话失败') };
     } finally {
       removeTempFile(tmpFile);
     }
+  }
+
+  async function pushAlertToMainSession({ eventKey = 'status_alert', severity = 'info', headline, factsLine, manual = false } = {}) {
+    await ready;
+    const at = now();
+    ensureToday(at);
+    const cfg = { ...DEFAULT_DISPATCH_CONFIG, ...(getConfig() || {}) };
+    const mainBotName = cleanText(cfg.mainBotName);
+    if (!mainBotName) return { sent: false, skipped: 'no_main_bot' };
+
+    const normalizedKey = cleanText(eventKey || '') || 'status_alert';
+    const isCritical = severity === 'critical';
+
+    if (!manual) {
+      if (!cfg.pushEnabled) return { sent: false, skipped: 'push_disabled' };
+
+      const cooldownMs = Math.max(1, Number(cfg.pushCooldownMinutes) || 45) * MINUTE_MS;
+      const lastForEvent = state.lastPushByEvent?.[normalizedKey];
+      if (Number.isFinite(lastForEvent) && at - lastForEvent < cooldownMs) {
+        return { sent: false, skipped: 'cooldown' };
+      }
+
+      const maxDaily = Math.max(1, Number(cfg.maxDailyPushes) || 3);
+      const canCriticalBypass = isCritical && !state.criticalBypassUsedToday;
+      if (state.todayPushCount >= maxDaily && !canCriticalBypass) {
+        return { sent: false, skipped: 'daily_cap' };
+      }
+    }
+
+    const body = formatAlertPushBody({
+      headline: manual ? (headline || '手动连通性测试推送') : headline,
+      factsLine,
+    });
+    const subject = `[号池监控] ${singleLine(headline || normalizedKey, 48)}`;
+    const res = await sendToMain({ subject, body, prefix: 'rotator-main-push' });
+    if (!res.sent) {
+      onLog(`推送主会话失败：${res.error}`);
+      return res;
+    }
+
+    if (!manual) {
+      const maxDaily = Math.max(1, Number(cfg.maxDailyPushes) || 3);
+      if (isCritical && !state.criticalBypassUsedToday && state.todayPushCount >= maxDaily) {
+        state.criticalBypassUsedToday = true;
+      }
+      state.todayPushCount += 1;
+      state.lastPushByEvent = { ...state.lastPushByEvent, [normalizedKey]: at };
+    }
+    state.lastPushAt = at;
+    state.lastPushEvent = normalizedKey;
+    state.lastPushSummary = body.split('\n')[0];
+    await persist();
+    onLog(`已推送主会话：${subject}`);
+    return { sent: true, subject, body, eventKey: normalizedKey, manual };
+  }
+
+  async function pushManualOverrideToMainSession({ prev, next, reason, updatedBy } = {}) {
+    await ready;
+    const at = now();
+    ensureToday(at);
+    const subject = `[号池推荐手动覆盖] Astra ${formatSlot(next?.astra)} / Helium ${formatSlot(next?.helium)} / Neon ${formatSlot(next?.neon)} / Web ${formatSlot(next?.webNeon)}`;
+    const body = formatManualOverridePushBody({ prev, next, reason, updatedBy });
+    // Bypass pushEnabled, cooldown, and daily cap unconditionally for manual owner overrides.
+    const res = await sendToMain({ subject, body, prefix: 'rotator-rec-override' });
+    if (!res.sent) {
+      if (res.error) onLog(`手动推荐覆盖直推失败：${res.error}`);
+      return res;
+    }
+    state.lastPushAt = at;
+    state.lastPushEvent = 'manual_recommendation_override';
+    state.lastPushSummary = subject;
+    await persist();
+    onLog(`已直推手动推荐覆盖至主会话：${subject}`);
+    return { sent: true, subject, body };
   }
 
   async function wakeAuxSession({ events = [], reason = '情报核验', controlPort = null, manual = false } = {}) {
@@ -399,9 +456,9 @@ export function createSessionDispatcher({
       dateKey: state.dateKey,
       todayPushCount: state.todayPushCount,
       maxDailyPushes: Math.max(1, Number(cfg.maxDailyPushes) || 3),
-      emergencyBypassUsedToday: state.emergencyBypassUsedToday,
+      criticalBypassUsedToday: state.criticalBypassUsedToday,
       lastPushAt: state.lastPushAt,
-      lastPushTier: state.lastPushTier,
+      lastPushEvent: state.lastPushEvent,
       lastPushSummary: state.lastPushSummary,
       todayAuxWakeCount: state.todayAuxWakeCount,
       lastAuxWakeAt: state.lastAuxWakeAt,
@@ -413,7 +470,8 @@ export function createSessionDispatcher({
   return {
     ready,
     listOrcaBotsAndChats,
-    pushToMainSession,
+    pushAlertToMainSession,
+    pushManualOverrideToMainSession,
     wakeAuxSession,
     maybeRunScheduledAuxSweep,
     stats,

@@ -108,12 +108,18 @@ export const normalizedEmail = (email) => typeof email === 'string' && !/[\u0000
 
 const cleanLabel = (value) => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, '').trim() : '';
 
-function parseRoster(value, includeMeta = false) {
+function parseRoster(value, includeMeta = false, includePlan = false) {
   if (!Array.isArray(value) || value.some((row) => typeof row?.id !== 'string' || !/^[\w.-]{1,160}$/.test(row.id) || ['.', '..'].includes(row.id)) ||
     new Set(value.map(({ id }) => id)).size !== value.length) throw new CockpitError('Cockpit 返回了无效的账号列表。');
   return value.map((row) => {
     const base = { id: row.id, email: normalizedEmail(row.email) || null };
-    if (!includeMeta) return base;
+    if (!includeMeta) {
+      if (includePlan) {
+        const planType = cleanLabel(row.plan) || null;
+        if (planType) return { ...base, planType };
+      }
+      return base;
+    }
     return {
       ...base,
       workspaceLabel: cleanLabel(row.name) || null,
@@ -210,7 +216,7 @@ export function createCockpitSource({ discover = discoverCockpit, request = requ
   return async function read({ activeEmail, refresh, force = false }) {
     const server = await discover();
     const call = (command, ms) => request(server, { platform: 'antigravity', ...command }, ms);
-    const accounts = parseRoster(await call({ operation: 'list' }, 4000));
+    const accounts = parseRoster(await call({ operation: 'list' }, 4000), false, true);
     const ids = new Set(accounts.map(({ id }) => id));
     for (const id of cache.keys()) if (!ids.has(id)) cache.delete(id);
     for (const id of lastAttempts.keys()) if (!ids.has(id)) lastAttempts.delete(id);

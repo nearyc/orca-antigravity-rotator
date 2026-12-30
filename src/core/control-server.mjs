@@ -58,8 +58,8 @@ export const MCP_TOOLS = [
     },
   },
   {
-    name: 'rotator_policy',
-    description: 'Get compact dynamic concurrency tier, slot limits, pool summary, and active reset intel.',
+    name: 'rotator_monitor',
+    description: 'Get objective dual-platform pool health, remaining token capacity estimates, local daily/7d token usage, q1 status, active reset intel, and soft concurrency recommendation blackboard.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -69,6 +69,38 @@ export const MCP_TOOLS = [
           description: 'Omit to inspect both platforms.',
         },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'rotator_policy',
+    description: 'Alias for rotator_monitor returning the same objective dual-platform pool status JSON.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        platform: {
+          type: 'string',
+          enum: ['codex', 'antigravity'],
+          description: 'Omit to inspect both platforms.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'rotator_set_recommendation',
+    description: 'Write the 4-item soft concurrency recommendation blackboard (astra, helium, neon, webNeon) and append a change history record.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        astra: { type: ['integer', 'null'], minimum: 0, maximum: 20 },
+        helium: { type: ['integer', 'null'], minimum: 0, maximum: 20 },
+        neon: { type: ['integer', 'null'], minimum: 0, maximum: 20 },
+        webNeon: { type: ['integer', 'null'], minimum: 0, maximum: 20 },
+        reason: { type: 'string' },
+        updatedBy: { type: 'string' },
+      },
+      required: ['reason'],
       additionalProperties: false,
     },
   },
@@ -238,12 +270,15 @@ export function createControlServer({
     ? MCP_TOOLS
     : MCP_TOOLS.filter((tool) => BASE_MCP_TOOL_NAMES.has(tool.name));
 
-  async function getPolicy(platform = null) {
+  async function getMonitor(platform = null) {
     if (!policyEngine) {
-      throw Object.assign(new Error('Policy engine is not enabled.'), { statusCode: 503 });
+      throw Object.assign(new Error('Monitor engine is not enabled.'), { statusCode: 503 });
     }
-    return policyEngine.getCompactPolicy(platform);
+    return typeof policyEngine.getCompactMonitor === 'function'
+      ? policyEngine.getCompactMonitor(platform)
+      : policyEngine.getCompactPolicy(platform);
   }
+  const getPolicy = getMonitor;
 
   async function getStatus(platform = null) {
     if (platform) {
@@ -446,7 +481,7 @@ export function createControlServer({
             result: { content: [{ type: 'text', text: JSON.stringify(data) }] },
           };
         }
-        if (toolName === 'rotator_policy' && policyEngine) {
+        if ((toolName === 'rotator_monitor' || toolName === 'rotator_policy') && policyEngine) {
           const platform = args.platform === undefined ? null : normalizePlatform(args.platform);
           if (args.platform !== undefined && !platform) {
             return {
@@ -458,11 +493,39 @@ export function createControlServer({
               },
             };
           }
-          const data = await getPolicy(platform);
+          const data = await getMonitor(platform);
           return {
             jsonrpc: '2.0',
             id,
             result: { content: [{ type: 'text', text: JSON.stringify(data) }] },
+          };
+        }
+        if (toolName === 'rotator_set_recommendation' && policyEngine) {
+          const res = await policyEngine.setRecommendation({ ...args, source: 'main_session' });
+          if (!res?.success) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: JSON.stringify({ error: res?.reason || 'Invalid recommendation payload.' }) }],
+              },
+            };
+          }
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{
+                type: 'text',
+                text: JSON.stringify({
+                  success: true,
+                  pushedToMain: Boolean(res.pushedToMain),
+                  pushError: res.pushError ?? null,
+                  recommendation: res.recommendation,
+                }),
+              }],
+            },
           };
         }
         if (toolName === 'rotator_intel_report' && policyEngine) {
@@ -563,7 +626,7 @@ export function createControlServer({
       return;
     }
 
-    if (req.method === 'GET' && pathname === '/policy') {
+    if (req.method === 'GET' && (pathname === '/monitor' || pathname === '/policy')) {
       const rawPlatform = parsedUrl.searchParams.get('platform');
       const platform = rawPlatform ? normalizePlatform(rawPlatform) : null;
       if (rawPlatform && !platform) {
@@ -571,9 +634,39 @@ export function createControlServer({
         return;
       }
       try {
-        writeJson(res, 200, await getPolicy(platform));
+        writeJson(res, 200, await getMonitor(platform));
       } catch (err) {
-        writeJson(res, err?.statusCode || 500, { error: err?.message || 'Policy read failed.' });
+        writeJson(res, err?.statusCode || 500, { error: err?.message || 'Monitor read failed.' });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/recommendation') {
+      if (!policyEngine) {
+        writeJson(res, 503, { error: 'Monitor engine is not enabled.' });
+        return;
+      }
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        writeJson(res, 400, { error: err?.message || 'Invalid JSON body.' });
+        return;
+      }
+      try {
+        const resRec = await policyEngine.setRecommendation(body);
+        if (!resRec?.success) {
+          writeJson(res, 400, { success: false, error: resRec?.reason || 'Invalid recommendation.' });
+          return;
+        }
+        writeJson(res, 200, {
+          success: true,
+          pushedToMain: Boolean(resRec.pushedToMain),
+          pushError: resRec.pushError ?? null,
+          recommendation: resRec.recommendation,
+        });
+      } catch (err) {
+        writeJson(res, 500, { error: err?.message || 'Recommendation update failed.' });
       }
       return;
     }
@@ -605,45 +698,20 @@ export function createControlServer({
 
     if (req.method === 'POST' && pathname === '/intel/refresh') {
       if (!policyEngine) {
-        writeJson(res, 503, { error: 'Policy engine is not enabled.' });
+        writeJson(res, 503, { error: 'Monitor engine is not enabled.' });
         return;
       }
       try {
         const refreshed = await policyEngine.refreshIntel();
-        const policy = await policyEngine.getCompactPolicy();
+        const monitor = await getMonitor();
         writeJson(res, 200, {
           success: refreshed.success,
           errors: refreshed.errors ?? [],
-          policy,
+          policy: monitor,
+          monitor,
         });
       } catch (err) {
         writeJson(res, 500, { error: err?.message || 'Intel refresh failed.' });
-      }
-      return;
-    }
-
-    if (req.method === 'POST' && pathname === '/policy/override') {
-      if (!policyEngine) {
-        writeJson(res, 503, { error: 'Policy engine is not enabled.' });
-        return;
-      }
-      let body;
-      try {
-        body = await readJsonBody(req);
-      } catch (err) {
-        writeJson(res, 400, { error: err?.message || 'Invalid JSON body.' });
-        return;
-      }
-      try {
-        const resOverride = await policyEngine.setOverride(body);
-        if (!resOverride?.success) {
-          writeJson(res, 400, { success: false, error: resOverride?.reason || 'Invalid override.' });
-          return;
-        }
-        const policy = await policyEngine.getCompactPolicy();
-        writeJson(res, 200, { success: true, override: resOverride.snapshot?.override ?? null, policy });
-      } catch (err) {
-        writeJson(res, 500, { error: err?.message || 'Override update failed.' });
       }
       return;
     }
@@ -741,6 +809,7 @@ export function createControlServer({
     stop,
     getPort: () => boundPort,
     getStatus,
+    getMonitor,
     getPolicy,
     recoverPlatform,
   };

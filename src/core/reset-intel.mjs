@@ -6,6 +6,8 @@ const INTEL_EVENTS_LIMIT = 25;
 const LOCAL_JUMPS_LIMIT = 10;
 const REVIEWED_IDS_LIMIT = 120;
 const SUMMARY_MAX_LEN = 280;
+const CODEX_SUMMARY_MAX_LEN = 160;
+const SITE_NOTE_RE = /【本站注】[\s\S]*$/;
 
 export const INTEL_STORAGE_KEY = 'rotator-policy-intel-state';
 
@@ -89,23 +91,57 @@ function normalizeProvider(value) {
   return null;
 }
 
-function normalizeOverridePlatform(value) {
-  const cleaned = cleanText(value).toLowerCase();
-  if (!cleaned || cleaned === 'all') return 'all';
-  return normalizeProvider(cleaned);
+function stripSiteNote(text) {
+  return cleanText(String(text ?? '').replace(SITE_NOTE_RE, ''));
+}
+
+function normalizeForDedup(text) {
+  return String(text ?? '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+function isHighlyOverlapping(a, b) {
+  const na = normalizeForDedup(a);
+  const nb = normalizeForDedup(b);
+  if (!na || !nb) return false;
+  if (na === nb || na.includes(nb) || nb.includes(na)) return true;
+  const shorter = na.length <= nb.length ? na : nb;
+  const longer = na.length <= nb.length ? nb : na;
+  if (shorter.length < 8) return false;
+  const toBigrams = (s) => {
+    const out = new Set();
+    for (let i = 0; i < s.length - 1; i++) out.add(s.slice(i, i + 2));
+    return out;
+  };
+  const gShort = toBigrams(shorter);
+  const gLong = toBigrams(longer);
+  let hits = 0;
+  for (const gram of gShort) if (gLong.has(gram)) hits += 1;
+  return gShort.size > 0 && (hits / gShort.size) >= 0.75;
+}
+
+function dedupeTextParts(parts) {
+  const kept = [];
+  for (const raw of parts) {
+    const text = stripSecrets(raw);
+    if (!text) continue;
+    let merged = false;
+    for (let i = 0; i < kept.length; i++) {
+      if (isHighlyOverlapping(kept[i], text)) {
+        if (normalizeForDedup(text).length > normalizeForDedup(kept[i]).length) {
+          kept[i] = text;
+        }
+        merged = true;
+        break;
+      }
+    }
+    if (!merged) kept.push(text);
+  }
+  return kept;
 }
 
 function normalizeMode(value) {
   const cleaned = cleanText(value).toLowerCase();
   if (cleaned === 'sprint' || cleaned === 'soft_sprint' || cleaned === 'cooldown' || cleaned === 'none') {
-    return cleaned;
-  }
-  return null;
-}
-
-function normalizeOverrideMode(value) {
-  const cleaned = cleanText(value).toLowerCase();
-  if (cleaned === 'auto' || cleaned === 'sprint' || cleaned === 'soft_sprint' || cleaned === 'cooldown') {
     return cleaned;
   }
   return null;
@@ -122,13 +158,6 @@ function defaultModeForLevel(level) {
   if (level === 'L2') return 'soft_sprint';
   if (level === 'L0') return 'cooldown';
   return 'none';
-}
-
-function levelForMode(mode) {
-  if (mode === 'sprint') return 'L3';
-  if (mode === 'soft_sprint') return 'L2';
-  if (mode === 'cooldown') return 'L0';
-  return 'L1';
 }
 
 function defaultConfidenceForLevel(level) {
@@ -312,12 +341,15 @@ export function parseCodexResetRecords(payload) {
     if (!row || typeof row !== 'object') continue;
     const kind = cleanText(row.type || row.kind || 'note').toLowerCase();
     const postTexts = Array.isArray(row.posts)
-      ? row.posts.map((p) => cleanText(p?.textZh || p?.text || '')).filter(Boolean)
+      ? row.posts.map((p) => stripSiteNote(p?.textZh || p?.text || '')).filter(Boolean)
       : [];
+    const rowNote = cleanText(row.note || '');
     const at = parseTimestamp(row.createdAt ?? row.date ?? row.timestamp ?? row.iso);
     const id = cleanText(String(row.id ?? '')) || `${kind}:${at ?? 'na'}:${cleanText(row.title).slice(0, 24)}`;
-    const title = truncateText(row.title || postTexts[0] || `Codex ${kind}`, 120);
-    const note = truncateText([row.note, ...postTexts].filter(Boolean).join(' · '), SUMMARY_MAX_LEN);
+    const title = truncateText(stripSiteNote(row.title) || postTexts[0] || `Codex ${kind}`, 120);
+    const dedupedParts = dedupeTextParts([rowNote, ...postTexts]);
+    const note = truncateText(dedupedParts.join(' · '), CODEX_SUMMARY_MAX_LEN);
+    const summary = truncateText(note || title, CODEX_SUMMARY_MAX_LEN);
     const url = sanitizeHttpUrl(row.url);
     const windowEndAt = parseTimestamp(row.windowEndAt ?? row.effectiveAt ?? row.expiresAt);
     events.push({
@@ -330,7 +362,7 @@ export function parseCodexResetRecords(payload) {
       windowEndAt,
       title,
       note,
-      summary: note || title,
+      summary,
       url,
       crossChecked: false,
     });
@@ -547,7 +579,6 @@ export function createResetIntel({
   let events = [];
   let localJumps = [];
   let activeReports = { codex: null, antigravity: null };
-  let override = null;
   let lastSeenAccounts = { codex: {}, antigravity: {} };
   let reviewedEventIds = [];
   let dispatchedAuxEventIds = [];
@@ -569,7 +600,6 @@ export function createResetIntel({
       events: events.slice(0, INTEL_EVENTS_LIMIT),
       localJumps: localJumps.slice(0, LOCAL_JUMPS_LIMIT),
       activeReports,
-      override,
       lastSeenAccounts,
       reviewedEventIds: reviewedEventIds.slice(-REVIEWED_IDS_LIMIT),
       dispatchedAuxEventIds: dispatchedAuxEventIds.slice(-REVIEWED_IDS_LIMIT),
@@ -591,9 +621,6 @@ export function createResetIntel({
         codex: saved.activeReports.codex && typeof saved.activeReports.codex === 'object' ? saved.activeReports.codex : null,
         antigravity: saved.activeReports.antigravity && typeof saved.activeReports.antigravity === 'object' ? saved.activeReports.antigravity : null,
       };
-    }
-    if (saved.override && typeof saved.override === 'object' && normalizeOverrideMode(saved.override.mode)) {
-      override = saved.override;
     }
     if (saved.lastSeenAccounts && typeof saved.lastSeenAccounts === 'object') {
       lastSeenAccounts = {
@@ -629,10 +656,6 @@ export function createResetIntel({
 
   function pruneExpired(at = now()) {
     let changed = false;
-    if (override && Number.isFinite(override.expiresAt) && override.expiresAt <= at) {
-      override = null;
-      changed = true;
-    }
     for (const p of ['codex', 'antigravity']) {
       const rep = activeReports[p];
       if (rep && Number.isFinite(rep.expiresAt) && rep.expiresAt <= at) {
@@ -865,65 +888,14 @@ export function createResetIntel({
     return { success: true, report };
   }
 
-  async function setOverride(input = {}) {
-    await ready;
-    const at = now();
-    const platform = normalizeOverridePlatform(input.platform);
-    if (!platform) return { success: false, reason: 'platform 必须为 all / codex / antigravity' };
-    const mode = normalizeOverrideMode(input.mode);
-    if (!mode) return { success: false, reason: 'mode 必须为 auto / sprint / soft_sprint / cooldown' };
-
-    if (mode === 'auto') {
-      if (!override || platform === 'all' || override.platform === platform) {
-        override = null;
-      }
-      await persist();
-      onLog(`已清除人工策略覆写（${platform}）`);
-      onChanged();
-      return { success: true, override: null };
-    }
-
-    const ttlHours = clampNumber(input.ttlHours, 1, 168, 12);
-    const note = truncateText(input.note || '', 160);
-    override = {
-      platform,
-      mode,
-      ttlHours,
-      note,
-      setAt: at,
-      expiresAt: at + ttlHours * HOUR_MS,
-      judgedBy: 'manual',
-    };
-    await persist();
-    onLog(`人工策略覆写：${platform} → ${mode}（${ttlHours}h）`);
-    onChanged();
-    return { success: true, override: { ...override } };
-  }
-
   /**
    * Resolve effective intel for a platform using strict priority:
-   * manual override > unexpired aux report > unexpired local_jump / rule-classified event.
+   * unexpired aux report > unexpired local_jump / rule-classified event.
    */
   function getEffectiveIntelForPlatform(provider, at = now()) {
     const p = normalizeProvider(provider);
     if (!p) return null;
     pruneExpired(at);
-
-    if (override && (override.platform === 'all' || override.platform === p)) {
-      if (!Number.isFinite(override.expiresAt) || override.expiresAt > at) {
-        return {
-          source: 'override',
-          eventId: `override:${override.platform}:${override.setAt}`,
-          provider: p,
-          level: levelForMode(override.mode),
-          mode: override.mode,
-          confidence: 100,
-          summary: override.note || `人工覆写为 ${override.mode}`,
-          expiresAt: override.expiresAt ?? null,
-          judgedBy: 'manual',
-        };
-      }
-    }
 
     const auxReport = activeReports[p];
     if (auxReport && (!Number.isFinite(auxReport.expiresAt) || auxReport.expiresAt > at)) {
@@ -1021,7 +993,6 @@ export function createResetIntel({
         codex: activeReports.codex ? { ...activeReports.codex } : null,
         antigravity: activeReports.antigravity ? { ...activeReports.antigravity } : null,
       },
-      override: override ? { ...override } : null,
       averages: { ...averages },
     };
   }
@@ -1031,14 +1002,9 @@ export function createResetIntel({
     refresh,
     detectLocalPoolJump,
     reportIntel,
-    setOverride,
     getEffectiveIntelForPlatform,
     getUnreviewedAuxEvents,
     markAuxDispatched,
-    getOverride: (at = now()) => {
-      pruneExpired(at);
-      return override ? { ...override } : null;
-    },
     snapshot,
   };
 }
