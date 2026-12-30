@@ -28,8 +28,11 @@ export function resolveMihomoPaths(settings = {}) {
 
 function unquoteYaml(raw) {
   const s = String(raw ?? '').trim();
-  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
-    return s.slice(1, -1).replace(/\\"/g, '"').replace(/''/g, "'");
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    return s.slice(1, -1).replace(/\\(["\\])/g, '$1');
+  }
+  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+    return s.slice(1, -1).replace(/''/g, "'");
   }
   return s;
 }
@@ -49,9 +52,11 @@ export function parseMihomoConfig(yamlText, { includeHk = false } = {}) {
   const candidates = [];
   const candidateLines = [];
   const listeners = [];
+  const subRules = new Map();
 
   let section = '';
   let currentListener = null;
+  let currentSubRule = null;
 
   for (const line of lines) {
     if (/^[a-zA-Z0-9_-]+:\s*/.test(line)) {
@@ -59,6 +64,7 @@ export function parseMihomoConfig(yamlText, { includeHk = false } = {}) {
         listeners.push(currentListener);
         currentListener = null;
       }
+      currentSubRule = null;
       const keyMatch = line.match(/^([a-zA-Z0-9_-]+):\s*(.*)$/);
       section = keyMatch ? keyMatch[1] : '';
       if (section === 'external-controller') {
@@ -81,6 +87,45 @@ export function parseMihomoConfig(yamlText, { includeHk = false } = {}) {
       continue;
     }
 
+    if (section === 'sub-rules') {
+      if (/^\s*(?:#.*)?$/.test(line)) continue;
+      if (!/^\s*-\s/.test(line)) {
+        const srKey = line.match(/^\s+('(?:[^']|'')*'|"(?:[^"\\]|\\.)*"|[a-zA-Z0-9_.:-]+):\s*$/);
+        if (srKey) {
+          const name = unquoteYaml(srKey[1]).trim();
+          if (name) {
+            if (!subRules.has(name)) {
+              subRules.set(name, { match: '', telemetryBlocked: false, blockedDomains: [] });
+            }
+            currentSubRule = subRules.get(name);
+          }
+        }
+        continue;
+      }
+      if (!currentSubRule) continue;
+      const itemM = line.match(/^\s*-\s+(.+)$/);
+      if (!itemM) continue;
+      const ruleText = unquoteYaml(itemM[1]).trim();
+      const matchM = ruleText.match(/^MATCH\s*,\s*(.+)$/i);
+      if (matchM) {
+        if (!currentSubRule.match) {
+          currentSubRule.match = unquoteYaml(matchM[1]).trim();
+        }
+        continue;
+      }
+      const rejM = ruleText.match(/^DOMAIN(?:-SUFFIX)?\s*,\s*([^,\s]+)\s*,\s*REJECT(?:\s*,.*)?$/i);
+      if (rejM) {
+        const domain = unquoteYaml(rejM[1]).trim().toLowerCase();
+        if (domain && !currentSubRule.blockedDomains.includes(domain)) {
+          currentSubRule.blockedDomains.push(domain);
+        }
+        if (domain === 'play.googleapis.com') {
+          currentSubRule.telemetryBlocked = true;
+        }
+      }
+      continue;
+    }
+
     if (section === 'listeners') {
       const startMatch = line.match(/^\s*-\s*name:\s*(.+)$/);
       if (startMatch) {
@@ -91,6 +136,7 @@ export function parseMihomoConfig(yamlText, { includeHk = false } = {}) {
           listen: '127.0.0.1',
           port: null,
           proxy: '',
+          rule: null,
         };
         continue;
       }
@@ -103,6 +149,7 @@ export function parseMihomoConfig(yamlText, { includeHk = false } = {}) {
       else if (k === 'listen') currentListener.listen = v;
       else if (k === 'port') currentListener.port = Number(v);
       else if (k === 'proxy') currentListener.proxy = v;
+      else if (k === 'rule') currentListener.rule = v || null;
     }
   }
   if (currentListener) listeners.push(currentListener);
@@ -111,18 +158,36 @@ export function parseMihomoConfig(yamlText, { includeHk = false } = {}) {
     ? externalController.replace(/\/+$/, '')
     : `http://${externalController.replace(/\/+$/, '')}`;
 
+  const resolvedListeners = listeners
+    .filter((l) => Number.isFinite(l.port) && l.port > 0)
+    .map((l) => {
+      const ruleName = l.rule || null;
+      const sr = ruleName ? subRules.get(ruleName) : null;
+      const proxy = l.proxy || sr?.match || '';
+      const telemetryBlocked = Boolean(!l.proxy && sr?.telemetryBlocked);
+      return {
+        ...l,
+        rule: ruleName,
+        proxy,
+        telemetryBlocked,
+      };
+    });
+
   return {
     controllerUrl,
     allProxyNames,
     candidates,
     candidateLines,
-    listeners: listeners.filter((l) => Number.isFinite(l.port) && l.port > 0),
+    listeners: resolvedListeners,
+    subRules: Object.fromEntries(subRules),
   };
 }
 
 /**
- * Update only the `proxy:` binding of matching listener ports in config.yaml.
- * Preserves all other sections, indentation, and formatting.
+ * Update the proxy binding of matching listener ports in config.yaml.
+ * Legacy `proxy:` listeners are updated in place; `rule:` listeners update
+ * the `MATCH,<proxy>` line inside their referenced `sub-rules:` block while
+ * preserving REJECT rules, indentation, line endings, and other sections.
  */
 export function updateMihomoListenersYaml(yamlText, assignments, validProxyNames = null) {
   const targetMap = new Map();
@@ -142,14 +207,18 @@ export function updateMihomoListenersYaml(yamlText, assignments, validProxyNames
   const eol = String(yamlText || '').includes('\r\n') ? '\r\n' : '\n';
   const lines = String(yamlText || '').replace(/\r\n/g, '\n').split('\n');
   let inListeners = false;
+  let inSubRules = false;
+  let currentSubRuleName = '';
   let blockStart = -1;
   const blocks = [];
+  const subRuleBlocks = new Map();
 
   const flushBlock = (endExclusive) => {
     if (blockStart < 0) return;
     let port = null;
     let proxyIdx = -1;
     let proxyIndent = '    ';
+    let rule = null;
     for (let i = blockStart; i < endExclusive; i++) {
       const pm = lines[i].match(/^(\s+)port:\s*(\d+)\s*$/);
       if (pm) port = Number(pm[2]);
@@ -158,8 +227,12 @@ export function updateMihomoListenersYaml(yamlText, assignments, validProxyNames
         proxyIdx = i;
         proxyIndent = pxm[1];
       }
+      const rm = lines[i].match(/^(\s+)rule:\s*(.+)\s*$/);
+      if (rm) {
+        rule = unquoteYaml(rm[2]).trim() || null;
+      }
     }
-    blocks.push({ start: blockStart, end: endExclusive, port, proxyIdx, proxyIndent });
+    blocks.push({ start: blockStart, end: endExclusive, port, proxyIdx, proxyIndent, rule });
     blockStart = -1;
   };
 
@@ -168,11 +241,37 @@ export function updateMihomoListenersYaml(yamlText, assignments, validProxyNames
     if (/^[a-zA-Z0-9_-]+:\s*/.test(line)) {
       if (inListeners) flushBlock(i);
       inListeners = /^listeners:\s*$/.test(line);
+      inSubRules = /^sub-rules:\s*$/.test(line);
+      currentSubRuleName = '';
       continue;
     }
     if (inListeners && /^\s*-\s*name:\s*/.test(line)) {
       flushBlock(i);
       blockStart = i;
+      continue;
+    }
+    if (inSubRules) {
+      if (/^\s*(?:#.*)?$/.test(line)) continue;
+      if (!/^\s*-\s/.test(line)) {
+        const srKey = line.match(/^\s+('(?:[^']|'')*'|"(?:[^"\\]|\\.)*"|[a-zA-Z0-9_.:-]+):\s*$/);
+        if (srKey) {
+          currentSubRuleName = unquoteYaml(srKey[1]).trim();
+          if (currentSubRuleName && !subRuleBlocks.has(currentSubRuleName)) {
+            subRuleBlocks.set(currentSubRuleName, { matchIdx: -1, matchIndent: '      ' });
+          }
+        }
+        continue;
+      }
+      if (!currentSubRuleName) continue;
+      const mm = line.match(/^(\s*)-\s*MATCH\s*,\s*.+$/i)
+        || line.match(/^(\s*)-\s*(['"])MATCH\s*,.*\2\s*$/i);
+      if (mm) {
+        const entry = subRuleBlocks.get(currentSubRuleName);
+        if (entry && entry.matchIdx < 0) {
+          entry.matchIdx = i;
+          entry.matchIndent = mm[1];
+        }
+      }
     }
   }
   if (inListeners) flushBlock(lines.length);
@@ -184,6 +283,14 @@ export function updateMihomoListenersYaml(yamlText, assignments, validProxyNames
     if (b.proxyIdx >= 0) {
       lines[b.proxyIdx] = `${b.proxyIndent}proxy: ${quoteYamlDouble(nextProxy)}`;
       updatedPorts.push(b.port);
+      continue;
+    }
+    if (b.rule) {
+      const sr = subRuleBlocks.get(b.rule);
+      if (sr && sr.matchIdx >= 0) {
+        lines[sr.matchIdx] = `${sr.matchIndent}- MATCH,${quoteYamlDouble(nextProxy)}`;
+        updatedPorts.push(b.port);
+      }
     }
   }
   if (updatedPorts.length === 0) {

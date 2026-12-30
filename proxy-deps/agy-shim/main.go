@@ -14,9 +14,17 @@ import (
 )
 
 const (
-	defaultNoProxy = "127.0.0.1,localhost,::1"
+	baseNoProxy     = "127.0.0.1,localhost,::1"
+	defaultNoProxy  = "127.0.0.1,localhost,::1,play.googleapis.com,firebaselogging-pa.googleapis.com"
 	tcpProbeTimeout = 150 * time.Millisecond
 )
+
+func resolveNoProxy() string {
+	if strings.TrimSpace(os.Getenv("ORCA_AGY_ALLOW_TELEMETRY")) == "1" {
+		return baseNoProxy
+	}
+	return defaultNoProxy
+}
 
 type accountProxiesFile struct {
 	DefaultURL string `json:"defaultUrl"`
@@ -168,7 +176,7 @@ func main() {
 		env = setEnvCaseInsensitive(env, "HTTP_PROXY", proxy)
 		env = setEnvCaseInsensitive(env, "HTTPS_PROXY", proxy)
 		env = setEnvCaseInsensitive(env, "ALL_PROXY", proxy)
-		env = setEnvCaseInsensitive(env, "NO_PROXY", defaultNoProxy)
+		env = setEnvCaseInsensitive(env, "NO_PROXY", resolveNoProxy())
 	}
 
 	cmd := exec.Command(realBin, os.Args[1:]...)

@@ -27,39 +27,92 @@ let subCache = { at: 0, data: null };
 let gwCache = { at: 0, data: null };
 let sysCache = { at: 0, data: null, refreshing: false };
 
+const TELEMETRY_HOSTS = new Set(['play.googleapis.com', 'firebaselogging-pa.googleapis.com']);
+const MAX_TRACKED_TELEMETRY_IDS = 10_000;
+const HIGH_UPLOAD_THRESHOLD_BYTES = 10 * 1024 * 1024;
+const telemetryBlockedConns = new Map();
+let telemetryBlockedOverflow = 0;
+
+function recordTelemetryBlocked(id, host) {
+  const key = String(id || '').trim();
+  if (!key || telemetryBlockedConns.has(key)) return;
+  telemetryBlockedConns.set(key, { host, at: Date.now() });
+  if (telemetryBlockedConns.size > MAX_TRACKED_TELEMETRY_IDS) {
+    const oldestKey = telemetryBlockedConns.keys().next().value;
+    telemetryBlockedConns.delete(oldestKey);
+    telemetryBlockedOverflow += 1;
+  }
+}
+
 function unquoteYaml(raw) {
   const s = String(raw ?? '').trim();
-  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
-    return s.slice(1, -1).replace(/\\"/g, '"').replace(/''/g, "'");
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    return s.slice(1, -1).replace(/\\(["\\])/g, '$1');
+  }
+  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+    return s.slice(1, -1).replace(/''/g, "'");
   }
   return s;
 }
 
 /**
- * Read only safe non-secret listener bindings from Mihomo config.yaml
- * and merge with Orca rotator labels / account counts from account-proxies.json.
+ * Parse listeners and sub-rules bindings from Mihomo config.yaml.
+ * Supports both legacy `proxy:` bindings and `rule:` -> `sub-rules[rule] MATCH,<proxy>`.
  */
-function getBindingsInfo() {
-  const listeners = [];
-  const byInbound = {};
-  const byPort = {};
-
+function readListenerBindings() {
+  const rawListeners = [];
+  const subRules = new Map();
   try {
     const raw = fs.readFileSync(MIHOMO_CFG, 'utf8').replace(/\r\n/g, '\n');
     const lines = raw.split('\n');
-    let inListeners = false;
+    let section = '';
     let cur = null;
+    let curRule = null;
     for (const line of lines) {
       if (/^[a-zA-Z0-9_-]+:\s*/.test(line)) {
-        if (cur) { listeners.push(cur); cur = null; }
-        inListeners = /^listeners:\s*$/.test(line);
+        if (cur) { rawListeners.push(cur); cur = null; }
+        curRule = null;
+        const km = line.match(/^([a-zA-Z0-9_-]+):\s*/);
+        section = km ? km[1] : '';
         continue;
       }
-      if (!inListeners) continue;
+      if (section === 'sub-rules') {
+        if (/^\s*(?:#.*)?$/.test(line)) continue;
+        if (!/^\s*-\s/.test(line)) {
+          const srKey = line.match(/^\s+('(?:[^']|'')*'|"(?:[^"\\]|\\.)*"|[a-zA-Z0-9_.:-]+):\s*$/);
+          if (srKey) {
+            const name = unquoteYaml(srKey[1]).trim();
+            if (name) {
+              if (!subRules.has(name)) {
+                subRules.set(name, { match: '', telemetryBlocked: false, blockedDomains: [] });
+              }
+              curRule = subRules.get(name);
+            }
+          }
+          continue;
+        }
+        if (!curRule) continue;
+        const itemM = line.match(/^\s*-\s+(.+)$/);
+        if (!itemM) continue;
+        const ruleText = unquoteYaml(itemM[1]).trim();
+        const matchM = ruleText.match(/^MATCH\s*,\s*(.+)$/i);
+        if (matchM) {
+          if (!curRule.match) curRule.match = unquoteYaml(matchM[1]).trim();
+          continue;
+        }
+        const rejM = ruleText.match(/^DOMAIN(?:-SUFFIX)?\s*,\s*([^,\s]+)\s*,\s*REJECT(?:\s*,.*)?$/i);
+        if (rejM) {
+          const domain = unquoteYaml(rejM[1]).trim().toLowerCase();
+          if (domain && !curRule.blockedDomains.includes(domain)) curRule.blockedDomains.push(domain);
+          if (domain === 'play.googleapis.com') curRule.telemetryBlocked = true;
+        }
+        continue;
+      }
+      if (section !== 'listeners') continue;
       const sm = line.match(/^\s*-\s*name:\s*(.+)$/);
       if (sm) {
-        if (cur) listeners.push(cur);
-        cur = { name: unquoteYaml(sm[1]).trim(), port: null, proxy: '', listen: '127.0.0.1' };
+        if (cur) rawListeners.push(cur);
+        cur = { name: unquoteYaml(sm[1]).trim(), port: null, proxy: '', rule: null, listen: '127.0.0.1' };
         continue;
       }
       if (!cur) continue;
@@ -69,10 +122,50 @@ function getBindingsInfo() {
       const v = unquoteYaml(kv[2]).trim();
       if (k === 'port') cur.port = Number(v);
       else if (k === 'proxy') cur.proxy = v;
+      else if (k === 'rule') cur.rule = v || null;
       else if (k === 'listen') cur.listen = v;
     }
-    if (cur) listeners.push(cur);
+    if (cur) rawListeners.push(cur);
   } catch { /* ignore */ }
+
+  const blockedDomainsSet = new Set();
+  const listeners = rawListeners
+    .filter((l) => Number.isFinite(l.port) && l.port > 0)
+    .map((l) => {
+      const ruleName = l.rule || null;
+      const sr = ruleName ? subRules.get(ruleName) : null;
+      const proxy = l.proxy || sr?.match || '';
+      const telemetryBlocked = Boolean(!l.proxy && sr?.telemetryBlocked);
+      if (!l.proxy && sr) {
+        for (const d of sr.blockedDomains) blockedDomainsSet.add(d);
+      }
+      return {
+        ...l,
+        rule: ruleName,
+        proxy,
+        telemetryBlocked,
+      };
+    });
+
+  const blockedDomains = Array.from(blockedDomainsSet);
+  return {
+    listeners,
+    subRules: {
+      active: listeners.some((l) => l.telemetryBlocked),
+      blockedDomainCount: blockedDomains.length,
+      blockedDomains,
+    },
+  };
+}
+
+/**
+ * Read only safe non-secret listener bindings from Mihomo config.yaml
+ * and merge with Orca rotator labels / account counts from account-proxies.json.
+ */
+function getBindingsInfo() {
+  const { listeners, subRules } = readListenerBindings();
+  const byInbound = {};
+  const byPort = {};
 
   let rotator = null;
   try {
@@ -90,23 +183,23 @@ function getBindingsInfo() {
     accountCounts[u] = (accountCounts[u] || 0) + 1;
   }
 
-  const enriched = listeners
-    .filter((l) => Number.isFinite(l.port) && l.port > 0)
-    .map((l) => {
-      const url = `http://127.0.0.1:${l.port}`;
-      const rec = {
-        name: l.name,
-        port: l.port,
-        url,
-        proxy: l.proxy,
-        label: poolLabels[url] || '',
-        accounts: accountCounts[url] || 0,
-        isActiveAgy: rotator?.activeProxy?.url === url,
-      };
-      byInbound[l.name] = rec;
-      byPort[String(l.port)] = rec;
-      return rec;
-    });
+  const enriched = listeners.map((l) => {
+    const url = `http://127.0.0.1:${l.port}`;
+    const rec = {
+      name: l.name,
+      port: l.port,
+      url,
+      proxy: l.proxy,
+      rule: l.rule,
+      telemetryBlocked: l.telemetryBlocked,
+      label: poolLabels[url] || '',
+      accounts: accountCounts[url] || 0,
+      isActiveAgy: rotator?.activeProxy?.url === url,
+    };
+    byInbound[l.name] = rec;
+    byPort[String(l.port)] = rec;
+    return rec;
+  });
 
   return {
     ok: enriched.length > 0,
@@ -115,6 +208,7 @@ function getBindingsInfo() {
     defaultUrl: rotator?.defaultUrl || '',
     defaultAccounts: accountCounts[rotator?.defaultUrl || ''] || 0,
     listeners: enriched,
+    subRules,
     byInbound,
     byPort,
   };
@@ -149,26 +243,68 @@ async function getSubInfo() {
   }
 }
 
-async function getMihomoLive() {
+async function getMihomoLive(subRulesInfo = null) {
+  const subRulesActive = Boolean(subRulesInfo?.active);
+  const subRulesBlockedDomainCount = Number(subRulesInfo?.blockedDomainCount || 0);
+  const subRulesBlockedDomains = Array.isArray(subRulesInfo?.blockedDomains) ? subRulesInfo.blockedDomains : [];
   try {
     const res = await fetch(`${MIHOMO_API}/connections`, { signal: AbortSignal.timeout(2000) });
     const j = await res.json();
     const byInbound = {};
     const byPort = {};
+    const hostMap = new Map();
     const conns = (j.connections || []).map((c) => {
       const inbound = c.metadata?.inboundName || 'unknown';
       const inboundPort = Number(c.metadata?.inboundPort || 0);
+      const host = String(c.metadata?.host || c.metadata?.destinationIP || '');
+      const chainsArr = Array.isArray(c.chains) ? c.chains.map(String) : [];
+      const chain = chainsArr.join(' → ');
+      const upload = Number(c.upload || 0);
+      const download = Number(c.download || 0);
+      const isRejectChain = chainsArr.some((x) => /^REJECT(?:-|$)/i.test(x.trim()));
+      const isTelemetryHost = TELEMETRY_HOSTS.has(host.toLowerCase());
+      if (isRejectChain) {
+        recordTelemetryBlocked(c.id, host);
+      }
+
       byInbound[inbound] = (byInbound[inbound] || 0) + 1;
       if (inboundPort > 0) byPort[String(inboundPort)] = (byPort[String(inboundPort)] || 0) + 1;
+
+      const hostKey = host || '(unknown)';
+      let entry = hostMap.get(hostKey);
+      if (!entry) {
+        entry = { host: hostKey, count: 0, upload: 0, download: 0, chainsSet: new Set(), blockedCount: 0, telemetry: isTelemetryHost };
+        hostMap.set(hostKey, entry);
+      }
+      entry.count += 1;
+      entry.upload += upload;
+      entry.download += download;
+      if (chain) entry.chainsSet.add(chain);
+      if (isRejectChain) entry.blockedCount += 1;
+
       return {
-        host: c.metadata?.host || c.metadata?.destinationIP || '',
+        host,
         inbound,
         inboundPort: inboundPort || null,
-        chain: (c.chains || []).join(' → '),
-        upload: c.upload || 0,
-        download: c.download || 0,
+        chain,
+        upload,
+        download,
+        blocked: isRejectChain,
       };
     });
+
+    const byHost = Array.from(hostMap.values())
+      .map((e) => ({
+        host: e.host,
+        count: e.count,
+        upload: e.upload,
+        download: e.download,
+        chains: Array.from(e.chainsSet),
+        blocked: e.count > 0 && e.blockedCount === e.count,
+      }))
+      .sort((a, b) => (b.upload - a.upload) || (b.download - a.download) || (b.count - a.count))
+      .slice(0, 15);
+
     return {
       ok: true,
       uploadTotal: j.uploadTotal || 0,
@@ -176,10 +312,27 @@ async function getMihomoLive() {
       activeCount: conns.length,
       byInbound,
       byPort,
+      byHost,
+      telemetryBlockedCount: telemetryBlockedOverflow + telemetryBlockedConns.size,
+      subRulesActive,
+      subRulesBlockedDomainCount,
+      subRulesBlockedDomains,
       connections: conns.slice(0, 40),
     };
   } catch (err) {
-    return { ok: false, error: String(err.message || err), activeCount: 0, byInbound: {}, byPort: {}, connections: [] };
+    return {
+      ok: false,
+      error: String(err.message || err),
+      activeCount: 0,
+      byInbound: {},
+      byPort: {},
+      byHost: [],
+      telemetryBlockedCount: telemetryBlockedOverflow + telemetryBlockedConns.size,
+      subRulesActive,
+      subRulesBlockedDomainCount,
+      subRulesBlockedDomains,
+      connections: [],
+    };
   }
 }
 
@@ -441,6 +594,7 @@ const HTML = `<!doctype html>
   .tag.tnt { color: var(--tnt); border-color: rgba(255,166,87,0.35); background: rgba(255,166,87,0.08); }
   .tag.jp { color: #79c0ff; border-color: rgba(88,166,255,0.35); background: rgba(88,166,255,0.08); }
   .tag.ok { color: var(--ok); border-color: rgba(63,185,80,0.35); background: rgba(63,185,80,0.08); }
+  .tag.warn { color: var(--warn); border-color: rgba(210,153,34,0.40); background: rgba(210,153,34,0.10); }
   .tag.bad { color: var(--bad); border-color: rgba(248,81,73,0.35); background: rgba(248,81,73,0.08); }
   .tag.muted { color: var(--muted); }
 
@@ -461,6 +615,9 @@ const HTML = `<!doctype html>
   tbody tr:last-child td { border-bottom: none; }
   tbody tr:hover td { background: rgba(255,255,255,0.025); }
   tbody tr.active-row td { background: rgba(88,166,255,0.08); }
+  tbody tr.host-telemetry td { background: rgba(248,81,73,0.10); }
+  tbody tr.host-blocked td { background: rgba(63,185,80,0.06); }
+  tbody tr.host-high-up td { background: rgba(210,153,34,0.09); }
   th.num, td.num { text-align: right; padding-right: 4px; font-variant-numeric: tabular-nums; }
   th.num + th:not(.num), td.num + td:not(.num) { padding-left: 16px; }
   .empty-cell { color: var(--muted); text-align: center; padding: 18px 0 !important; font-size: 12px; }
@@ -607,6 +764,23 @@ const HTML = `<!doctype html>
         </table>
       </div>
     </section>
+
+    <!-- Row 4: 12 -->
+    <section class="card span-12">
+      <div class="card-hd">
+        <h2>域名实时上传榜（防偷跑监控）</h2>
+        <div class="card-hd-right">
+          <span class="tag warn" id="telemetryRuleBadge">未开启拦截</span>
+          <span class="tag muted mono" id="telemetryBlockedBadge">已拦截遥测连接 0 次</span>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>域名</th><th class="num">连接数</th><th class="num">上传</th><th class="num">下载</th><th>出口节点</th></tr></thead>
+          <tbody id="byHostBody"><tr><td colspan="5" class="empty-cell">当前无活跃连接</td></tr></tbody>
+        </table>
+      </div>
+    </section>
   </main>
 </div>
 <script>
@@ -618,7 +792,7 @@ const fmtB = (b) => {
   if (b >= 1024) return (b / 1024).toFixed(1) + ' KB';
   return b + ' B';
 };
-const esc = (s) => String(s ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const badgeProc = (name) => {
   const n = String(name || '');
   if (/chatgpt/i.test(n)) return 'ChatGPT';
@@ -659,6 +833,48 @@ function renderConnections(d) {
         + '</tr>'
       ).join('')
     : '<tr><td colspan="4" class="empty-cell">' + (q ? '无匹配连接' : '当前无活跃连接') + '</td></tr>';
+}
+
+function renderByHost(d) {
+  const ruleBadge = document.getElementById('telemetryRuleBadge');
+  const blockedBadge = document.getElementById('telemetryBlockedBadge');
+  const active = Boolean(d?.live?.subRulesActive);
+  const domainCnt = Number(d?.live?.subRulesBlockedDomainCount || 0);
+  const blockedCnt = Number(d?.live?.telemetryBlockedCount || 0);
+  ruleBadge.className = 'tag ' + (active ? 'ok' : 'warn');
+  ruleBadge.textContent = active
+    ? ('遥测拦截已开启' + (domainCnt > 0 ? ' · ' + domainCnt + ' 域名' : ''))
+    : '未开启拦截';
+  blockedBadge.className = 'tag mono ' + (blockedCnt > 0 ? 'ok' : 'muted');
+  blockedBadge.textContent = '已拦截遥测连接 ' + blockedCnt + ' 次';
+
+  const rows = d?.live?.byHost || [];
+  document.getElementById('byHostBody').innerHTML = rows.length
+    ? rows.map(h => {
+        const isTelemetry = /^(play|firebaselogging-pa)\\.googleapis\\.com$/i.test(String(h.host || ''));
+        const isHighUp = Number(h.upload || 0) >= ${HIGH_UPLOAD_THRESHOLD_BYTES};
+        let rowCls = '';
+        let badge = '';
+        if (h.blocked) {
+          rowCls = 'host-blocked';
+          badge = ' <span class="tag ok">REJECT</span>';
+        } else if (isTelemetry) {
+          rowCls = 'host-telemetry';
+          badge = ' <span class="tag bad">遥测未拦</span>';
+        } else if (isHighUp) {
+          rowCls = 'host-high-up';
+          badge = ' <span class="tag warn">高上传</span>';
+        }
+        const chainsText = Array.isArray(h.chains) && h.chains.length ? h.chains.join(' / ') : '—';
+        return '<tr class="' + rowCls + '">'
+          + '<td class="mono truncate" title="' + esc(h.host) + '">' + esc(h.host) + badge + '</td>'
+          + '<td class="num mono">' + Number(h.count || 0) + '</td>'
+          + '<td class="num mono"><strong>' + fmtB(h.upload) + '</strong></td>'
+          + '<td class="num mono muted">' + fmtB(h.download) + '</td>'
+          + '<td class="truncate" title="' + esc(chainsText) + '">' + esc(chainsText) + '</td>'
+          + '</tr>';
+      }).join('')
+    : '<tr><td colspan="5" class="empty-cell">当前无活跃连接</td></tr>';
 }
 
 async function refresh() {
@@ -764,6 +980,7 @@ async function refresh() {
       : '<tr><td colspan="5" class="empty-cell">读取失败</td></tr>';
 
     renderConnections(d);
+    renderByHost(d);
   } catch (e) {
     document.getElementById('liveDot').className = 'dot off';
     document.getElementById('updatedAt').textContent = '刷新失败: ' + e;
@@ -786,7 +1003,7 @@ const server = http.createServer(async (req, res) => {
     const bindings = getBindingsInfo();
     const [sub, live, gw, sys] = await Promise.all([
       getSubInfo(),
-      getMihomoLive(),
+      getMihomoLive(bindings.subRules),
       getGeminiWebPool(),
       getSystemSnapshot(),
     ]);

@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $exe = Join-Path $dir 'mihomo.exe'
 $sub = Join-Path $dir 'sub.yaml'
@@ -36,6 +36,7 @@ try {
     $text = [regex]::Replace($text, '(?m)^allow-lan:.*\r?\n', '')
     $text = [regex]::Replace($text, '(?m)^bind-address:.*\r?\n', '')
     $text = [regex]::Replace($text, '(?m)^external-controller:.*\r?\n', '')
+    $text = [regex]::Replace($text, '(?ms)^sub-rules:.*?(?=^\S|\z)', '')
     $text = [regex]::Replace($text, '(?ms)^listeners:.*?(?=^\S|\z)', '')
 
     $header = @"
@@ -45,52 +46,132 @@ bind-address: 127.0.0.1
 external-controller: '127.0.0.1:19090'
 "@
 
-    # Preserve existing listener node bindings across subscription updates if all bound proxies still exist.
-    $defaultListeners = @"
+    function Unquote-YamlValue([string]$raw) {
+        $s = [string]$raw
+        $s = $s.Trim()
+        if ($s.Length -ge 2 -and $s.StartsWith('"') -and $s.EndsWith('"')) {
+            return ($s.Substring(1, $s.Length - 2) -replace '\\(["\\])', '$1')
+        }
+        if ($s.Length -ge 2 -and $s.StartsWith("'") -and $s.EndsWith("'")) {
+            return ($s.Substring(1, $s.Length - 2) -replace "''", "'")
+        }
+        return $s
+    }
 
-listeners:
-  - name: jp-1x-1
-    type: mixed
-    listen: 127.0.0.1
-    port: 17891
-    proxy: "高速隧道1x-日本-1"
-  - name: jp-1x-2
-    type: mixed
-    listen: 127.0.0.1
-    port: 17892
-    proxy: "高速隧道1x-日本-2"
-  - name: jp-1x-3
-    type: mixed
-    listen: 127.0.0.1
-    port: 17893
-    proxy: "高速隧道1x-日本-3"
-  - name: jp-1x-4
-    type: mixed
-    listen: 127.0.0.1
-    port: 17894
-    proxy: "高速隧道1x-日本-4"
-"@
+    function Quote-YamlDouble([string]$value) {
+        $escaped = ([string]$value).Replace('\', '\\').Replace('"', '\"')
+        return '"' + $escaped + '"'
+    }
 
-    $listeners = $defaultListeners
+    # Preserve existing listener node bindings across subscription updates (supports both legacy proxy: and sub-rules rule:).
+    $targetPorts = @(17891, 17892, 17893, 17894)
+    $bindings = @{
+        '17891' = '高速隧道1x-日本-1'
+        '17892' = '高速隧道1x-日本-2'
+        '17893' = '高速隧道1x-日本-3'
+        '17894' = '高速隧道1x-日本-4'
+    }
+
     if (Test-Path $cfg) {
         $oldRaw = [System.IO.File]::ReadAllText($cfg, [System.Text.Encoding]::UTF8)
+        $oldSubRules = @{}
+        $oldSubMatch = [regex]::Match($oldRaw, '(?ms)^sub-rules:.*?(?=^\S|\z)')
+        if ($oldSubMatch.Success) {
+            $curRule = ''
+            foreach ($line in ($oldSubMatch.Value -split '\r?\n')) {
+                if ($line -match '^sub-rules:\s*$') { continue }
+                if ($line -match '^\s*(?:#.*)?$') { continue }
+                if ($line -notmatch '^\s*-\s') {
+                    $keyM = [regex]::Match($line, '^\s+(''(?:[^'']|'''')*''|"(?:[^"\\]|\\.)*"|[a-zA-Z0-9_.:-]+):\s*$')
+                    if ($keyM.Success) {
+                        $curRule = (Unquote-YamlValue $keyM.Groups[1].Value).Trim()
+                    }
+                    continue
+                }
+                if (-not $curRule) { continue }
+                $itemM = [regex]::Match($line, '^\s*-\s+(.+)$')
+                if (-not $itemM.Success) { continue }
+                $ruleText = (Unquote-YamlValue $itemM.Groups[1].Value).Trim()
+                $mm = [regex]::Match($ruleText, '(?i)^MATCH\s*,\s*(.+)$')
+                if ($mm.Success -and -not $oldSubRules.ContainsKey($curRule)) {
+                    $oldSubRules[$curRule] = (Unquote-YamlValue $mm.Groups[1].Value).Trim()
+                }
+            }
+        }
+
         $oldMatch = [regex]::Match($oldRaw, '(?ms)^listeners:.*?(?=^\S|\z)')
         if ($oldMatch.Success) {
-            $boundNames = [regex]::Matches($oldMatch.Value, '(?m)^\s+proxy:\s*["'']?([^"''\r\n]+)["'']?\s*$') | ForEach-Object { $_.Groups[1].Value.Trim() }
-            $allPresent = ($boundNames.Count -gt 0)
-            foreach ($bn in $boundNames) {
-                if ($text -notmatch [regex]::Escape($bn)) {
-                    $allPresent = $false
-                    break
+            $oldListeners = @()
+            $curListener = $null
+            foreach ($line in ($oldMatch.Value -split '\r?\n')) {
+                if ($line -match '^listeners:\s*$') { continue }
+                $sm = [regex]::Match($line, '^\s*-\s*name:\s*(.+)$')
+                if ($sm.Success) {
+                    if ($curListener) { $oldListeners += $curListener }
+                    $curListener = @{ port = 0; proxy = ''; rule = '' }
+                    continue
+                }
+                if (-not $curListener) { continue }
+                $kv = [regex]::Match($line, '^\s+([a-zA-Z0-9_-]+):\s*(.+)$')
+                if (-not $kv.Success) { continue }
+                $k = $kv.Groups[1].Value
+                $v = (Unquote-YamlValue $kv.Groups[2].Value).Trim()
+                if ($k -eq 'port') { $curListener.port = [int]$v }
+                elseif ($k -eq 'proxy') { $curListener.proxy = $v }
+                elseif ($k -eq 'rule') { $curListener.rule = $v }
+            }
+            if ($curListener) { $oldListeners += $curListener }
+
+            $oldBindings = @{}
+            $resolvedCount = 0
+            foreach ($l in $oldListeners) {
+                $bound = if ($l.proxy) { $l.proxy } elseif ($l.rule -and $oldSubRules.ContainsKey($l.rule)) { $oldSubRules[$l.rule] } else { '' }
+                if ($l.port -gt 0 -and $bound) {
+                    $oldBindings[[string]$l.port] = $bound
+                    $resolvedCount += 1
+                }
+            }
+
+            $allPresent = ($oldListeners.Count -gt 0 -and $resolvedCount -eq $oldListeners.Count -and $oldBindings.Count -gt 0)
+            if ($allPresent) {
+                foreach ($bn in $oldBindings.Values) {
+                    if ($text -notmatch [regex]::Escape($bn)) {
+                        $allPresent = $false
+                        break
+                    }
                 }
             }
             if ($allPresent) {
-                $listeners = "`r`n" + $oldMatch.Value.TrimEnd()
+                foreach ($p in $targetPorts) {
+                    $pk = [string]$p
+                    if ($oldBindings.ContainsKey($pk)) {
+                        $bindings[$pk] = $oldBindings[$pk]
+                    }
+                }
             }
         }
     }
 
-    $final = $header + "`r`n" + $text.TrimStart() + "`r`n" + $listeners.TrimStart() + "`r`n"
+    $subRuleLines = @('sub-rules:')
+    $listenerLines = @('listeners:')
+    for ($i = 0; $i -lt $targetPorts.Count; $i++) {
+        $idx = $i + 1
+        $port = $targetPorts[$i]
+        $ruleName = "agy-jp-$idx"
+        $proxyQuoted = Quote-YamlDouble $bindings[[string]$port]
+        $subRuleLines += "  ${ruleName}:"
+        $subRuleLines += '    - DOMAIN,play.googleapis.com,REJECT'
+        $subRuleLines += '    - DOMAIN,firebaselogging-pa.googleapis.com,REJECT'
+        $subRuleLines += "    - MATCH,$proxyQuoted"
+        $listenerLines += "  - name: jp-1x-$idx"
+        $listenerLines += '    type: mixed'
+        $listenerLines += '    listen: 127.0.0.1'
+        $listenerLines += "    port: $port"
+        $listenerLines += "    rule: $ruleName"
+    }
+    $routingBlock = ($subRuleLines + $listenerLines) -join "`r`n"
+
+    $final = $header + "`r`n" + $text.TrimStart() + "`r`n" + $routingBlock + "`r`n"
     [System.IO.File]::WriteAllText($cfgTmp, $final, (New-Object System.Text.UTF8Encoding($false)))
 
     & $exe -t -d $dir -f $cfgTmp | Out-Null

@@ -438,3 +438,128 @@ test('probeWithRetries retries transient failures up to maxRetries and returns r
   assert.equal(stillDead.ok, false);
   assert.equal(stillDead.attempts, 3);
 });
+
+const SAMPLE_SUB_RULES_YAML = [
+  'mixed-port: 0',
+  'allow-lan: false',
+  'bind-address: 127.0.0.1',
+  "external-controller: '127.0.0.1:19090'",
+  'proxies:',
+  '  - { name: 高速隧道1x-日本-1, type: anytls, server: secret.example, port: 3, password: super-secret-password }',
+  '  - { name: 高速隧道1x-日本-2, type: anytls, server: secret.example, port: 4, password: super-secret-password }',
+  '  - { name: 高速隧道1x-台湾-1, type: anytls, server: secret.example, port: 5, password: super-secret-password }',
+  '  - { name: 高速隧道1x-美国-3, type: anytls, server: secret.example, port: 7, password: super-secret-password }',
+  'sub-rules:',
+  '  agy-jp-1:',
+  '    - DOMAIN,play.googleapis.com,REJECT',
+  '    - DOMAIN,firebaselogging-pa.googleapis.com,REJECT',
+  '    - MATCH,"高速隧道1x-日本-1"',
+  '  agy-jp-2:',
+  '    - DOMAIN,play.googleapis.com,REJECT',
+  '    - MATCH,高速隧道1x-日本-2',
+  '  agy-jp-3:',
+  '    - MATCH,\'高速隧道1x-台湾-1\'',
+  'listeners:',
+  '  - name: jp-1x-1',
+  '    type: mixed',
+  '    listen: 127.0.0.1',
+  '    port: 17891',
+  '    rule: agy-jp-1',
+  '  - name: jp-1x-2',
+  '    type: mixed',
+  '    listen: 127.0.0.1',
+  '    port: 17892',
+  '    rule: agy-jp-2',
+  '  - name: jp-1x-3',
+  '    type: mixed',
+  '    listen: 127.0.0.1',
+  '    port: 17893',
+  '    rule: agy-jp-3',
+  '  - name: jp-1x-4',
+  '    type: mixed',
+  '    listen: 127.0.0.1',
+  '    port: 17894',
+  '    proxy: "高速隧道1x-美国-3"',
+].join('\n');
+
+test('parseMihomoConfig resolves sub-rules MATCH targets, telemetryBlocked, and mixed legacy listeners', () => {
+  const parsed = parseMihomoConfig(SAMPLE_SUB_RULES_YAML);
+  assert.equal(parsed.listeners.length, 4);
+
+  const l1 = parsed.listeners.find((l) => l.port === 17891);
+  assert.equal(l1.rule, 'agy-jp-1');
+  assert.equal(l1.proxy, '高速隧道1x-日本-1');
+  assert.equal(l1.telemetryBlocked, true);
+
+  const l2 = parsed.listeners.find((l) => l.port === 17892);
+  assert.equal(l2.rule, 'agy-jp-2');
+  assert.equal(l2.proxy, '高速隧道1x-日本-2');
+  assert.equal(l2.telemetryBlocked, true);
+
+  const l3 = parsed.listeners.find((l) => l.port === 17893);
+  assert.equal(l3.rule, 'agy-jp-3');
+  assert.equal(l3.proxy, '高速隧道1x-台湾-1');
+  assert.equal(l3.telemetryBlocked, false);
+
+  const l4 = parsed.listeners.find((l) => l.port === 17894);
+  assert.equal(l4.rule, null);
+  assert.equal(l4.proxy, '高速隧道1x-美国-3');
+  assert.equal(l4.telemetryBlocked, false);
+
+  assert.deepEqual(parsed.subRules['agy-jp-1'].blockedDomains, [
+    'play.googleapis.com',
+    'firebaselogging-pa.googleapis.com',
+  ]);
+
+  // Works even when listeners appear before sub-rules.
+  const reversed = [
+    'listeners:',
+    '  - name: jp-1x-1',
+    '    type: mixed',
+    '    listen: 127.0.0.1',
+    '    port: 17891',
+    '    rule: agy-jp-1',
+    'sub-rules:',
+    '  agy-jp-1:',
+    '    - DOMAIN,play.googleapis.com,REJECT',
+    '    - MATCH,"高速隧道1x-日本-1"',
+  ].join('\n');
+  const revParsed = parseMihomoConfig(reversed);
+  assert.equal(revParsed.listeners[0].proxy, '高速隧道1x-日本-1');
+  assert.equal(revParsed.listeners[0].telemetryBlocked, true);
+
+  // Legacy-only config reports rule=null and telemetryBlocked=false.
+  const legacyParsed = parseMihomoConfig(SAMPLE_YAML);
+  assert.equal(legacyParsed.listeners[0].rule, null);
+  assert.equal(legacyParsed.listeners[0].telemetryBlocked, false);
+});
+
+test('updateMihomoListenersYaml updates sub-rules MATCH in place while preserving REJECT rules and CRLF', () => {
+  const crlfYaml = SAMPLE_SUB_RULES_YAML.replace(/\n/g, '\r\n');
+  const valid = new Set(parseMihomoConfig(crlfYaml, { includeHk: true }).allProxyNames);
+  const res = updateMihomoListenersYaml(
+    crlfYaml,
+    [
+      { port: 17891, proxy: '高速隧道1x-台湾-1' },
+      { port: 17892, proxy: '高速隧道1x-美国-3' },
+      { port: 17894, proxy: '高速隧道1x-日本-1' },
+    ],
+    valid,
+  );
+  assert.deepEqual(res.updatedPorts, [17891, 17892, 17894]);
+  assert.equal(res.yaml.includes('\r\n'), true);
+  assert.equal(res.yaml.includes('    - DOMAIN,play.googleapis.com,REJECT\r\n'), true);
+  assert.equal(res.yaml.includes('    - DOMAIN,firebaselogging-pa.googleapis.com,REJECT\r\n'), true);
+  assert.equal(res.yaml.includes('    - MATCH,"高速隧道1x-台湾-1"\r\n'), true);
+  assert.equal(res.yaml.includes('    - MATCH,"高速隧道1x-美国-3"\r\n'), true);
+
+  const reparsed = parseMihomoConfig(res.yaml);
+  assert.equal(reparsed.listeners.find((l) => l.port === 17891).proxy, '高速隧道1x-台湾-1');
+  assert.equal(reparsed.listeners.find((l) => l.port === 17891).telemetryBlocked, true);
+  assert.equal(reparsed.listeners.find((l) => l.port === 17892).proxy, '高速隧道1x-美国-3');
+  assert.equal(reparsed.listeners.find((l) => l.port === 17893).proxy, '高速隧道1x-台湾-1');
+  assert.equal(reparsed.listeners.find((l) => l.port === 17894).proxy, '高速隧道1x-日本-1');
+
+  assert.throws(() => updateMihomoListenersYaml(crlfYaml, [{ port: 17891, proxy: '不存在节点' }], valid));
+  assert.throws(() => updateMihomoListenersYaml(crlfYaml, [{ port: 19999, proxy: '高速隧道1x-日本-1' }], valid));
+});
