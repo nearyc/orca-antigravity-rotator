@@ -20,6 +20,7 @@ export const DEFAULT_IQ_CONFIG = Object.freeze({
   retestDelayMinutes: 2,
   confirmDegradedStreak: 2,
   recoveryRequiredStreak: 3,
+  maxRetestAttempts: 6,
   quarantineDays: 3,
   degradedTag: '弱智',
   quarantineTag: '隔离3天',
@@ -45,6 +46,7 @@ export function sanitizeIqConfig(input, prev = DEFAULT_IQ_CONFIG) {
   if (input.retestDelayMinutes !== undefined) next.retestDelayMinutes = clampInt(input.retestDelayMinutes, 1, 60, next.retestDelayMinutes);
   if (input.confirmDegradedStreak !== undefined) next.confirmDegradedStreak = clampInt(input.confirmDegradedStreak, 1, 5, next.confirmDegradedStreak);
   if (input.recoveryRequiredStreak !== undefined) next.recoveryRequiredStreak = clampInt(input.recoveryRequiredStreak, 2, 5, next.recoveryRequiredStreak);
+  if (input.maxRetestAttempts !== undefined) next.maxRetestAttempts = clampInt(input.maxRetestAttempts, 1, 20, next.maxRetestAttempts);
   if (input.quarantineDays !== undefined) next.quarantineDays = clampInt(input.quarantineDays, 1, 30, next.quarantineDays);
   if (typeof input.degradedTag === 'string' && cleanText(input.degradedTag)) next.degradedTag = cleanText(input.degradedTag);
   if (typeof input.quarantineTag === 'string' && cleanText(input.quarantineTag)) next.quarantineTag = cleanText(input.quarantineTag);
@@ -189,6 +191,7 @@ function defaultAccountRecord() {
     status: 'healthy',
     degradedStreak: 0,
     passStreak: 0,
+    retestAttempts: 0,
     nextCheckAt: null,
     quarantineUntil: null,
     quarantineCount: 0,
@@ -211,6 +214,7 @@ function sanitizeAccountRecord(raw) {
     status,
     degradedStreak: Number.isFinite(raw.degradedStreak) && raw.degradedStreak >= 0 ? Math.floor(raw.degradedStreak) : 0,
     passStreak: Number.isFinite(raw.passStreak) && raw.passStreak >= 0 ? Math.floor(raw.passStreak) : 0,
+    retestAttempts: Number.isFinite(raw.retestAttempts) && raw.retestAttempts >= 0 ? Math.floor(raw.retestAttempts) : 0,
     nextCheckAt: Number.isFinite(raw.nextCheckAt) && raw.nextCheckAt > 0 ? raw.nextCheckAt : null,
     quarantineUntil: Number.isFinite(raw.quarantineUntil) && raw.quarantineUntil > 0 ? raw.quarantineUntil : null,
     quarantineCount: Number.isFinite(raw.quarantineCount) && raw.quarantineCount >= 0 ? Math.floor(raw.quarantineCount) : 0,
@@ -469,6 +473,7 @@ export function createCodexIqMonitor({
         rec.status = 'retesting';
         rec.degradedStreak = 0;
         rec.passStreak = 0;
+        rec.retestAttempts = 0;
         rec.nextCheckAt = at + retestMs;
         onPoolChanged();
         emitLog('degraded', accountId, `${label} 初判降智（${cls.detectedModel || cls.status}），已移出池并打标「${config.degradedTag}」，${config.retestDelayMinutes}m 后复测`, { batchId: outcome.batchId });
@@ -478,23 +483,28 @@ export function createCodexIqMonitor({
     }
 
     if (rec.status === 'retesting') {
+      rec.retestAttempts = (rec.retestAttempts || 0) + 1;
       if (cls.verdict === 'degraded') {
         rec.degradedStreak += 1;
         rec.passStreak = 0;
         if (rec.degradedStreak >= config.confirmDegradedStreak) {
           await enterQuarantine(accountId, label, rec, at, cls, outcome.batchId, '复测连续降智确认隔离');
+        } else if (rec.retestAttempts >= config.maxRetestAttempts) {
+          await enterQuarantine(accountId, label, rec, at, cls, outcome.batchId, `复测已达上限 ${rec.retestAttempts}/${config.maxRetestAttempts} 次仍未通过，确认隔离`);
         } else {
           rec.nextCheckAt = at + retestMs;
-          emitLog('degraded', accountId, `${label} 复测降智（${rec.degradedStreak}/${config.confirmDegradedStreak}），${config.retestDelayMinutes}m 后继续复测`, { batchId: outcome.batchId });
+          emitLog('degraded', accountId, `${label} 复测降智（${rec.degradedStreak}/${config.confirmDegradedStreak}，第 ${rec.retestAttempts}/${config.maxRetestAttempts} 次），${config.retestDelayMinutes}m 后继续复测`, { batchId: outcome.batchId });
         }
       } else {
         rec.passStreak += 1;
         rec.degradedStreak = 0;
         if (rec.passStreak >= config.recoveryRequiredStreak) {
           await restoreToHealthy(accountId, label, rec, at, outcome.batchId, `复测连续 ${rec.passStreak} 次全真，已回池`);
+        } else if (rec.retestAttempts >= config.maxRetestAttempts) {
+          await enterQuarantine(accountId, label, rec, at, cls, outcome.batchId, `复测震荡超限 ${rec.retestAttempts}/${config.maxRetestAttempts} 次未达连续 ${config.recoveryRequiredStreak} 次全真，确认隔离`);
         } else {
           rec.nextCheckAt = at + retestMs;
-          emitLog('pass', accountId, `${label} 复测通过（${rec.passStreak}/${config.recoveryRequiredStreak}），继续验证`, { batchId: outcome.batchId });
+          emitLog('pass', accountId, `${label} 复测通过（${rec.passStreak}/${config.recoveryRequiredStreak}，第 ${rec.retestAttempts}/${config.maxRetestAttempts} 次），继续验证`, { batchId: outcome.batchId });
         }
       }
       return;
@@ -531,6 +541,7 @@ export function createCodexIqMonitor({
     rec.frequentOffender = computeFrequentOffender(rec.quarantineTimestamps, at);
     rec.passStreak = 0;
     rec.degradedStreak = 0;
+    rec.retestAttempts = 0;
     onPoolChanged();
     const offenderNote = rec.frequentOffender ? '（惯犯）' : '';
     emitLog('quarantine', accountId, `${label} ${reasonPrefix}${offenderNote}（${cls.detectedModel || cls.status}），隔离 ${config.quarantineDays} 天`, { batchId });
@@ -552,6 +563,7 @@ export function createCodexIqMonitor({
     rec.status = 'healthy';
     rec.degradedStreak = 0;
     rec.passStreak = 0;
+    rec.retestAttempts = 0;
     rec.quarantineUntil = null;
     rec.nextCheckAt = at + randomIntervalMs();
     onPoolChanged();
@@ -571,6 +583,7 @@ export function createCodexIqMonitor({
         rec.quarantineUntil = null;
         rec.passStreak = 0;
         rec.degradedStreak = 0;
+        rec.retestAttempts = 0;
         rec.nextCheckAt = at;
         changed = true;
         emitLog('revive_start', id, `${id} 隔离期满，进入复活 ${config.recoveryRequiredStreak} 连测阶段`);
@@ -605,6 +618,8 @@ export function createCodexIqMonitor({
       const rec = ensureRecord(acc.id);
       if (rec.status === 'quarantined') continue;
       if (rec.status === 'retesting' || rec.status === 'reviving') {
+        const fiveRem = acc.fiveHour?.valid ? acc.fiveHour.remaining : null;
+        if (Number.isFinite(fiveRem) && fiveRem < 5) continue;
         if (rec.nextCheckAt === null || at >= rec.nextCheckAt) {
           dueRetest.push({ account: acc, dueAt: rec.nextCheckAt ?? 0 });
         }
@@ -732,6 +747,7 @@ export function createCodexIqMonitor({
     rec.quarantineUntil = null;
     rec.passStreak = 0;
     rec.degradedStreak = 0;
+    rec.retestAttempts = 0;
     rec.nextCheckAt = now();
     await persist();
     emitLog('revive_start', accountId, `手动提前结束隔离，立即开始 ${config.recoveryRequiredStreak} 连测复活：${accountId}`);

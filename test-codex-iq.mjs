@@ -473,3 +473,211 @@ test('createWorker registers all Codex IQ & q1 IPC handlers cleanly', async (t) 
     assert.ok(mock.handlers.has(name), `Missing IPC handler ${name}`);
   }
 });
+
+test('R2 [P1-1/P1-2]: managed mode overrides source=orca, closes apiFallbackStats without accumulating, and guards HTML badge', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-r2-managed-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cfgPath = join(dir, 'config.toml');
+  const laPath = join(dir, 'codex_local_access.json');
+  writeFileSync(cfgPath, 'model_provider = "codex_local_access"\n', 'utf8');
+  writeFileSync(laPath, JSON.stringify({
+    enabled: true,
+    port: 2945,
+    accountIds: ['codex_p1', 'codex_p2'],
+  }), 'utf8');
+
+  let clock = NOW;
+  let cockpitReadCount = 0;
+  let orcaListCount = 0;
+  const storage = makeMemoryStorage({
+    'codex-panel-preferences': {
+      auto: true,
+      automationMode: 'plugin',
+      source: 'orca',
+      apiFallbackStats: { totalMs: 60_000, sessionStartedAt: NOW - 10 * 3_600_000, entries: 2 },
+    },
+  });
+  const mock = makeOrcaMock(storage);
+  const ctrl = createCodexController(mock.orca, {
+    codexConfigPath: cfgPath,
+    localAccessPath: laPath,
+    now: () => clock,
+    run: async () => {
+      orcaListCount += 1;
+      return {
+        codex: { accounts: [{ id: 'orca-only', email: 'o@example.test' }], activeAccountId: 'orca-only', systemDefault: { hasAuth: false, authKind: 'none' } },
+        rateLimits: {},
+      };
+    },
+    readCockpit: async () => {
+      cockpitReadCount += 1;
+      return {
+        activeAccountId: null,
+        accounts: [
+          {
+            id: 'codex_p1', email: 'p1@example.test', planType: 'plus', tags: [],
+            usage: { status: 'ok', updatedAt: clock, session: { usedPercent: 20, resetsAt: clock + DAY }, weekly: { usedPercent: 10, resetsAt: clock + DAY } },
+          },
+          {
+            id: 'codex_p2', email: 'p2@example.test', planType: 'plus', tags: [],
+            usage: { status: 'ok', updatedAt: clock, session: { usedPercent: 50, resetsAt: clock + DAY }, weekly: { usedPercent: 40, resetsAt: clock + DAY } },
+          },
+        ],
+      };
+    },
+  });
+  t.after(() => ctrl.dispose());
+
+  const st1 = await ctrl.refresh(true, false);
+  assert.equal(cockpitReadCount, 1);
+  assert.equal(st1.cockpitManaged, true);
+  assert.equal(st1.poolSummary.validCount, 2);
+  assert.equal(st1.poolSummary.fiveHourTotal, 130);
+  assert.equal(st1.poolSummary.weeklyTotal, 150);
+  assert.equal(st1.accounts.filter((a) => a.inApiPool).length, 2);
+  assert.equal(st1.apiFallbackStats.activeMs, 0);
+  assert.equal(st1.apiFallbackStats.sessionStartedAt, null);
+  assert.equal(st1.apiFallbackStats.totalMs, 60_000);
+
+  // Advance clock by 2 hours while managed; apiFallbackStats must NOT increase.
+  clock += 2 * 3_600_000;
+  const st2 = await ctrl.read();
+  assert.equal(st2.apiFallbackStats.activeMs, 0);
+  assert.equal(st2.apiFallbackStats.totalMs, 60_000);
+  assert.ok(orcaListCount <= 1); // Only used as optional identity enrichment inside Cockpit source.
+
+  const html = readFileSync(new URL('./panel/index.html', import.meta.url), 'utf8');
+  assert.match(html, /if\s*\(\s*!managed\s*&&\s*inApiMode\s*\)/);
+});
+
+test('R2 [P1-4]: retesting/reviving skip valid <5% quota, maxRetestAttempts quarantines oscillating account, and onPoolChanged refreshes tags', async (t) => {
+  let clock = NOW;
+  const storage = makeMemoryStorage();
+  const pool = new Set(['accOsc']);
+  let fiveRem = 0;
+  const verdicts = [];
+  const ops = [];
+
+  const cli = {
+    isAvailable: () => true,
+    pelicanActive: async () => null,
+    pelicanStartFingerprint: async (id) => {
+      ops.push(`start:${id}`);
+      const item = verdicts.shift() || scoredItem(id);
+      return { id: `b-${ops.length}`, finishedAt: clock, items: [item] };
+    },
+    pelicanGet: async () => null,
+    apiServiceRemove: async (ids) => { for (const id of ids) pool.delete(id); },
+    apiServiceAdd: async (ids) => { for (const id of ids) pool.add(id); },
+    accountTagsUpdate: async () => {},
+    accountGroupAdd: async () => ({ ok: false, skipped: true }),
+    accountGroupRemove: async () => ({ ok: true }),
+  };
+
+  const iq = createCodexIqMonitor({
+    storage,
+    cli,
+    now: () => clock,
+    random: () => 0,
+    pollBatchMs: 0,
+    getAccounts: () => [
+      { id: 'accOsc', label: 'accOsc', inApiPool: pool.has('accOsc'), isApiKeyAccount: false, excluded: false, fiveHour: { valid: true, remaining: fiveRem } },
+    ],
+    isManaged: () => true,
+  });
+  t.after(() => iq.dispose());
+  await iq.setConfig({ maxRetestAttempts: 6, confirmDegradedStreak: 2, recoveryRequiredStreak: 3 });
+
+  // Initial stagger & enter retesting (with sufficient quota).
+  fiveRem = 60;
+  assert.equal((await iq.runTick()).reason, 'idle');
+  clock += 30 * MIN;
+  verdicts.push(scoredItem('accOsc', { verdict: 'same_family', modelId: 'gpt-5.6-luna' }));
+  assert.equal((await iq.runTick()).verdict, 'degraded');
+  assert.equal(iq.snapshot().accounts.accOsc.status, 'retesting');
+
+  // While 5h remaining is valid and < 5% (0% and 4%), retesting MUST skip!
+  clock += 2 * MIN;
+  fiveRem = 0;
+  assert.equal((await iq.runTick()).reason, 'idle');
+  fiveRem = 4;
+  assert.equal((await iq.runTick()).reason, 'idle');
+  assert.equal(ops.length, 1);
+
+  // At 5%, retesting resumes. Oscillate pass/pass/degraded/pass/pass/degraded -> hits maxRetestAttempts=6 -> quarantine!
+  fiveRem = 5;
+  verdicts.push(
+    scoredItem('accOsc', { verdict: 'match', modelId: 'gpt-6.3-astra' }), // attempt 1: pass 1
+    scoredItem('accOsc', { verdict: 'match', modelId: 'gpt-6.3-astra' }), // attempt 2: pass 2
+    scoredItem('accOsc', { verdict: 'same_family', modelId: 'gpt-5.6-luna' }), // attempt 3: degraded 1
+    scoredItem('accOsc', { verdict: 'match', modelId: 'gpt-6.3-astra' }), // attempt 4: pass 1
+    scoredItem('accOsc', { verdict: 'match', modelId: 'gpt-6.3-astra' }), // attempt 5: pass 2
+    scoredItem('accOsc', { verdict: 'same_family', modelId: 'gpt-5.6-luna' }), // attempt 6: maxRetestAttempts -> quarantine
+  );
+  for (let i = 0; i < 6; i++) {
+    clock += 2 * MIN;
+    await iq.runTick();
+  }
+  assert.equal(iq.snapshot().accounts.accOsc.status, 'quarantined');
+  assert.equal(iq.snapshot().accounts.accOsc.quarantineCount, 1);
+  assert.equal(iq.snapshot().accounts.accOsc.retestAttempts, 0);
+
+  // Verify reviving also skips valid < 5% quota.
+  clock += 3 * DAY;
+  fiveRem = 2;
+  assert.equal((await iq.runTick()).reason, 'idle');
+  assert.equal(iq.snapshot().accounts.accOsc.status, 'reviving');
+
+  // Verify controller onPoolChanged immediately triggers refresh so updated Cockpit tags appear on cards!
+  const dir = mkdtempSync(join(tmpdir(), 'codex-r2-tags-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cfgPath = join(dir, 'config.toml');
+  const laPath = join(dir, 'codex_local_access.json');
+  writeFileSync(cfgPath, 'model_provider = "codex_local_access"\n', 'utf8');
+  writeFileSync(laPath, JSON.stringify({ enabled: true, port: 2945, accountIds: ['codex_t1'] }), 'utf8');
+
+  let cockpitTags = [];
+  let cockpitCalls = 0;
+  const ctrlStorage = makeMemoryStorage({ 'codex-panel-preferences': { source: 'cockpit' } });
+  const ctrlMock = makeOrcaMock(ctrlStorage);
+  const ctrl = createCodexController(ctrlMock.orca, {
+    codexConfigPath: cfgPath,
+    localAccessPath: laPath,
+    enableIqMonitor: true,
+    now: () => clock,
+    cockpitCli: {
+      isAvailable: () => true,
+      pelicanActive: async () => null,
+      pelicanStartFingerprint: async (id) => ({
+        id: 'b-tag',
+        finishedAt: clock,
+        items: [scoredItem(id, { verdict: 'same_family', modelId: 'gpt-5.6-luna' })],
+      }),
+      pelicanGet: async () => null,
+      apiServiceRemove: async () => {},
+      apiServiceAdd: async () => {},
+      accountTagsUpdate: async (_ids, { add = [] }) => { cockpitTags = [...new Set([...cockpitTags, ...add])]; },
+      accountGroupAdd: async () => ({ ok: false, skipped: true }),
+      accountGroupRemove: async () => ({ ok: true }),
+    },
+    run: async () => ({ codex: { accounts: [], activeAccountId: null, systemDefault: { hasAuth: false, authKind: 'none' } }, rateLimits: {} }),
+    readCockpit: async () => {
+      cockpitCalls += 1;
+      return {
+        activeAccountId: null,
+        accounts: [{
+          id: 'codex_t1', email: 't1@example.test', planType: 'plus', tags: [...cockpitTags],
+          usage: { status: 'ok', updatedAt: clock, session: { usedPercent: 10, resetsAt: clock + DAY }, weekly: { usedPercent: 10, resetsAt: clock + DAY } },
+        }],
+      };
+    },
+  });
+  t.after(() => ctrl.dispose());
+  await ctrl.refresh(false, false);
+  const callsBefore = cockpitCalls;
+  await ctrl.iqTestAccount('codex_t1');
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.ok(cockpitCalls > callsBefore, 'expected onPoolChanged to refresh Cockpit account tags');
+  const after = await ctrl.read();
+  assert.ok(after.accounts.find((a) => a.id === 'codex_t1').tags.includes('弱智'));
+});

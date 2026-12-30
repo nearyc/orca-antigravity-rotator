@@ -1981,7 +1981,7 @@
     }
     const extraHeroBadges = [modeBadge];
     const codexApiStats = state.apiFallbackStats ?? { totalMs: 0, activeMs: 0, entries: 0 };
-    if (inApiMode) {
+    if (!managed && inApiMode) {
       extraHeroBadges.push(node('span', `已保底 ${formatDurationMs(codexApiStats.activeMs)} · 累计 ${formatDurationMs(codexApiStats.totalMs)}`, 'badge warn'));
     }
     $('codex-api-stats-text').textContent = `API 保底累计：${formatDurationMs(codexApiStats.totalMs)}${codexApiStats.entries ? `（${codexApiStats.entries} 次）` : ''}`;

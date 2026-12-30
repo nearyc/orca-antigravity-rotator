@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { loadLmfpdExports } from './src/providers/codex/lmfpd-batch-runner.mjs';
 import {
   classifyLmfpdSample,
   createQ1Monitor,
@@ -237,4 +239,123 @@ test('q1Monitor state machine: 2x5 pass, near-miss round 3 no block, confirmed r
 
   assert.doesNotMatch(JSON.stringify([...storage.map.entries()]), /super-secret-q1-key/);
   assert.doesNotMatch(JSON.stringify(logs), /super-secret-q1-key/);
+});
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+test('R2 [P0-1/P0-2/P0-3]: warmup uses --help, loadLmfpdExports skips fpd.js & unrelated chunks, and decision=not_model flags degraded', async (t) => {
+  // P0-1: strict check that warmup uses --help rather than --version.
+  const q1Src = readFileSync(new URL('./src/providers/codex/q1-monitor.mjs', import.meta.url), 'utf8');
+  assert.match(q1Src, /'lmfpd@latest',\s*'--help'/);
+  assert.doesNotMatch(q1Src, /'lmfpd@latest',\s*'--version'/);
+
+  // P0-2: loadLmfpdExports must never import fpd.js, worker scripts, or chunks lacking required exports.
+  const dir = mkdtempSync(join(tmpdir(), 'lmfpd-loader-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const binDir = join(dir, 'bin');
+  mkdirSync(binDir, { recursive: true });
+  const cliSentinel = join(dir, 'fpd-js-executed.txt');
+  const unrelatedSentinel = join(dir, 'unrelated-executed.txt');
+
+  writeFileSync(
+    join(binDir, 'fpd.js'),
+    `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(cliSentinel)}, 'BOOM');\nexport function runDetection() {}\n`,
+    'utf8',
+  );
+  writeFileSync(
+    join(binDir, 'detect-worker.js'),
+    `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(unrelatedSentinel)}, 'BOOM');\n`,
+    'utf8',
+  );
+  writeFileSync(
+    join(binDir, 'fpd-noise123.js'),
+    `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(unrelatedSentinel)}, 'BOOM');\n// runDetection mentioned in comment only\nexport const helper = () => 1;\n`,
+    'utf8',
+  );
+  writeFileSync(
+    join(binDir, 'fpd-aaa111.js'),
+    'export function runDetection() { return 1; }\nexport async function readDetector() { return 2; }\nexport function serializeResult() { return "{}"; }\n',
+    'utf8',
+  );
+  writeFileSync(
+    join(binDir, 'fpd-bbb222.js'),
+    'const po = () => ({}); const ssd = () => true; export{po as parseOptions,ssd as supportsSharedDetector};\n',
+    'utf8',
+  );
+
+  const loaded = await loadLmfpdExports(dir);
+  assert.equal(existsSync(cliSentinel), false, 'fpd.js must never be imported');
+  assert.equal(existsSync(unrelatedSentinel), false, 'unrelated chunks must never be imported');
+  assert.equal(typeof loaded.runDetection, 'function');
+  assert.equal(typeof loaded.readDetector, 'function');
+  assert.equal(typeof loaded.serializeResult, 'function');
+  assert.equal(typeof loaded.parseOptions, 'function');
+  assert.equal(typeof loaded.supportsSharedDetector, 'function');
+
+  // P0-3: decision === 'not_model' with null prediction & Chinese reason must classify as degraded.
+  assert.equal(
+    classifyLmfpdSample({ prediction: null, decision: 'not_model', reason: '数字过于规律' }, 'gpt-6.3-astra'),
+    'degraded',
+  );
+  const round = evaluateQ1Round([
+    { prediction: null, decision: 'not_model', reason: '数字过于规律', firstByteMs: 1800 },
+    { prediction: 'gpt-6.3-astra', decision: 'partial', reason: 'ok', firstByteMs: 2200 },
+  ], 'gpt-6.3-astra');
+  assert.equal(round.degradedCount, 1);
+  assert.equal(round.passCount, 1);
+  assert.equal(round.errorCount, 0);
+  assert.deepEqual(round.degradedModels, ['not_model']);
+});
+
+test('R2 [P1-3]: q1Monitor.setConfig({ proxyPort }) hot-restarts real loopback proxy and rolls back on occupied port', async (t) => {
+  const port1 = await getFreePort();
+  const port2 = await getFreePort();
+  const blocker = net.createServer();
+  await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => blocker.close(resolve)));
+  const occupiedPort = blocker.address().port;
+
+  const proxy = createQ1Proxy({ preferredPort: port1 });
+  const started = await proxy.start({ port: port1, allowFallbackPort: false });
+  t.after(() => proxy.stop());
+  assert.equal(started.port, port1);
+
+  const storage = makeMemoryStorage({
+    'codex-q1-state': { status: 'healthy', config: { proxyPort: port1 } },
+  });
+  const monitor = createQ1Monitor({
+    storage,
+    proxy,
+    resolveApiKey: () => 'unused',
+    runBatch: async () => [],
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+
+  // Switch port1 -> port2 cleanly.
+  const okRes = await monitor.setConfig({ proxyPort: port2 });
+  assert.equal(okRes.success, true);
+  assert.equal(proxy.status().port, port2);
+  const h2 = await (await fetch(`http://127.0.0.1:${port2}/health`, { headers: { Connection: 'close' } })).json();
+  assert.equal(h2.ok, true);
+  assert.equal(h2.port, port2);
+  await assert.rejects(() => fetch(`http://127.0.0.1:${port1}/health`, { headers: { Connection: 'close' } }));
+
+  // Switch port2 -> occupiedPort fails and rolls back to port2!
+  const failRes = await monitor.setConfig({ proxyPort: occupiedPort });
+  assert.equal(failRes.success, false);
+  assert.equal(failRes.config.proxyPort, port2);
+  assert.equal(proxy.status().port, port2);
+  const hRollback = await (await fetch(`http://127.0.0.1:${port2}/health`, { headers: { Connection: 'close' } })).json();
+  assert.equal(hRollback.ok, true);
 });

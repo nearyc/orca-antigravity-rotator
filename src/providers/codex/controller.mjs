@@ -231,6 +231,9 @@ export function createCodexController(orca, {
         onPoolChanged: () => {
           localAccessState = loadLocalAccess();
           if (!disposed) publish();
+          if (!disposed && !operation && !saving) {
+            void refresh(false, false);
+          }
         },
         notify: (title, body) => notify(title, body),
       })
@@ -348,6 +351,15 @@ export function createCodexController(orca, {
     const autoFallbackActive = saved?.autoFallbackActive === true && (
       fallbackMode === 'system-default-api' || originStillActive
     );
+    const managedAtBoot = detectCockpitManagedMode(configState, localAccessState);
+    const rawSavedStats = saved?.apiFallbackStats;
+    const bootApiStats = managedAtBoot && !originStillActive
+      ? {
+          totalMs: Number.isFinite(rawSavedStats?.totalMs) && rawSavedStats.totalMs >= 0 ? rawSavedStats.totalMs : 0,
+          sessionStartedAt: null,
+          entries: Number.isFinite(rawSavedStats?.entries) && rawSavedStats.entries >= 0 ? Math.floor(rawSavedStats.entries) : 0,
+        }
+      : normalizeApiStats(rawSavedStats, !managedAtBoot && originStillActive, now());
     prefs = {
       auto: saved?.auto === true,
       automationMode: saved?.automationMode === 'orca-native' ? 'orca-native' : 'plugin',
@@ -368,7 +380,7 @@ export function createCodexController(orca, {
       fiveHourLow: clampThreshold(saved?.fiveHourLow, FIVE_HOUR_THRESHOLD),
       weeklyLow: clampThreshold(saved?.weeklyLow, WEEKLY_THRESHOLD),
       autoContinue: saved?.autoContinue === true,
-      apiFallbackStats: normalizeApiStats(saved?.apiFallbackStats, originStillActive, now()),
+      apiFallbackStats: bootApiStats,
       fallbackOrigin: originStillActive ? origin : null,
       excludedKeys: sanitizeExcluded(saved?.excludedKeys),
     };
@@ -520,12 +532,25 @@ export function createCodexController(orca, {
       nextPrefs = { ...nextPrefs, autoFallbackActive: false };
       dirty = true;
     }
-    const inApiNow =
-      isOriginStillActive(nextPrefs.fallbackOrigin, configState) ||
+    const managed = isCockpitManaged();
+    const originActive = isOriginStillActive(nextPrefs.fallbackOrigin, configState);
+    const inApiNow = !managed && (
+      originActive ||
       Boolean(configState.modelProvider && configState.modelProvider !== 'openai') ||
       Boolean(configState.openaiBaseUrl && configState.currentAuthMode === 'apikey') ||
-      Boolean(raw?.runningOnSystemApiKey);
-    const nextStats = normalizeApiStats(nextPrefs.apiFallbackStats, inApiNow, now());
+      Boolean(raw?.runningOnSystemApiKey)
+    );
+    const nextStats = managed && !originActive
+      ? {
+          totalMs: Number.isFinite(nextPrefs.apiFallbackStats?.totalMs) && nextPrefs.apiFallbackStats.totalMs >= 0
+            ? nextPrefs.apiFallbackStats.totalMs
+            : 0,
+          sessionStartedAt: null,
+          entries: Number.isFinite(nextPrefs.apiFallbackStats?.entries) && nextPrefs.apiFallbackStats.entries >= 0
+            ? Math.floor(nextPrefs.apiFallbackStats.entries)
+            : 0,
+        }
+      : normalizeApiStats(nextPrefs.apiFallbackStats, inApiNow, now());
     if (
       nextStats.totalMs !== nextPrefs.apiFallbackStats?.totalMs ||
       nextStats.sessionStartedAt !== nextPrefs.apiFallbackStats?.sessionStartedAt ||
@@ -829,13 +854,13 @@ export function createCodexController(orca, {
       autoRedeemWindowMinutes: Math.round(AUTO_REDEEM_WINDOW_MS / 60_000),
       apiFallbackStats: (() => {
         const stats = prefs.apiFallbackStats ?? { totalMs: 0, sessionStartedAt: null, entries: 0 };
-        const activeMs = providerStatus.mode === 'api' && Number.isFinite(stats.sessionStartedAt)
+        const activeMs = !cockpitManaged && providerStatus.mode === 'api' && Number.isFinite(stats.sessionStartedAt)
           ? Math.max(0, at - stats.sessionStartedAt)
           : 0;
         return {
           totalMs: (stats.totalMs || 0) + activeMs,
           activeMs,
-          sessionStartedAt: providerStatus.mode === 'api' ? stats.sessionStartedAt : null,
+          sessionStartedAt: (!cockpitManaged && providerStatus.mode === 'api') ? stats.sessionStartedAt : null,
           entries: stats.entries || 0,
         };
       })(),
@@ -934,9 +959,10 @@ export function createCodexController(orca, {
   }
 
   async function readAccounts(refreshQuota = false, forceQuota = false) {
+    const useCockpitSource = prefs.source === 'cockpit' || isCockpitManaged();
     try {
       let result;
-      if (prefs.source === 'cockpit') {
+      if (useCockpitSource) {
         const orcaSnapshot = await readOrcaFull();
         if (disposed) return false;
         const activeRow = orcaSnapshot?.accounts.find((item) => item.id === orcaSnapshot.activeAccountId) ?? null;
@@ -956,7 +982,7 @@ export function createCodexController(orca, {
     } catch (err) {
       if (disposed) return false;
       const message = err instanceof CockpitError ? err.message
-        : prefs.source === 'cockpit' ? '无法读取 Cockpit Codex 账号。' : explain(err, '无法读取 Orca Codex 账号。');
+        : useCockpitSource ? '无法读取 Cockpit Codex 账号。' : explain(err, '无法读取 Orca Codex 账号。');
       if (error !== message) orca.log(message);
       error = message;
       return false;

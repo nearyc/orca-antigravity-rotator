@@ -1,12 +1,43 @@
-import { readdirSync, statSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
+
+const REQUIRED_EXPORTS = [
+  'runDetection',
+  'readDetector',
+  'serializeResult',
+  'parseOptions',
+  'supportsSharedDetector',
+];
+const CHUNK_FILE_RE = /^fpd-[a-z0-9]+\.js$/i;
 
 function scrubSecret(text, secret) {
   const s = String(text ?? '');
   if (!secret) return s;
   return s.replaceAll(secret, '[redacted]');
+}
+
+function findExportedNamesInSource(source, targets) {
+  const matched = new Set();
+  if (!source || !/\bexport\b/.test(source)) return matched;
+  const targetSet = new Set(targets);
+
+  for (const m of source.matchAll(/\bexport\s*\{([^}]*)\}/g)) {
+    const parts = m[1].split(',');
+    for (const part of parts) {
+      const cleaned = part.trim();
+      if (!cleaned) continue;
+      const asMatch = cleaned.match(/\bas\s+([A-Za-z0-9_$]+)$/);
+      const exportedName = asMatch ? asMatch[1] : cleaned;
+      if (targetSet.has(exportedName)) matched.add(exportedName);
+    }
+  }
+
+  for (const m of source.matchAll(/\bexport\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z0-9_$]+)\b/g)) {
+    if (targetSet.has(m[1])) matched.add(m[1]);
+  }
+  return matched;
 }
 
 function findLatestLmfpdPackageDir(explicitDir) {
@@ -36,33 +67,42 @@ function findLatestLmfpdPackageDir(explicitDir) {
   return candidates[0]?.pkgDir ?? null;
 }
 
-async function loadLmfpdExports(pkgDir) {
+export async function loadLmfpdExports(pkgDir) {
   const binDir = join(pkgDir, 'bin');
-  const files = readdirSync(binDir).filter((f) => f.endsWith('.js'));
-  let runDetection;
-  let readDetector;
-  let serializeResult;
-  let parseOptions;
-  let supportsSharedDetector;
+  const files = readdirSync(binDir).filter((f) => CHUNK_FILE_RE.test(f)).sort();
+  const resolved = {};
+  const needed = new Set(REQUIRED_EXPORTS);
 
   for (const file of files) {
-    let mod;
+    if (needed.size === 0) break;
+    const fullPath = join(binDir, file);
+    let source;
     try {
-      mod = await import(pathToFileURL(join(binDir, file)).href);
+      source = readFileSync(fullPath, 'utf8');
     } catch {
       continue;
     }
-    if (!runDetection && typeof mod.runDetection === 'function') runDetection = mod.runDetection;
-    if (!readDetector && typeof mod.readDetector === 'function') readDetector = mod.readDetector;
-    if (!serializeResult && typeof mod.serializeResult === 'function') serializeResult = mod.serializeResult;
-    if (!parseOptions && typeof mod.parseOptions === 'function') parseOptions = mod.parseOptions;
-    if (!supportsSharedDetector && typeof mod.supportsSharedDetector === 'function') supportsSharedDetector = mod.supportsSharedDetector;
+    const candidateNames = findExportedNamesInSource(source, needed);
+    if (candidateNames.size === 0) continue;
+
+    let mod;
+    try {
+      mod = await import(pathToFileURL(fullPath).href);
+    } catch {
+      continue;
+    }
+    for (const name of [...needed]) {
+      if (typeof mod[name] === 'function') {
+        resolved[name] = mod[name];
+        needed.delete(name);
+      }
+    }
   }
 
-  if (!runDetection || !readDetector || !serializeResult || !parseOptions || !supportsSharedDetector) {
-    throw new Error('Could not resolve required lmfpd exports in package bin directory.');
+  if (needed.size > 0) {
+    throw new Error(`Could not resolve required lmfpd exports (${[...needed].join(', ')}) in package bin directory.`);
   }
-  return { runDetection, readDetector, serializeResult, parseOptions, supportsSharedDetector };
+  return resolved;
 }
 
 async function main() {
@@ -157,8 +197,18 @@ async function main() {
   process.stdout.write(JSON.stringify({ ok: true, results }) + '\n');
 }
 
-main().catch((err) => {
-  const secret = process.env.API_KEY || '';
-  process.stdout.write(JSON.stringify({ ok: false, error: scrubSecret(err?.message || String(err), secret) }) + '\n');
-  process.exitCode = 1;
-});
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const entryUrl = pathToFileURL(resolve(process.argv[1])).href;
+  return process.platform === 'win32'
+    ? entryUrl.toLowerCase() === import.meta.url.toLowerCase()
+    : entryUrl === import.meta.url;
+}
+
+if (isMainModule()) {
+  main().catch((err) => {
+    const secret = process.env.API_KEY || '';
+    process.stdout.write(JSON.stringify({ ok: false, error: scrubSecret(err?.message || String(err), secret) }) + '\n');
+    process.exitCode = 1;
+  });
+}

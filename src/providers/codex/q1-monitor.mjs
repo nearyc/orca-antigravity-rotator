@@ -94,9 +94,10 @@ export function readQ1ApiKey({ env = process.env, providersPath = defaultCockpit
 export function classifyLmfpdSample(sample, targetModel = DEFAULT_Q1_CONFIG.model) {
   const target = String(targetModel || '').trim().toLowerCase();
   if (!sample || typeof sample !== 'object') return 'error';
+  const decision = typeof sample.decision === 'string' ? sample.decision.trim() : '';
   const reason = typeof sample.reason === 'string' ? sample.reason.trim() : '';
   const prediction = typeof sample.prediction === 'string' ? sample.prediction.trim() : '';
-  if (NOT_MODEL_RE.test(reason)) return 'degraded';
+  if (NOT_MODEL_RE.test(decision) || NOT_MODEL_RE.test(reason)) return 'degraded';
   if (prediction) {
     return prediction.toLowerCase() === target ? 'pass' : 'degraded';
   }
@@ -117,6 +118,7 @@ export function evaluateQ1Round(results, targetModel = DEFAULT_Q1_CONFIG.model) 
     else if (verdict === 'degraded') {
       degradedCount += 1;
       if (row?.prediction) degradedModels.push(String(row.prediction));
+      else if (NOT_MODEL_RE.test(String(row?.decision || ''))) degradedModels.push('not_model');
     } else {
       errorCount += 1;
     }
@@ -169,7 +171,7 @@ export async function defaultRunLmfpdBatch({ endpoint, model, samples, apiKey, e
   const scrub = (text) => String(text ?? '').replaceAll(apiKey, '[redacted]');
   if (!hasCachedLmfpd()) {
     try {
-      await execFilePromise('bunx', ['lmfpd@latest', '--version'], { env, timeout: 120_000 });
+      await execFilePromise('bunx', ['lmfpd@latest', '--help'], { env, timeout: 120_000 });
     } catch (err) {
       throw new Error(`初始化 lmfpd 缓存失败：${scrub(err?.message)}`);
     }
@@ -564,13 +566,40 @@ export function createQ1Monitor({
 
   async function setConfig(patch) {
     await ready;
-    config = sanitizeQ1Config(patch, config);
+    const prevConfig = config;
+    const nextConfig = sanitizeQ1Config(patch, config);
+    const oldPort = proxy?.status?.().port ?? prevConfig.proxyPort;
+    const portChanged = Boolean(proxy?.status?.().running && oldPort !== nextConfig.proxyPort);
+
+    config = nextConfig;
     if (proxy?.setConfig) {
       proxy.setConfig({
         upstreamBaseUrl: config.upstreamBaseUrl,
         blockedModelPatterns: config.blockedModelPatterns,
       });
     }
+
+    if (portChanged && proxy?.stop && proxy?.start) {
+      try {
+        await proxy.stop();
+        await proxy.start({ port: config.proxyPort, allowFallbackPort: false });
+        emitLog('info', `q1 本地代理已热重启至端口 ${config.proxyPort}`);
+      } catch (err) {
+        const errMsg = err?.message || err?.code || 'PORT_BIND_FAILED';
+        config = { ...config, proxyPort: oldPort };
+        try {
+          await proxy.start({ port: oldPort, allowFallbackPort: false });
+        } catch (rollbackErr) {
+          emitLog('warn', `q1 代理回退原端口 ${oldPort} 失败：${rollbackErr?.message || 'ERROR'}`);
+        }
+        lastError = `q1 代理切换端口 ${nextConfig.proxyPort} 失败，已尝试回退 ${oldPort}：${errMsg}`;
+        emitLog('warn', lastError);
+        await persist();
+        onChanged();
+        return { success: false, reason: lastError, config: { ...config } };
+      }
+    }
+
     await persist();
     onChanged();
     return { success: true, config: { ...config } };
