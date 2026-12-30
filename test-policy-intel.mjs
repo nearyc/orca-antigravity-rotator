@@ -3235,6 +3235,7 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
     { name: 'embedded_obj_json', input: 'ctx {"access_token":\n  {"raw": "DEMO_OBJ", "arr": ["DEMO_OBJ2"]},\n  "safe":"S_OBJ_OK"}', leaks: ['DEMO_OBJ', 'DEMO_OBJ2'], mustKeep: ['S_OBJ_OK'] },
     { name: 'embedded_arr_trunc', input: 'ctx {"access_token":\n  ["DEMO_ARR_TRUNC', leaks: ['DEMO_ARR_TRUNC'], mustKeep: ['access_token', '[REDACTED]'] },
     { name: 'embedded_obj_trunc', input: 'ctx {"access_token":\n  {"raw": "DEMO_OBJ_TRUNC', leaks: ['DEMO_OBJ_TRUNC'], mustKeep: ['access_token', '[REDACTED]'] },
+    { name: 'embedded_mismatch_bracket', input: 'ctx {"access_token": {"k": "DEMO_A"], "raw": "DEMO_B"}, "safe": "S_MISMATCH_OK"}', leaks: ['DEMO_A', 'DEMO_B'], mustKeep: ['S_MISMATCH_OK'] },
     { name: 'equal_indent_num', input: 'ctx {\n  "password":\n  123456,\n  "safe": "S_NUM_OK"\n}', leaks: ['123456'], mustKeep: ['S_NUM_OK'] },
     { name: 'empty_cookie', input: 'Cookie:\nS_EMPTY_OK', leaks: [], mustKeep: ['S_EMPTY_OK'] },
     { name: 'unclosed_outer_quote', input: 'note="Cookie: sid=DEMO_UNCLOSED\nS_UNCLOSED_OK', leaks: ['DEMO_UNCLOSED', 'sid='], mustKeep: ['S_UNCLOSED_OK'] },

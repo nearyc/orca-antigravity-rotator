@@ -413,7 +413,7 @@ function isStructuredContainerStart(text, idx) {
 }
 
 function consumeBalancedContainer(text, startIdx) {
-  let depth = 0;
+  const stack = [];
   let inString = false;
   let quoteChar = '';
   for (let i = startIdx; i < text.length; i += 1) {
@@ -434,13 +434,19 @@ function consumeBalancedContainer(text, startIdx) {
       quoteChar = ch;
       continue;
     }
-    if (ch === '{' || ch === '[') {
-      depth += 1;
+    if (ch === '{') {
+      stack.push('}');
+      continue;
+    }
+    if (ch === '[') {
+      stack.push(']');
       continue;
     }
     if (ch === '}' || ch === ']') {
-      depth -= 1;
-      if (depth === 0) return { endIdx: i + 1, closed: true };
+      if (stack.length > 0 && ch === stack[stack.length - 1]) {
+        stack.pop();
+        if (stack.length === 0) return { endIdx: i + 1, closed: true };
+      }
     }
   }
   return { endIdx: text.length, closed: false };
