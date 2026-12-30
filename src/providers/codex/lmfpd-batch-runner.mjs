@@ -112,7 +112,12 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  const endpoint = (process.env.LMFPD_ENDPOINT || 'https://chat-test.q1.com/v1').trim();
+  const endpoint = (process.env.LMFPD_ENDPOINT || '').trim();
+  if (!endpoint) {
+    process.stdout.write(JSON.stringify({ ok: false, error: 'LMFPD_ENDPOINT is not set' }) + '\n');
+    process.exitCode = 1;
+    return;
+  }
   const model = (process.env.LMFPD_MODEL || 'gpt-6.3-astra').trim();
   const effort = (process.env.LMFPD_EFFORT || 'medium').trim();
   const samples = Math.max(1, Math.min(20, Math.round(Number(process.env.LMFPD_SAMPLES) || 5)));

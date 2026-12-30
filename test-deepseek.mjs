@@ -45,7 +45,7 @@ const SAMPLE_WEB_PATCH = `# Your patch layer for this dsh profile
       q1:
         apiKeyEnv: ANTHROPIC_API_KEY
         api: openai-responses
-        baseURL: https://chat-test.q1.com/v1
+        baseURL: https://api.example.com/v1
         models:
           - id: deepseek/deepseek-flash
             name: deepseek-v4-flash
@@ -59,7 +59,7 @@ const SAMPLE_WEB_PATCH = `# Your patch layer for this dsh profile
       q1-3:
         apiKeyEnv: Q1_3_API_KEY
         api: google-generative-ai
-        baseURL: https://chat-test.q1.com/v1beta
+        baseURL: https://api.example.com/v1beta
         models:
           - id: gemini-4-hydrogen
             name: gemini-4-hydrogen
@@ -346,7 +346,7 @@ test('DeepSeek model CRUD, probe, scoped sync diff, quick settings, and snapshot
     // #1 Probe model (200 OK & 404 fail)
     const probedOk = await orca.handlers.get('deepseek.probeModel')({ providerId: 'q1', modelId: 'gpt-6.4-nova' });
     assert.equal(probedOk.probeResults['q1/gpt-6.4-nova'].ok, true);
-    assert.equal(calls[0].url, 'https://chat-test.q1.com/v1/responses');
+    assert.equal(calls[0].url, 'https://api.example.com/v1/responses');
     assert.equal(calls[0].body.model, 'gpt-6.4-nova');
 
     const probedFail = await orca.handlers.get('deepseek.probeModel')({ providerId: 'q1', modelId: 'gpt-6.4-nova' });

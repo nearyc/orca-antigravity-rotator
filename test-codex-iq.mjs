@@ -441,6 +441,8 @@ test('panel/index.html inline script parses cleanly, has unique IDs, and include
     'codex-quota-sum',
     'codex-pool-filters',
     'codex-q1-card',
+    'codex-q1-card-upstream',
+    'codex-q1-card-save-upstream',
     'codex-no-fallback-alert',
     'codex-iq-settings',
     'codex-iq-logs-card',

@@ -10,6 +10,7 @@ import {
   classifyLmfpdSample,
   createQ1Monitor,
   createQ1Proxy,
+  DEFAULT_Q1_UPSTREAM_URL,
   evaluateQ1Round,
   matchesBlockedModel,
   readQ1ApiKey,
@@ -19,8 +20,8 @@ import {
 const NOW = 1_800_000_000_000;
 const MIN = 60_000;
 
-function makeMemoryStorage() {
-  const map = new Map();
+function makeMemoryStorage(initial = null) {
+  const map = new Map(initial ? Object.entries(initial) : []);
   return {
     map,
     async get(k) { return map.get(k); },
@@ -147,6 +148,7 @@ test('q1Monitor state machine: 2x5 pass, near-miss round 3 no block, confirmed r
   let clock = NOW;
   let blockedState = false;
   const storage = makeMemoryStorage();
+  storage.map.set('codex-q1-state', { status: 'healthy', config: { upstreamBaseUrl: 'https://api.example.com/v1' } });
   const logs = [];
   const notifs = [];
   const roundQueue = [];
@@ -384,10 +386,10 @@ test('readQ1ProviderRoutingStatus detects local proxy link read-only with zero s
   // Wrong port or missing /v1 -> found: true, linked: false.
   assert.equal(readQ1ProviderRoutingStatus(providersPath, 'http://127.0.0.1:28474/v1').linked, false);
   writeFileSync(providersPath, JSON.stringify([
-    { name: 'q1', baseUrl: 'https://chat-test.q1.com/v1', apiKeys: [{ apiKey: 'UPSTREAM-SECRET-789' }] },
+    { name: 'q1', baseUrl: 'https://api.example.com/v1', apiKeys: [{ apiKey: 'UPSTREAM-SECRET-789' }] },
   ]), 'utf8');
   const unlinked = readQ1ProviderRoutingStatus(providersPath, 'http://127.0.0.1:28473/v1');
-  assert.deepEqual(unlinked, { found: true, linked: false, currentBaseUrl: 'https://chat-test.q1.com/v1' });
+  assert.deepEqual(unlinked, { found: true, linked: false, currentBaseUrl: 'https://api.example.com/v1' });
   assert.doesNotMatch(JSON.stringify(unlinked), /SECRET/);
 
   // q1Monitor.snapshot() exposes routingStatus live without leaking secrets or persisting it.
@@ -406,7 +408,8 @@ test('readQ1ProviderRoutingStatus detects local proxy link read-only with zero s
   t.after(() => monitor.dispose());
   await monitor.ready;
   const snap1 = monitor.snapshot();
-  assert.deepEqual(snap1.routingStatus, { found: true, linked: false, currentBaseUrl: 'https://chat-test.q1.com/v1' });
+  assert.deepEqual(snap1.routingStatus, { found: true, linked: false, currentBaseUrl: 'https://api.example.com/v1' });
+  assert.equal(snap1.config.upstreamBaseUrl, 'https://api.example.com/v1');
   assert.doesNotMatch(JSON.stringify(snap1), /SECRET/);
 
   writeFileSync(providersPath, JSON.stringify([
@@ -415,4 +418,125 @@ test('readQ1ProviderRoutingStatus detects local proxy link read-only with zero s
   const snap2 = monitor.snapshot();
   assert.deepEqual(snap2.routingStatus, { found: true, linked: true, currentBaseUrl: 'http://127.0.0.1:28473/v1' });
   assert.doesNotMatch(JSON.stringify([...storage.map.entries()]), /routingStatus|SECRET/);
+});
+
+test('empty default upstream returns 503/missing_upstream, hot-updates via setConfig, and auto-prefills only when unconfigured', async (t) => {
+  assert.equal(DEFAULT_Q1_UPSTREAM_URL, '');
+
+  const upstreamHits = [];
+  const upstream = http.createServer((req, res) => {
+    upstreamHits.push(req.url);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+  const upstreamBaseUrl = `http://127.0.0.1:${upstream.address().port}/v1`;
+
+  const dir = mkdtempSync(join(tmpdir(), 'q1-empty-upstream-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const missingProviders = join(dir, 'missing.json');
+  const nonLoopbackProviders = join(dir, 'providers.json');
+  const loopbackProviders = join(dir, 'loopback-providers.json');
+  writeFileSync(nonLoopbackProviders, JSON.stringify([
+    { name: 'q1', baseUrl: 'https://api.example.com/v1', apiKeys: [{ apiKey: 'SECRET' }] },
+  ]), 'utf8');
+  writeFileSync(loopbackProviders, JSON.stringify([
+    { name: 'q1', baseUrl: 'http://127.0.0.1:28473/v1', apiKeys: [{ apiKey: 'SECRET' }] },
+  ]), 'utf8');
+
+  const proxy = createQ1Proxy({ preferredPort: 0 });
+  const started = await proxy.start();
+  t.after(() => proxy.stop());
+  assert.equal(started.upstreamBaseUrl, null);
+
+  // 1. Empty upstream returns 503 q1_upstream_not_configured without crashing.
+  const res503 = await fetch(`${started.localBaseUrl}/responses`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'deepseek/deepseek-flash' }),
+  });
+  assert.equal(res503.status, 503);
+  const err503 = await res503.json();
+  assert.equal(err503.error.code, 'q1_upstream_not_configured');
+  assert.equal(upstreamHits.length, 0);
+
+  // 2. Monitor with no upstream skips runCheck / runTick safely without invoking runBatch or blocking.
+  let batchCalls = 0;
+  const monEmpty = createQ1Monitor({
+    storage: makeMemoryStorage({ 'codex-q1-state': { config: { proxyPort: started.port } } }),
+    proxy,
+    providersPath: missingProviders,
+    resolveApiKey: () => 'unused',
+    runBatch: async () => { batchCalls += 1; return []; },
+  });
+  t.after(() => monEmpty.dispose());
+  await monEmpty.ready;
+  const checkSkip = await monEmpty.runCheck({ manual: true });
+  assert.equal(checkSkip.ok, false);
+  assert.equal(checkSkip.skipped, 'missing_upstream');
+  assert.equal((await monEmpty.runTick()).skipped, 'missing_upstream');
+  assert.equal(monEmpty.snapshot().gptBlocked, false);
+  assert.equal(batchCalls, 0);
+
+  // 3. Hot-update upstreamBaseUrl via setConfig forwards immediately on the same port; clearing returns to 503.
+  const setOk = await monEmpty.setConfig({ upstreamBaseUrl });
+  assert.equal(setOk.success, true);
+  assert.equal(monEmpty.snapshot().config.upstreamBaseUrl, upstreamBaseUrl);
+  assert.equal(proxy.status().port, started.port);
+  assert.equal(proxy.status().upstreamBaseUrl, upstreamBaseUrl);
+  const res200 = await fetch(`${started.localBaseUrl}/responses`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'deepseek/deepseek-flash' }),
+  });
+  assert.equal(res200.status, 200);
+  assert.equal(upstreamHits.length, 1);
+
+  await monEmpty.setConfig({ upstreamBaseUrl: '' });
+  assert.equal(proxy.status().upstreamBaseUrl, null);
+  assert.equal(monEmpty.snapshot().config.upstreamBaseUrl, '');
+  const resCleared = await fetch(`${started.localBaseUrl}/responses`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'deepseek/deepseek-flash' }),
+  });
+  assert.equal(resCleared.status, 503);
+  assert.equal((await resCleared.json()).error.code, 'q1_upstream_not_configured');
+
+  // 4. Auto-prefill when unconfigured + non-loopback q1 exists; ignore loopback; preserve saved config.
+  const proxyPrefill = createQ1Proxy({ preferredPort: 0 });
+  const monPrefill = createQ1Monitor({
+    storage: makeMemoryStorage(),
+    proxy: proxyPrefill,
+    providersPath: nonLoopbackProviders,
+    resolveApiKey: () => 'unused',
+    runBatch: async () => [],
+  });
+  t.after(() => monPrefill.dispose());
+  await monPrefill.ready;
+  assert.equal(monPrefill.snapshot().config.upstreamBaseUrl, 'https://api.example.com/v1');
+  assert.equal(proxyPrefill.status().upstreamBaseUrl, 'https://api.example.com/v1');
+
+  const monLoopback = createQ1Monitor({
+    storage: makeMemoryStorage(),
+    proxy: createQ1Proxy({ preferredPort: 0 }),
+    providersPath: loopbackProviders,
+    resolveApiKey: () => 'unused',
+    runBatch: async () => [],
+  });
+  t.after(() => monLoopback.dispose());
+  await monLoopback.ready;
+  assert.equal(monLoopback.snapshot().config.upstreamBaseUrl, '');
+
+  const monSaved = createQ1Monitor({
+    storage: makeMemoryStorage({ 'codex-q1-state': { config: { upstreamBaseUrl: 'https://saved.example.com/v1' } } }),
+    proxy: createQ1Proxy({ preferredPort: 0 }),
+    providersPath: nonLoopbackProviders,
+    resolveApiKey: () => 'unused',
+    runBatch: async () => [],
+  });
+  t.after(() => monSaved.dispose());
+  await monSaved.ready;
+  assert.equal(monSaved.snapshot().config.upstreamBaseUrl, 'https://saved.example.com/v1');
 });

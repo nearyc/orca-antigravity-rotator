@@ -677,6 +677,11 @@
           <button id="codex-q1-copy-proxy" class="ghost compact" type="button">复制</button>
         </div>
       </div>
+      <div class="q1-proxy-row" style="flex-wrap:nowrap;">
+        <label class="quiet" for="codex-q1-card-upstream" style="flex-shrink:0;">上游</label>
+        <input id="codex-q1-card-upstream" type="text" placeholder="https://api.example.com/v1" style="flex:1;min-width:0;height:24px;font-size:11.5px;padding:0 7px;">
+        <button id="codex-q1-card-save-upstream" class="compact" type="button" style="flex-shrink:0;" disabled>保存</button>
+      </div>
       <div class="q1-actions">
         <button id="codex-q1-test" class="compact" type="button" disabled>立即测 q1</button>
         <button id="codex-q1-toggle-block" class="compact" type="button" disabled>手动熔断</button>
@@ -768,7 +773,7 @@
               <label for="codex-fallback-baseurl">网关地址（回车/失焦自动保存）</label>
               <span id="codex-relay-auth-pill" class="badge">检查凭据…</span>
             </div>
-            <input id="codex-fallback-baseurl" type="text" placeholder="例如 https://chat-test.q1.com/v1">
+            <input id="codex-fallback-baseurl" type="text" placeholder="例如 https://api.example.com/v1">
           </div>
         </div>
 
@@ -827,7 +832,7 @@
             <div class="iq-settings-grid">
               <label class="iq-field">目标模型<input id="codex-q1-model" type="text" placeholder="gpt-6.3-astra"></label>
               <label class="iq-field">代理端口<input id="codex-q1-port" type="number" min="1024" max="65535"></label>
-              <label class="iq-field" style="grid-column:1 / -1;">上游 Base URL<input id="codex-q1-upstream" type="text" placeholder="https://chat-test.q1.com/v1"></label>
+              <label class="iq-field" style="grid-column:1 / -1;">上游 Base URL<input id="codex-q1-upstream" type="text" placeholder="https://api.example.com/v1"></label>
               <label class="iq-field">每轮并发样本<input id="codex-q1-samples" type="number" min="1" max="10"></label>
               <label class="iq-field">常规轮数<input id="codex-q1-rounds" type="number" min="1" max="5"></label>
               <label class="iq-field">巡检最小 (m)<input id="codex-q1-int-min" type="number" min="5" max="1440"></label>
@@ -4049,6 +4054,9 @@
     } else if (q1.config?.enabled === false) {
       badge.textContent = '已禁用';
       badge.className = 'badge';
+    } else if (!q1.config?.upstreamBaseUrl) {
+      badge.textContent = '待填上游';
+      badge.className = 'badge warn';
     } else {
       badge.textContent = '正常透传';
       badge.className = 'badge good';
@@ -4074,6 +4082,15 @@
     const proxyUrl = q1.proxy?.localBaseUrl || `http://127.0.0.1:${q1.config?.proxyPort ?? 28473}/v1`;
     $('codex-q1-proxy-url').textContent = proxyUrl;
     $('codex-q1-counters').textContent = `拦截 ${q1.proxy?.blockedCount ?? 0} · 透传 ${q1.proxy?.passedCount ?? 0}`;
+    const cardUpstreamInput = $('codex-q1-card-upstream');
+    const cardSaveUpstreamBtn = $('codex-q1-card-save-upstream');
+    if (cardUpstreamInput) {
+      cardUpstreamInput.disabled = blocked || !q1.config;
+      if (!codexBusy && document.activeElement !== cardUpstreamInput) {
+        cardUpstreamInput.value = q1.config?.upstreamBaseUrl || '';
+      }
+    }
+    if (cardSaveUpstreamBtn) cardSaveUpstreamBtn.disabled = blocked || !q1.config;
     $('codex-q1-test').disabled = blocked || !!q1.running;
     $('codex-q1-test').textContent = q1.running || codexPending === 'codex.q1TestNow' ? '检测中…' : '立即测 q1';
     $('codex-q1-toggle-block').disabled = blocked;
@@ -5745,12 +5762,35 @@
       quarantineGroup: $('codex-iq-group').value.trim(),
     }, '测智设置已保存。');
   });
+  const saveQ1CardUpstream = () => {
+    const input = $('codex-q1-card-upstream');
+    const saveBtn = $('codex-q1-card-save-upstream');
+    const val = input.value.trim();
+    if (val && !/^https?:\/\//i.test(val)) {
+      showCodexMessage('上游地址需以 http:// 或 https:// 开头', true);
+      showCtxToast(saveBtn, '上游地址需以 http:// 或 https:// 开头', 'warn');
+      return;
+    }
+    const settingsInput = $('codex-q1-upstream');
+    if (settingsInput) settingsInput.value = val;
+    void codexAction('codex.q1ConfigSet', { upstreamBaseUrl: val }, val ? 'q1 上游地址已更新' : '已清空 q1 上游地址');
+  };
+  $('codex-q1-card-save-upstream').addEventListener('click', saveQ1CardUpstream);
+  $('codex-q1-card-upstream').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      saveQ1CardUpstream();
+    }
+  });
   $('codex-q1-save-cfg').addEventListener('click', () => {
+    const upstreamVal = $('codex-q1-upstream').value.trim();
+    const cardInput = $('codex-q1-card-upstream');
+    if (cardInput) cardInput.value = upstreamVal;
     void codexAction('codex.q1ConfigSet', {
       enabled: $('codex-q1-enabled').checked,
       model: $('codex-q1-model').value.trim(),
       proxyPort: Number($('codex-q1-port').value),
-      upstreamBaseUrl: $('codex-q1-upstream').value.trim(),
+      upstreamBaseUrl: upstreamVal,
       samplesPerRound: Number($('codex-q1-samples').value),
       normalRounds: Number($('codex-q1-rounds').value),
       intervalMinMinutes: Number($('codex-q1-int-min').value),

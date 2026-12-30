@@ -4,7 +4,7 @@ import { cleanText } from '../../core/switch-history.mjs';
 import { buildUpstreamPath, normalizeUpstreamBaseUrl } from './sse-relay.mjs';
 
 export const DEFAULT_Q1_PROXY_PORT = 28473;
-export const DEFAULT_Q1_UPSTREAM_URL = 'https://chat-test.q1.com/v1';
+export const DEFAULT_Q1_UPSTREAM_URL = '';
 export const DEFAULT_BLOCKED_PATTERNS = Object.freeze(['gpt-*']);
 
 const MAX_INSPECT_BODY_BYTES = 16 * 1024 * 1024;
@@ -145,8 +145,12 @@ export function createQ1Proxy({
 
   function setConfig({ upstreamBaseUrl: nextUpstream, blockedModelPatterns: nextPatterns } = {}) {
     if (nextUpstream !== undefined) {
-      const parsed = normalizeUpstreamBaseUrl(nextUpstream);
-      if (parsed) targetUrl = parsed;
+      if (typeof nextUpstream === 'string' && nextUpstream.trim() === '') {
+        targetUrl = null;
+      } else {
+        const parsed = normalizeUpstreamBaseUrl(nextUpstream);
+        if (parsed) targetUrl = parsed;
+      }
     }
     if (nextPatterns !== undefined) {
       patterns = normalizeBlockedPatterns(nextPatterns);
@@ -157,8 +161,18 @@ export function createQ1Proxy({
 
   function forwardToUpstream(req, res, bufferedBody = null) {
     if (!targetUrl) {
-      const body = JSON.stringify({ error: { message: 'q1 upstream URL is invalid.', type: 'proxy_error', code: 'invalid_upstream' } });
-      res.writeHead(502, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+      const body = JSON.stringify({
+        error: {
+          message: 'q1 上游 Base URL 未配置，请在面板 q1 卡片中填写并保存。',
+          type: 'proxy_error',
+          code: 'q1_upstream_not_configured',
+        },
+      });
+      res.writeHead(503, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': Buffer.byteLength(body),
+        'Cache-Control': 'no-store',
+      });
       res.end(body);
       return;
     }

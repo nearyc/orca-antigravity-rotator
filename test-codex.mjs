@@ -1562,7 +1562,7 @@ test('Codex Cockpit + openai-relay auto-recovers when restoring auth.json change
 
   const applied = applyOpenAiRelayFallback(codexConfigPath, {
     fallbackBaseUrl: 'http://127.0.0.1:18471/v1',
-    targetBaseUrl: 'https://chat-test.q1.com/v1',
+    targetBaseUrl: 'https://api.example.com/v1',
     localProxyPort: 18471,
     apiKey: 'sk-relay-test',
     previousAccountId: 'a',
@@ -1578,7 +1578,7 @@ test('Codex Cockpit + openai-relay auto-recovers when restoring auth.json change
       apiFallback: true,
       autoFallbackActive: true,
       fallbackMode: 'openai-relay',
-      fallbackBaseUrl: 'https://chat-test.q1.com/v1',
+      fallbackBaseUrl: 'https://api.example.com/v1',
       fallbackOrigin: applied.origin,
     }],
     ['codex-switch-history', []],

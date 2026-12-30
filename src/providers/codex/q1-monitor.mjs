@@ -32,14 +32,28 @@ function clampInt(value, min, max, fallback) {
   return Math.max(min, Math.min(max, Math.round(num)));
 }
 
+function isNonLoopbackHttpUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const host = new URL(trimmed).hostname.toLowerCase();
+    return host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]';
+  } catch {
+    return false;
+  }
+}
+
 export function sanitizeQ1Config(input, prev = DEFAULT_Q1_CONFIG) {
   const base = { ...DEFAULT_Q1_CONFIG, ...(prev && typeof prev === 'object' ? prev : {}) };
   if (!input || typeof input !== 'object') return base;
   const next = { ...base };
   if (typeof input.enabled === 'boolean') next.enabled = input.enabled;
   if (typeof input.model === 'string' && cleanText(input.model)) next.model = cleanText(input.model);
-  if (typeof input.upstreamBaseUrl === 'string' && /^https?:\/\//i.test(input.upstreamBaseUrl.trim())) {
-    next.upstreamBaseUrl = input.upstreamBaseUrl.trim();
+  if (typeof input.upstreamBaseUrl === 'string') {
+    const trimmed = input.upstreamBaseUrl.trim();
+    if (trimmed === '') next.upstreamBaseUrl = '';
+    else if (/^https?:\/\//i.test(trimmed)) next.upstreamBaseUrl = trimmed;
   }
   if (input.proxyPort !== undefined) next.proxyPort = clampInt(input.proxyPort, 1024, 65535, next.proxyPort);
   if (input.samplesPerRound !== undefined) next.samplesPerRound = clampInt(input.samplesPerRound, 1, 10, next.samplesPerRound);
@@ -235,7 +249,9 @@ export function createQ1Monitor({
     .catch(() => null)
     .then(async (saved) => {
       let migrated = false;
+      let explicitlyCleared = false;
       if (saved && typeof saved === 'object') {
+        explicitlyCleared = typeof saved.config?.upstreamBaseUrl === 'string' && saved.config.upstreamBaseUrl.trim() === '';
         config = sanitizeQ1Config(saved.config, DEFAULT_Q1_CONFIG);
         // Migrate the legacy 18473 default (often occupied by local Vite dev servers) to DEFAULT_Q1_PROXY_PORT.
         if (config.proxyPort === 18473 && DEFAULT_Q1_PROXY_PORT !== 18473) {
@@ -248,6 +264,14 @@ export function createQ1Monitor({
         lastCheckedAt = Number.isFinite(saved.lastCheckedAt) && saved.lastCheckedAt > 0 ? saved.lastCheckedAt : null;
         lastSummary = saved.lastSummary && typeof saved.lastSummary === 'object' ? saved.lastSummary : null;
         lastError = typeof saved.lastError === 'string' ? saved.lastError : null;
+      }
+      if (!config.upstreamBaseUrl && !explicitlyCleared) {
+        const resolvedProvidersPath = providersPath === undefined ? defaultCockpitProvidersPath({ env }) : providersPath;
+        const localBaseUrl = proxy?.status?.().localBaseUrl || `http://127.0.0.1:${config.proxyPort}/v1`;
+        const routing = readQ1ProviderRoutingStatus(resolvedProvidersPath, localBaseUrl);
+        if (isNonLoopbackHttpUrl(routing?.currentBaseUrl)) {
+          config = { ...config, upstreamBaseUrl: routing.currentBaseUrl.trim() };
+        }
       }
       if (proxy?.setConfig) {
         proxy.setConfig({
@@ -308,7 +332,12 @@ export function createQ1Monitor({
 
   async function executeCheck({ manual = false } = {}) {
     await ready;
-    if (disposed || inFlight) return { ran: false, reason: inFlight ? 'busy' : 'disposed' };
+    if (disposed || inFlight) return { ok: false, ran: false, reason: inFlight ? 'busy' : 'disposed' };
+    if (!config.upstreamBaseUrl) {
+      lastError = '请先在面板 q1 卡片填写上游 Base URL';
+      onChanged();
+      return { ok: false, ran: false, skipped: 'missing_upstream', reason: 'missing_upstream', error: lastError };
+    }
     const at = now();
     const apiKey = resolveApiKey ? resolveApiKey() : readQ1ApiKey({ env, providersPath });
     if (!apiKey) {
@@ -518,6 +547,7 @@ export function createQ1Monitor({
   async function runTick() {
     await ready;
     if (disposed || inFlight || !config.enabled) return { ran: false, reason: 'idle' };
+    if (!config.upstreamBaseUrl) return { ran: false, skipped: 'missing_upstream', reason: 'missing_upstream' };
     const at = now();
     if (nextCheckAt === null) {
       nextCheckAt = at + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
@@ -576,9 +606,16 @@ export function createQ1Monitor({
     const prevConfig = config;
     const nextConfig = sanitizeQ1Config(patch, config);
     const oldPort = proxy?.status?.().port ?? prevConfig.proxyPort;
-    const portChanged = Boolean(proxy?.status?.().running && oldPort !== nextConfig.proxyPort);
+    const portChanged = Boolean(patch?.proxyPort !== undefined && proxy?.status?.().running && oldPort !== nextConfig.proxyPort);
 
     config = nextConfig;
+    if (!prevConfig.upstreamBaseUrl && config.upstreamBaseUrl) {
+      if (lastError === '请先在面板 q1 卡片填写上游 Base URL') lastError = null;
+      if (nextCheckAt === null) {
+        nextCheckAt = now() + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
+      }
+      scheduleLoop();
+    }
     if (proxy?.setConfig) {
       proxy.setConfig({
         upstreamBaseUrl: config.upstreamBaseUrl,
@@ -646,6 +683,7 @@ export function createQ1Monitor({
     ready,
     start: scheduleLoop,
     runTick,
+    runCheck: executeCheck,
     testNow,
     setBlocked,
     setConfig,
