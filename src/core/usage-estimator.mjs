@@ -360,36 +360,39 @@ function collectScanCacheFiles(cockpitDir, usageDir, start7dMs) {
 }
 
 /**
- * Extract Antigravity token records from a scan-cache-v6 SQLite file.
+ * Extract Antigravity token records from a scan-cache-v6 SQLite payload.
+ * Cockpit schema nests `t`/`g` inside `obj.entry`; flat `{ strings, t, g }` is also accepted.
  * Tuple layout (12-tuple `t` preferred over 14-tuple `g`):
- * [0]=ts, [1]=enum_idx, [2]=friendly_idx, [3]=resp_idx, [4]=meta,
- * [5]=dedupA, [6]=dedupB, [7]=input, [8]=output, [9]=thinking,
- * [10]=cache_read, [11]=cache_write.
+ * [0]=ts, [1]=friendly_idx, [2]=enum_idx, [3]=resp_idx, [4]=prov_idx,
+ * [5]=msg_hash_hi/exact_turns, [6]=msg_hash_lo/est_turns,
+ * [7]=input, [8]=output, [9]=thinking, [10]=cache_read, [11]=cache_write.
  */
-function parseScanCachePayload(obj, dedupMap) {
+function parseScanCachePayload(obj, dedupMap, convKey = '') {
   if (!obj || typeof obj !== 'object') return false;
   const strings = Array.isArray(obj.strings) ? obj.strings : [];
-  const tRows = Array.isArray(obj.t) ? obj.t : [];
-  const gRows = Array.isArray(obj.g) ? obj.g : [];
+  const container = obj.entry && typeof obj.entry === 'object' ? obj.entry : obj;
+  const tRows = Array.isArray(container.t) ? container.t : [];
+  const gRows = Array.isArray(container.g) ? container.g : [];
   const useT = tRows.length > 0;
   const rows = useT ? tRows : gRows;
   if (!rows.length) return false;
 
   let parsedAny = false;
-  for (const row of rows) {
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
     if (!Array.isArray(row) || row.length < (useT ? 12 : 14)) continue;
     const tsMs = normalizeEpochMs(row[0]);
     if (tsMs === null) continue;
     const modelName = resolveScanString(strings, row[3])
-      || resolveScanString(strings, row[2])
       || resolveScanString(strings, row[1])
+      || resolveScanString(strings, row[2])
       || '';
     const tokens = safeNonNeg(row[7])
       + safeNonNeg(row[8])
       + safeNonNeg(row[9])
       + safeNonNeg(row[10])
       + safeNonNeg(row[11]);
-    const key = `${row[5]}:${row[6]}`;
+    const key = useT ? `t:${row[5]}:${row[6]}` : `g:${convKey || 'row'}:${i}:${tsMs}`;
     const prev = dedupMap.get(key);
     if (!prev || tokens > prev.tokens) {
       dedupMap.set(key, { tsMs, bucket: classifyScanModel(modelName), tokens });
@@ -397,6 +400,14 @@ function parseScanCachePayload(obj, dedupMap) {
     parsedAny = true;
   }
   return parsedAny;
+}
+
+function decodePayloadText(val) {
+  if (typeof val === 'string') return val;
+  if (Buffer.isBuffer(val) || val instanceof Uint8Array) {
+    return Buffer.from(val.buffer, val.byteOffset, val.byteLength).toString('utf8');
+  }
+  return null;
 }
 
 function readScanCacheSqlite(DatabaseSync, filePath, dedupMap) {
@@ -407,9 +418,27 @@ function readScanCacheSqlite(DatabaseSync, filePath, dedupMap) {
     const tables = db.prepare(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
     ).all();
-    for (const tbl of tables) {
-      const tableName = tbl?.name;
-      if (!tableName) continue;
+    const tableNames = tables.map((t) => t?.name).filter(Boolean);
+    const hasConvTable = tableNames.includes('conversation');
+
+    if (hasConvTable) {
+      try {
+        const rows = db.prepare('SELECT id, payload FROM conversation').all();
+        for (let i = 0; i < rows.length; i += 1) {
+          const text = decodePayloadText(rows[i]?.payload);
+          if (!text || text[0] !== '{') continue;
+          try {
+            const parsed = JSON.parse(text);
+            const convKey = `${filePath}:${rows[i]?.id ?? i}`;
+            if (parseScanCachePayload(parsed, dedupMap, convKey)) sawAny = true;
+          } catch { /* skip malformed JSON */ }
+        }
+        return sawAny;
+      } catch { /* fall through to generic scan */ }
+    }
+
+    for (const tableName of tableNames) {
+      if (tableName === 'auxiliary') continue;
       let cols = [];
       try { cols = db.prepare(`PRAGMA table_info(${quoteIdent(tableName)})`).all(); } catch { continue; }
       const candidateCols = cols
@@ -422,15 +451,17 @@ function readScanCacheSqlite(DatabaseSync, filePath, dedupMap) {
         rows = db.prepare(`SELECT ${candidateCols.map(quoteIdent).join(', ')} FROM ${quoteIdent(tableName)}`).all();
       } catch { continue; }
 
-      for (const row of rows) {
+      for (let rIdx = 0; rIdx < rows.length; rIdx += 1) {
+        const row = rows[rIdx];
         for (const col of candidateCols) {
-          const val = row?.[col];
-          if (typeof val !== 'string') continue;
-          const trimmed = val.trim();
+          const raw = decodePayloadText(row?.[col]);
+          if (!raw) continue;
+          const trimmed = raw.trim();
           if (!trimmed.startsWith('{') || (!trimmed.includes('"t"') && !trimmed.includes('"g"'))) continue;
           try {
             const parsed = JSON.parse(trimmed);
-            if (parseScanCachePayload(parsed, dedupMap)) sawAny = true;
+            const convKey = `${filePath}:${tableName}:${row?.id ?? rIdx}`;
+            if (parseScanCachePayload(parsed, dedupMap, convKey)) sawAny = true;
           } catch { /* skip non-JSON text */ }
         }
       }
