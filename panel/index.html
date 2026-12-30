@@ -352,6 +352,8 @@
   .jump-good-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
   .policy-event-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; min-width: 0; }
   .policy-event { display: grid; gap: 4px; padding: 7px 9px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); min-width: 0; overflow-wrap: anywhere; }
+  .policy-event.expired { opacity: .62; background: color-mix(in srgb, var(--muted) 42%, var(--bg)); }
+  .policy-event.expired .policy-event-title { color: var(--quiet); }
   .policy-event-title { font-size: 12px; font-weight: 600; color: var(--fg); line-height: 1.35; }
   .policy-event-summary { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; cursor: pointer; line-height: 1.38; }
   .policy-event-summary.expanded { display: block; overflow: visible; }
@@ -2101,13 +2103,26 @@
 
   function isActiveClientResetSignal(ri, now) {
     if (!ri || typeof ri !== 'object') return false;
+    if (ri.expired === true) return false;
     if (Number.isFinite(ri.expiresAt) && ri.expiresAt <= now) return false;
+    if (Number.isFinite(ri.targetResetAt) && ri.targetResetAt <= now) return false;
     if (ri.level === 'L3') return ri.signal === 'sprint' || ri.mode === 'sprint';
     if (ri.level === 'L2') {
       const sig = ri.signal ?? ri.mode ?? 'none';
       return sig !== 'none' && sig !== 'cooldown';
     }
     return false;
+  }
+
+  function expiredReasonLabel(reason) {
+    switch (reason) {
+      case 'passed_target': return '目标重置时点已过';
+      case 'ttl_expired': return '有效期已届满';
+      case 'redeemed_by_jump': return '本机已实锤回满核销';
+      case 'superseded_by_cooldown': return '已被后续官方收口取代';
+      case 'superseded_by_reset': return '已被后续重置记录覆盖';
+      default: return '已超过有效期';
+    }
   }
 
   function effectivePolicyHealthMeta(state, now = Date.now()) {
@@ -2230,7 +2245,13 @@
   }
 
   function renderMonitorIntelStrip(el, intel, now, platform = null) {
-    const isExpired = Boolean(intel && Number.isFinite(intel.expiresAt) && intel.expiresAt <= now);
+    const isExpired = Boolean(
+      intel && (
+        intel.expired === true
+        || (Number.isFinite(intel.expiresAt) && intel.expiresAt <= now)
+        || (Number.isFinite(intel.targetResetAt) && intel.targetResetAt <= now)
+      ),
+    );
     const hasIntel = intel && typeof intel === 'object' && !isExpired && (
       intel.summary || intel.level || intel.localJumpConfirmed || (intel.signal && intel.signal !== 'none')
     );
@@ -2242,11 +2263,11 @@
     }
     const lvl = intel.level ? String(intel.level).toUpperCase() : '';
     const conf = Number.isFinite(intel.confidence) && intel.confidence > 0 ? ` ${Math.round(intel.confidence)}分` : '';
+    const hasLiveTarget = Number.isFinite(intel.targetResetAt) && intel.targetResetAt > now;
     const isUpcomingSprint = lvl === 'L3'
       && !intel.localJumpConfirmed
       && (intel.signal === 'sprint' || intel.mode === 'sprint')
-      && Number.isFinite(intel.expiresAt)
-      && intel.expiresAt > now;
+      && hasLiveTarget;
     let badgeText = '';
     let badgeTone = '';
     let summaryText = intel.summary || (intel.localJumpConfirmed ? '本机号池已确认异常回血' : '有重置相关信号');
@@ -2263,7 +2284,7 @@
       } else if (isUpcomingSprint) {
         badgeText = `L3 即将重置${conf}`;
         badgeTone = 'good';
-        summaryText = `即将重置 · 剩 ${resetCountdown(intel.expiresAt, now)}，建议放量狂蹬`;
+        summaryText = `即将重置 · 剩 ${resetCountdown(intel.targetResetAt, now)}，建议放量狂蹬`;
       } else {
         badgeText = `L3 预告${conf}`;
         badgeTone = intel.signal === 'cooldown' ? 'warn' : 'good';
@@ -2284,8 +2305,10 @@
     const tipParts = [rawSummary];
     const byText = policyJudgedByLabel(intel.judgedBy);
     if (byText) tipParts.push(byText);
-    if (Number.isFinite(intel.expiresAt) && intel.expiresAt > now) {
-      tipParts.push(lvl === 'L0' ? `至 ${formatExpiryClock(intel.expiresAt, now)} 失效` : `剩 ${resetCountdown(intel.expiresAt, now)}`);
+    if (isUpcomingSprint) {
+      tipParts.push(`剩 ${resetCountdown(intel.targetResetAt, now)}`);
+    } else if (Number.isFinite(intel.expiresAt) && intel.expiresAt > now) {
+      tipParts.push(`至 ${formatExpiryClock(intel.expiresAt, now)} 失效`);
     }
     const tip = tipParts.join(' · ');
     el.title = tip;
@@ -3073,25 +3096,44 @@
     if (visibleEvents.length) {
       const frag = document.createDocumentFragment();
       for (const ev of visibleEvents) {
-        const li = node('li', null, 'policy-event');
+        const origLvl = ev.originalLevel || ev.level || 'L1';
+        const origConf = Number.isFinite(ev.originalConfidence)
+          ? `${Math.round(ev.originalConfidence)}分`
+          : (Number.isFinite(ev.confidence) ? `${Math.round(ev.confidence)}分` : '');
+        const origMode = ev.originalMode || ev.mode || 'none';
+        const hasLiveTarget = Number.isFinite(ev.targetResetAt) && ev.targetResetAt > now;
+        const isExpiredEv = ev.expired === true
+          || (origLvl !== 'L1' && Number.isFinite(ev.expiresAt) && ev.expiresAt <= now)
+          || (origLvl === 'L3' && Number.isFinite(ev.targetResetAt) && ev.targetResetAt <= now);
+
+        const li = node('li', null, `policy-event${isExpiredEv ? ' expired' : ''}`);
         const head = node('div', null, 'history-head');
         const badges = node('div', null, 'badges');
-        const lvl = ev.level || 'L1';
-        const conf = Number.isFinite(ev.confidence) ? `${Math.round(ev.confidence)}分` : '';
-        const isExpiredEv = Number.isFinite(ev.expiresAt) && ev.expiresAt <= now;
-        const effectiveLvl = isExpiredEv && (lvl === 'L0' || lvl === 'L2' || lvl === 'L3') ? 'L1' : lvl;
-        const lvlTone = effectiveLvl === 'L3' ? 'good' : (effectiveLvl === 'L2' || effectiveLvl === 'L0') ? 'warn' : '';
-        let lvlText;
-        if (effectiveLvl === 'L0') {
-          lvlText = `L0 收口${conf ? ` ${conf}` : ''}${Number.isFinite(ev.expiresAt) ? ` · 至 ${formatExpiryClock(ev.expiresAt, now)}` : ''}`;
-        } else if (effectiveLvl === 'L3' && ev.source !== 'local_jump' && Number.isFinite(ev.expiresAt) && ev.expiresAt > now) {
-          lvlText = `L3 即将重置${conf ? ` ${conf}` : ''} · 剩 ${resetCountdown(ev.expiresAt, now)}`;
-        } else if (effectiveLvl === 'L1') {
-          lvlText = `L1 静默${isExpiredEv ? ' 50分' : (conf ? ` ${conf}` : '')}`;
+        if (isExpiredEv) {
+          const expBadge = node('span', '已过期', 'badge');
+          expBadge.title = expiredReasonLabel(ev.expiredReason);
+          badges.append(expBadge);
+          const origBadge = node('span', `${origLvl}${origConf ? ` ${origConf}` : ''}`, 'badge outline');
+          origBadge.title = '发帖时原始评级';
+          badges.append(origBadge);
         } else {
-          lvlText = `${effectiveLvl}${conf ? ` ${conf}` : ''}`;
+          const lvl = ev.level || origLvl || 'L1';
+          const conf = Number.isFinite(ev.confidence) ? `${Math.round(ev.confidence)}分` : origConf;
+          const lvlTone = lvl === 'L3' ? 'good' : (lvl === 'L2' || lvl === 'L0') ? 'warn' : '';
+          let lvlText;
+          if (lvl === 'L0') {
+            lvlText = `L0 收口${conf ? ` ${conf}` : ''}${Number.isFinite(ev.expiresAt) ? ` · 至 ${formatExpiryClock(ev.expiresAt, now)}` : ''}`;
+          } else if (lvl === 'L3' && ev.source !== 'local_jump' && hasLiveTarget && (ev.mode === 'sprint' || origMode === 'sprint')) {
+            lvlText = `L3 即将重置${conf ? ` ${conf}` : ''} · 剩 ${resetCountdown(ev.targetResetAt, now)}`;
+          } else if (lvl === 'L3' && ev.source === 'local_jump') {
+            lvlText = `L3 实锤${conf ? ` ${conf}` : ''}`;
+          } else if (lvl === 'L1') {
+            lvlText = `L1 静默${conf ? ` ${conf}` : ''}`;
+          } else {
+            lvlText = `${lvl}${conf ? ` ${conf}` : ''}`;
+          }
+          badges.append(node('span', lvlText, `badge${lvlTone ? ` ${lvlTone}` : ''}`));
         }
-        badges.append(node('span', lvlText, `badge${lvlTone ? ` ${lvlTone}` : ''}`));
         if (ev.provider) {
           badges.append(node('span', ev.provider === 'antigravity' ? 'AGY' : ev.provider === 'codex' ? 'Codex' : ev.provider, 'badge outline'));
         }

@@ -50,7 +50,11 @@ export const HEALTH_LABELS = Object.freeze({
 
 function isActiveResetSignal(ri, nowMs = null) {
   if (!ri || typeof ri !== 'object') return false;
+  if (ri.expired === true) return false;
   if (Number.isFinite(nowMs) && Number.isFinite(ri.expiresAt) && ri.expiresAt <= nowMs) {
+    return false;
+  }
+  if (Number.isFinite(nowMs) && Number.isFinite(ri.targetResetAt) && ri.targetResetAt <= nowMs) {
     return false;
   }
   if (ri.level === 'L3') return ri.signal === 'sprint' || ri.mode === 'sprint';
