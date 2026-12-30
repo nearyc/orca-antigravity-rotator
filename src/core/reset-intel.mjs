@@ -21,6 +21,7 @@ export const INTEL_SOURCES = Object.freeze([
     label: 'geminireset.net',
     provider: 'antigravity',
     url: 'https://www.geminireset.net/api/v1/events.json',
+    fallbackUrl: 'https://gemini-resets.com/data/resets.json',
   }),
   Object.freeze({
     id: 'si-reset',
@@ -349,13 +350,16 @@ export function parseGeminiResetEvents(payload) {
   for (const row of rows) {
     if (!row || typeof row !== 'object') continue;
     const kind = cleanText(row.kind || row.type || 'reset').toLowerCase();
-    const at = parseTimestamp(row.iso ?? row.date ?? row.createdAt ?? row.timestamp);
-    const title = truncateText(row.title || row.quote || `Gemini ${kind}`, 120);
-    const quoteParts = [row.scope, row.author, row.quote].map((v) => cleanText(v)).filter(Boolean);
+    const at = parseTimestamp(row.iso ?? row.announced_at ?? row.date ?? row.createdAt ?? row.timestamp);
+    const rawAuthor = typeof row.source === 'object' && row.source ? row.source.author : row.author;
+    const rawUrl = typeof row.source === 'object' && row.source ? row.source.url : (row.source ?? row.url);
+    const rawBody = row.quote ?? row.text ?? '';
+    const title = truncateText(row.title || rawBody || `Gemini ${kind}`, 120);
+    const quoteParts = [row.scope, rawAuthor, rawBody].map((v) => cleanText(v)).filter(Boolean);
     const quote = truncateText(quoteParts.join(' · '), SUMMARY_MAX_LEN);
-    const url = sanitizeHttpUrl(row.source ?? row.url);
+    const url = sanitizeHttpUrl(rawUrl);
     const rawId = cleanText(String(row.id ?? '')) || `${kind}:${at ?? 'na'}:${title.slice(0, 24)}`;
-    const windowEndAt = parseTimestamp(row.windowEndAt ?? row.effectiveAt ?? row.expiresAt);
+    const windowEndAt = parseTimestamp(row.windowEndAt ?? row.usable_until ?? row.effectiveAt ?? row.expiresAt);
     events.push({
       eventId: `geminireset:${rawId}`,
       id: rawId,
@@ -390,21 +394,23 @@ export function parseSiResetSummary(payload) {
       averages[provider] = Math.round(Number(info.avgIntervalDays) * 10) / 10;
     }
     const at = parseTimestamp(info.lastResetAt);
-    const kind = cleanText(info.lastResetType || 'reset').toLowerCase();
+    const resetType = cleanText(info.lastResetType || 'reset').toLowerCase();
+    const kind = 'reset';
     const note = truncateText(info.lastResetNote || '', SUMMARY_MAX_LEN);
     const url = sanitizeHttpUrl(info.lastResetUrl);
     if (at !== null || note || url) {
       const label = provider === 'codex' ? 'Codex' : 'Gemini';
       const avgNote = averages[provider] ? `（平均间隔 ${averages[provider]} 天）` : '';
       events.push({
-        eventId: `si-reset:${provider}:${at ?? kind}`,
-        id: `${provider}:${at ?? kind}`,
+        eventId: `si-reset:${provider}:${at ?? resetType}`,
+        id: `${provider}:${at ?? resetType}`,
         source: 'si-reset',
         provider,
         kind,
+        resetType,
         at,
         windowEndAt: null,
-        title: `${label} 交叉印证：${kind || 'reset'}${avgNote}`,
+        title: `${label} 交叉印证：${resetType || 'reset'}${avgNote}`,
         note,
         summary: note || `${label} 最近重置记录${avgNote}`,
         url,
@@ -512,7 +518,10 @@ async function fetchJsonWithTimeout(url, fetchFn, timeoutMs = FETCH_TIMEOUT_MS) 
   try {
     const res = await fetchFn(url, {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'orca-rotator/1.2 (+https://github.com/nearyc/orca-antigravity-rotator)',
+      },
       signal: controller.signal,
     });
     if (!res?.ok) {
@@ -650,7 +659,17 @@ export function createResetIntel({
     try {
       await Promise.all(INTEL_SOURCES.map(async (meta) => {
         try {
-          const payload = await fetchJsonWithTimeout(meta.url, fetchFn, timeoutMs);
+          let payload;
+          try {
+            payload = await fetchJsonWithTimeout(meta.url, fetchFn, timeoutMs);
+          } catch (primaryErr) {
+            if (!meta.fallbackUrl) throw primaryErr;
+            try {
+              payload = await fetchJsonWithTimeout(meta.fallbackUrl, fetchFn, timeoutMs);
+            } catch {
+              throw primaryErr;
+            }
+          }
           let parsedEvents = [];
           if (meta.id === 'codex-reset-cn') {
             parsedEvents = parseCodexResetRecords(payload);
@@ -775,6 +794,7 @@ export function createResetIntel({
       needsAuxReview: false,
       title: `${p === 'codex' ? 'Codex' : 'Antigravity'} 本机号池异常回血（${jumped.length} 号）`,
       summary: `同次刷新 ${jumped.length} 个非 API-key 账号在原 resetsAt 到期前周余量回涨 ≥25% 且达 ≥95%`,
+      count: jumped.length,
       jumpedCount: jumped.length,
       samples: jumped.slice(0, 5),
     };
@@ -989,9 +1009,14 @@ export function createResetIntel({
       loaded,
       lastFetchedAt,
       fetching,
-      sources: sources.map((s) => ({ ...s })),
+      sources: sources.map((s) => ({
+        ...s,
+        name: s.name || s.label || s.id,
+        fetchedAt: s.fetchedAt ?? s.lastFetchedAt ?? null,
+        itemCount: s.itemCount ?? s.count ?? 0,
+      })),
       events: events.map((ev) => ({ ...ev })),
-      localJumps: localJumps.map((j) => ({ ...j })),
+      localJumps: localJumps.map((j) => ({ ...j, count: j.count ?? j.jumpedCount ?? 0 })),
       activeReports: {
         codex: activeReports.codex ? { ...activeReports.codex } : null,
         antigravity: activeReports.antigravity ? { ...activeReports.antigravity } : null,

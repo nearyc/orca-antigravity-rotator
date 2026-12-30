@@ -125,10 +125,12 @@ export function createSessionDispatcher({
     todayPushCount: 0,
     emergencyBypassUsedToday: false,
     lastPushAt: null,
+    lastPushTier: null,
     lastPushByTier: {},
     lastPushSummary: null,
     todayAuxWakeCount: 0,
     lastAuxWakeAt: null,
+    lastAuxStatus: null,
     completedSweepSlots: [],
     dispatchedEventIds: [],
   };
@@ -162,10 +164,12 @@ export function createSessionDispatcher({
         todayPushCount: Number.isFinite(saved.todayPushCount) ? Math.max(0, Math.floor(saved.todayPushCount)) : 0,
         emergencyBypassUsedToday: Boolean(saved.emergencyBypassUsedToday),
         lastPushAt: Number.isFinite(saved.lastPushAt) ? saved.lastPushAt : null,
+        lastPushTier: typeof saved.lastPushTier === 'string' ? saved.lastPushTier : null,
         lastPushByTier: saved.lastPushByTier && typeof saved.lastPushByTier === 'object' ? { ...saved.lastPushByTier } : {},
         lastPushSummary: typeof saved.lastPushSummary === 'string' ? saved.lastPushSummary : null,
         todayAuxWakeCount: Number.isFinite(saved.todayAuxWakeCount) ? Math.max(0, Math.floor(saved.todayAuxWakeCount)) : 0,
         lastAuxWakeAt: Number.isFinite(saved.lastAuxWakeAt) ? saved.lastAuxWakeAt : null,
+        lastAuxStatus: typeof saved.lastAuxStatus === 'string' ? saved.lastAuxStatus : null,
         completedSweepSlots: Array.isArray(saved.completedSweepSlots) ? saved.completedSweepSlots.slice(-10) : [],
         dispatchedEventIds: Array.isArray(saved.dispatchedEventIds)
           ? saved.dispatchedEventIds.filter((x) => typeof x === 'string' && x).slice(-DISPATCHED_IDS_LIMIT)
@@ -283,6 +287,7 @@ export function createSessionDispatcher({
         state.lastPushByTier = { ...state.lastPushByTier, [tier]: at };
       }
       state.lastPushAt = at;
+      state.lastPushTier = cleanText(tier || '') || null;
       state.lastPushSummary = body.split('\n')[0];
       await persist();
       onLog(`已推送主会话：${subject}`);
@@ -343,11 +348,14 @@ export function createSessionDispatcher({
       }
       state.todayAuxWakeCount += 1;
       state.lastAuxWakeAt = at;
+      state.lastAuxStatus = manual ? '已手动派发' : '已自动派发';
       await persist();
       onLog(`已唤醒辅会话研判：${subject}`);
       return { sent: true, subject, eventIds: newIds, manual };
     } catch (err) {
       const error = cleanText(err?.message || '唤醒辅会话失败');
+      state.lastAuxStatus = `失败: ${error.slice(0, 36)}`;
+      await persist();
       onLog(`唤醒辅会话失败：${error}`);
       return { sent: false, error };
     } finally {
@@ -386,14 +394,18 @@ export function createSessionDispatcher({
 
   function stats() {
     ensureToday(now());
+    const cfg = { ...DEFAULT_DISPATCH_CONFIG, ...(getConfig() || {}) };
     return {
       dateKey: state.dateKey,
       todayPushCount: state.todayPushCount,
+      maxDailyPushes: Math.max(1, Number(cfg.maxDailyPushes) || 3),
       emergencyBypassUsedToday: state.emergencyBypassUsedToday,
       lastPushAt: state.lastPushAt,
+      lastPushTier: state.lastPushTier,
       lastPushSummary: state.lastPushSummary,
       todayAuxWakeCount: state.todayAuxWakeCount,
       lastAuxWakeAt: state.lastAuxWakeAt,
+      lastAuxStatus: state.lastAuxStatus,
       dispatchedEventCount: state.dispatchedEventIds.length,
     };
   }

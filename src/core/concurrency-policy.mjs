@@ -36,6 +36,7 @@ export const TIER_LABELS = Object.freeze({
 export const DEFAULT_POLICY_CONFIG = Object.freeze({
   enabled: true,
   pollMinutes: 15,
+  intelPollMinutes: 15,
   minDwellMinutes: 10,
   staleMinutes: 10,
   pushEnabled: false,
@@ -43,7 +44,7 @@ export const DEFAULT_POLICY_CONFIG = Object.freeze({
   mainChatId: '',
   auxAutoWake: false,
   auxBotName: '',
-  auxChatId: '',
+  auxChatId: 'new',
   auxDailySweepCount: 1,
   pushCooldownMinutes: 45,
   maxDailyPushes: 3,
@@ -101,7 +102,14 @@ export function sanitizePolicyConfig(input, prev = DEFAULT_POLICY_CONFIG) {
   if (!input || typeof input !== 'object') return base;
   const next = { ...base };
   if (typeof input.enabled === 'boolean') next.enabled = input.enabled;
-  if (input.pollMinutes !== undefined) next.pollMinutes = clampInt(input.pollMinutes, 5, 240, next.pollMinutes);
+  const rawPoll = input.intelPollMinutes !== undefined ? input.intelPollMinutes : input.pollMinutes;
+  if (rawPoll !== undefined) {
+    const clampedPoll = clampInt(rawPoll, 5, 240, next.pollMinutes);
+    next.pollMinutes = clampedPoll;
+    next.intelPollMinutes = clampedPoll;
+  } else {
+    next.intelPollMinutes = next.pollMinutes;
+  }
   if (input.minDwellMinutes !== undefined) next.minDwellMinutes = clampInt(input.minDwellMinutes, 0, 120, next.minDwellMinutes);
   if (input.staleMinutes !== undefined) next.staleMinutes = clampInt(input.staleMinutes, 2, 120, next.staleMinutes);
   if (typeof input.pushEnabled === 'boolean') next.pushEnabled = input.pushEnabled;
@@ -704,7 +712,7 @@ export function createConcurrencyPolicy({
         events: Array.isArray(intelSnap.events) ? intelSnap.events : [],
         localJumps: Array.isArray(intelSnap.localJumps) ? intelSnap.localJumps : [],
       },
-      config: { ...config, baseSlots: cloneBaseSlots(config.baseSlots) },
+      config: { ...config, intelPollMinutes: config.pollMinutes, baseSlots: cloneBaseSlots(config.baseSlots) },
       dispatchStats: dispatcher?.stats ? dispatcher.stats() : null,
       logs: [...logs],
       controlPort: getControlPort(),
