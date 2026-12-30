@@ -3,7 +3,7 @@ import https from 'node:https';
 import { cleanText } from '../../core/switch-history.mjs';
 import { buildUpstreamPath, normalizeUpstreamBaseUrl } from './sse-relay.mjs';
 
-export const DEFAULT_Q1_PROXY_PORT = 18473;
+export const DEFAULT_Q1_PROXY_PORT = 28473;
 export const DEFAULT_Q1_UPSTREAM_URL = 'https://chat-test.q1.com/v1';
 export const DEFAULT_BLOCKED_PATTERNS = Object.freeze(['gpt-*']);
 

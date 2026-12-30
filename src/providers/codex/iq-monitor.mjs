@@ -259,6 +259,34 @@ export function createCodexIqMonitor({
   let backoffUntil = 0;
   let timerId = null;
   let loaded = false;
+  let quarantineGroupExists = null;
+  let quarantineGroupCheckedAt = 0;
+
+  async function refreshQuarantineGroupStatus(force = false) {
+    const groupName = config.quarantineGroup;
+    if (!groupName) {
+      quarantineGroupExists = null;
+      return;
+    }
+    if (!cli?.accountGroupsList) return;
+    const at = now();
+    if (!force && at - quarantineGroupCheckedAt < 2 * MINUTE) return;
+    quarantineGroupCheckedAt = at;
+    try {
+      const res = await cli.accountGroupsList();
+      if (!res?.supported) {
+        quarantineGroupExists = null;
+        return;
+      }
+      const lower = groupName.toLowerCase();
+      quarantineGroupExists = (res.groups || []).some((g) => {
+        const name = cleanText(g?.name || g?.id || '').toLowerCase();
+        return name === lower;
+      });
+    } catch {
+      quarantineGroupExists = null;
+    }
+  }
 
   const ready = Promise.resolve()
     .then(() => storage?.get?.(STORAGE_KEY))
@@ -691,10 +719,14 @@ export function createCodexIqMonitor({
 
   function scheduleLoop() {
     if (disposed || timerId !== null) return;
+    void refreshQuarantineGroupStatus(true).then(() => { if (!disposed) onChanged(); });
     timerId = scheduleOnce(async () => {
       timerId = null;
       if (disposed) return;
-      try { await runTick(); } catch { /* Loop must stay alive. */ }
+      try {
+        await refreshQuarantineGroupStatus(false);
+        await runTick();
+      } catch { /* Loop must stay alive. */ }
       scheduleLoop();
     }, 30_000);
     if (typeof timerId?.unref === 'function') timerId.unref();
@@ -762,7 +794,11 @@ export function createCodexIqMonitor({
 
   async function setConfig(patch) {
     await ready;
+    const prevGroup = config.quarantineGroup;
     config = sanitizeIqConfig(patch, config);
+    if (config.quarantineGroup !== prevGroup) {
+      await refreshQuarantineGroupStatus(true);
+    }
     await persist();
     onChanged();
     return { success: true, config: { ...config } };
@@ -788,6 +824,11 @@ export function createCodexIqMonitor({
       activeAccountId,
       backoffUntil: backoffUntil > at ? backoffUntil : null,
       queuedIds: [...priorityQueue],
+      quarantineGroupStatus: {
+        configured: Boolean(config.quarantineGroup),
+        groupName: config.quarantineGroup || '',
+        exists: quarantineGroupExists,
+      },
       config: { ...config },
       accounts: accountsCopy,
     };

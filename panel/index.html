@@ -481,6 +481,7 @@
     <div id="codex-error" class="message error" role="alert" hidden></div>
     <div id="codex-diagnostics" class="stack" hidden></div>
     <div id="codex-no-fallback-alert" class="message error alert-strong" role="alert" hidden></div>
+    <div id="codex-quarantine-group-alert" class="message info" role="status" hidden></div>
     <div id="codex-unsynced-alert" class="message info" role="status" hidden></div>
 
     <section class="card hero-card" aria-label="Codex 当前状态">
@@ -555,7 +556,7 @@
         <span id="codex-q1-checked" class="quiet number">—</span>
       </div>
       <div class="q1-proxy-row">
-        <span class="quiet">本地代理：<code id="codex-q1-proxy-url">http://127.0.0.1:18473/v1</code></span>
+        <span class="quiet">本地代理：<code id="codex-q1-proxy-url">http://127.0.0.1:28473/v1</code></span>
         <div class="account-actions">
           <span id="codex-q1-counters" class="quiet number">拦截 0 · 透传 0</span>
           <button id="codex-q1-copy-proxy" class="ghost compact" type="button">复制</button>
@@ -2009,6 +2010,16 @@
       lowAlertEl.hidden = true;
       lowAlertEl.textContent = '';
     }
+
+    const qGroup = state.iq?.quarantineGroupStatus;
+    const qGroupEl = $('codex-quarantine-group-alert');
+    if (managed && qGroup?.configured && qGroup.exists === false) {
+      qGroupEl.hidden = false;
+      qGroupEl.textContent = `提示：Cockpit 中尚未创建「${qGroup.groupName}」分组。建议在 Cockpit 桌面端新建该分组并将配额刷新策略设为「关闭刷新」，确认降智隔离后即可 100% 零请求完全静置。`;
+    } else {
+      qGroupEl.hidden = true;
+      qGroupEl.textContent = '';
+    }
     for (const text of planWorkspaceBadge(activeAccount?.planType, activeAccount?.workspaceLabel)) {
       extraHeroBadges.push(node('span', text, 'badge'));
     }
@@ -2169,7 +2180,7 @@
       hitBadge.hidden = true;
     }
     $('codex-q1-checked').textContent = q1.lastCheckedAt ? ageText(q1.lastCheckedAt, now) : '未检测';
-    const proxyUrl = q1.proxy?.localBaseUrl || `http://127.0.0.1:${q1.config?.proxyPort ?? 18473}/v1`;
+    const proxyUrl = q1.proxy?.localBaseUrl || `http://127.0.0.1:${q1.config?.proxyPort ?? 28473}/v1`;
     $('codex-q1-proxy-url').textContent = proxyUrl;
     $('codex-q1-counters').textContent = `拦截 ${q1.proxy?.blockedCount ?? 0} · 透传 ${q1.proxy?.passedCount ?? 0}`;
     $('codex-q1-test').disabled = blocked || !!q1.running;

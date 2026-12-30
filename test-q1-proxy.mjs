@@ -162,7 +162,7 @@ test('q1Monitor state machine: 2x5 pass, near-miss round 3 no block, confirmed r
     proxy: {
       setGptBlocked: (v) => { blockedState = Boolean(v); },
       setConfig: () => {},
-      status: () => ({ running: true, port: 18473, localBaseUrl: 'http://127.0.0.1:18473/v1', gptBlocked: blockedState, blockedCount: 0, passedCount: 0 }),
+      status: () => ({ running: true, port: 28473, localBaseUrl: 'http://127.0.0.1:28473/v1', gptBlocked: blockedState, blockedCount: 0, passedCount: 0 }),
     },
     resolveApiKey: () => 'super-secret-q1-key',
     now: () => clock,

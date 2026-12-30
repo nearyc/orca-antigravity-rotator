@@ -233,9 +233,15 @@ export function createQ1Monitor({
   const ready = Promise.resolve()
     .then(() => storage?.get?.(STORAGE_KEY))
     .catch(() => null)
-    .then((saved) => {
+    .then(async (saved) => {
+      let migrated = false;
       if (saved && typeof saved === 'object') {
         config = sanitizeQ1Config(saved.config, DEFAULT_Q1_CONFIG);
+        // Migrate the legacy 18473 default (often occupied by local Vite dev servers) to DEFAULT_Q1_PROXY_PORT.
+        if (config.proxyPort === 18473 && DEFAULT_Q1_PROXY_PORT !== 18473) {
+          config = { ...config, proxyPort: DEFAULT_Q1_PROXY_PORT };
+          migrated = true;
+        }
         status = saved.status === 'blocked' ? 'blocked' : 'healthy';
         blockedAt = Number.isFinite(saved.blockedAt) && saved.blockedAt > 0 ? saved.blockedAt : null;
         nextCheckAt = Number.isFinite(saved.nextCheckAt) && saved.nextCheckAt > 0 ? saved.nextCheckAt : null;
@@ -253,6 +259,7 @@ export function createQ1Monitor({
         proxy.setGptBlocked(status === 'blocked');
       }
       loaded = true;
+      if (migrated) await persist();
     });
 
   async function persist() {
