@@ -28,20 +28,453 @@ let gwCache = { at: 0, data: null };
 let sysCache = { at: 0, data: null, refreshing: false };
 
 const TELEMETRY_HOSTS = new Set(['play.googleapis.com', 'firebaselogging-pa.googleapis.com']);
-const MAX_TRACKED_TELEMETRY_IDS = 10_000;
 const HIGH_UPLOAD_THRESHOLD_BYTES = 10 * 1024 * 1024;
-const telemetryBlockedConns = new Map();
-let telemetryBlockedOverflow = 0;
+const MIHOMO_WS_BASE = 'ws://127.0.0.1:19090';
+const WS_RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10_000];
+const MAX_CHAINS_PER_HOST = 20;
 
-function recordTelemetryBlocked(id, host) {
-  const key = String(id || '').trim();
-  if (!key || telemetryBlockedConns.has(key)) return;
-  telemetryBlockedConns.set(key, { host, at: Date.now() });
-  if (telemetryBlockedConns.size > MAX_TRACKED_TELEMETRY_IDS) {
-    const oldestKey = telemetryBlockedConns.keys().next().value;
-    telemetryBlockedConns.delete(oldestKey);
-    telemetryBlockedOverflow += 1;
+function stripHostPort(rawTarget) {
+  const target = String(rawTarget || '').trim();
+  if (!target) return '';
+  if (target.startsWith('[')) {
+    const m = target.match(/^\[([^\]]+)\](?::\d+)?$/);
+    return (m ? m[1] : target.slice(1)).toLowerCase();
   }
+  const singlePort = target.match(/^([^:]+):\d+$/);
+  if (singlePort) return singlePort[1].toLowerCase();
+  return target.toLowerCase();
+}
+
+export function parseRejectLogPayload(payload) {
+  if (typeof payload !== 'string') return null;
+  const text = payload.trim();
+  if (!text) return null;
+  const m = text.match(/^(?:\[[A-Za-z0-9_-]+\]\s+)?\S+\s+-->\s+(\S+)\s+match\s+(.+?)\s+using\s+(REJECT(?:-DROP)?)$/i);
+  if (!m) return null;
+  const host = stripHostPort(m[1]);
+  if (!host) return null;
+  const rule = m[2].trim();
+  const action = m[3].toUpperCase();
+  return { host, rule, action };
+}
+
+export function createMihomoStatsTracker({
+  now = Date.now,
+  maxTrackedConns = 10_000,
+  maxTrackedHosts = 500,
+} = {}) {
+  const safeMaxConns = Math.max(1, Number(maxTrackedConns) || 10_000);
+  const safeMaxHosts = Math.max(1, Number(maxTrackedHosts) || 500);
+
+  let startedAt = now();
+  let telemetryBlockedCount = 0;
+  let lastBlockedAt = 0;
+  let uploadTotal = 0;
+  let downloadTotal = 0;
+  let activeCount = 0;
+  let hasConnectionsFrame = false;
+  let byInbound = {};
+  let byPort = {};
+  let activeConnections = [];
+  let lastActiveByHost = new Map();
+  let lastActiveConnIds = new Set();
+  const wsStatus = { connections: false, logs: false };
+
+  const seenConns = new Map();
+  const domainTotals = new Map();
+  const blockedByHost = new Map();
+
+  function getOrCreateHost(hostKey) {
+    let entry = domainTotals.get(hostKey);
+    if (!entry) {
+      entry = {
+        host: hostKey,
+        upload: 0,
+        download: 0,
+        connCount: 0,
+        rejectedConnCount: 0,
+        blockedCount: 0,
+        chains: new Set(),
+        telemetry: TELEMETRY_HOSTS.has(hostKey.toLowerCase()),
+        lastSeenAt: 0,
+        lastBlockedAt: 0,
+        lastAction: '',
+      };
+      domainTotals.set(hostKey, entry);
+    }
+    return entry;
+  }
+
+  function addChain(entry, chain) {
+    if (!chain) return;
+    if (entry.chains.size >= MAX_CHAINS_PER_HOST && !entry.chains.has(chain)) return;
+    entry.chains.add(chain);
+  }
+
+  function recordBlockedEvent(hostKey, ts, rule = '', action = 'REJECT') {
+    telemetryBlockedCount += 1;
+    lastBlockedAt = ts;
+    const hostEntry = getOrCreateHost(hostKey);
+    hostEntry.blockedCount += 1;
+    hostEntry.lastBlockedAt = ts;
+    hostEntry.lastSeenAt = Math.max(hostEntry.lastSeenAt, ts);
+    hostEntry.lastAction = action;
+    addChain(hostEntry, action);
+
+    let b = blockedByHost.get(hostKey);
+    if (!b) {
+      b = { host: hostKey, count: 0, lastBlockedAt: 0, lastRule: '', lastAction: '' };
+      blockedByHost.set(hostKey, b);
+    }
+    b.count += 1;
+    b.lastBlockedAt = ts;
+    if (rule) b.lastRule = rule;
+    if (action) b.lastAction = action;
+  }
+
+  function evictConnsIfNeeded(activeIdSet) {
+    if (seenConns.size <= safeMaxConns) return;
+    const excess = seenConns.size - safeMaxConns;
+    const inactive = [];
+    for (const [id, rec] of seenConns.entries()) {
+      if (!activeIdSet.has(id)) inactive.push([id, rec.lastSeenAt]);
+    }
+    inactive.sort((a, b) => a[1] - b[1]);
+    let removed = 0;
+    for (let i = 0; i < inactive.length && removed < excess; i += 1) {
+      seenConns.delete(inactive[i][0]);
+      removed += 1;
+    }
+    if (seenConns.size > safeMaxConns) {
+      const remaining = Array.from(seenConns.entries()).sort((a, b) => a[1].lastSeenAt - b[1].lastSeenAt);
+      for (let i = 0; i < remaining.length && seenConns.size > safeMaxConns; i += 1) {
+        seenConns.delete(remaining[i][0]);
+      }
+    }
+  }
+
+  function evictHostsIfNeeded() {
+    if (domainTotals.size > safeMaxHosts) {
+      const candidates = Array.from(domainTotals.values()).sort((a, b) => {
+        const aAct = (lastActiveByHost.get(a.host) || 0) > 0 ? 1 : 0;
+        const bAct = (lastActiveByHost.get(b.host) || 0) > 0 ? 1 : 0;
+        if (aAct !== bAct) return aAct - bAct;
+        const trafficDiff = (a.upload + a.download) - (b.upload + b.download);
+        if (trafficDiff !== 0) return trafficDiff;
+        return a.lastSeenAt - b.lastSeenAt;
+      });
+      for (let i = 0; i < candidates.length && domainTotals.size > safeMaxHosts; i += 1) {
+        domainTotals.delete(candidates[i].host);
+      }
+    }
+    if (blockedByHost.size > safeMaxHosts) {
+      const bCandidates = Array.from(blockedByHost.values()).sort((a, b) => {
+        if (a.count !== b.count) return a.count - b.count;
+        return a.lastBlockedAt - b.lastBlockedAt;
+      });
+      for (let i = 0; i < bCandidates.length && blockedByHost.size > safeMaxHosts; i += 1) {
+        blockedByHost.delete(bCandidates[i].host);
+      }
+    }
+  }
+
+  function setWsStatus(patch = {}) {
+    if (typeof patch.connections === 'boolean') wsStatus.connections = patch.connections;
+    if (typeof patch.logs === 'boolean') wsStatus.logs = patch.logs;
+    return { ...wsStatus };
+  }
+
+  function ingestConnectionsFrame(frame) {
+    const ts = now();
+    if (frame?.uploadTotal !== undefined && frame?.uploadTotal !== null) {
+      uploadTotal = Number(frame.uploadTotal) || 0;
+    }
+    if (frame?.downloadTotal !== undefined && frame?.downloadTotal !== null) {
+      downloadTotal = Number(frame.downloadTotal) || 0;
+    }
+    hasConnectionsFrame = true;
+
+    const rawConns = Array.isArray(frame?.connections) ? frame.connections : [];
+    const nextByInbound = {};
+    const nextByPort = {};
+    const nextActiveByHost = new Map();
+    const nextActiveConnIds = new Set();
+    const connsOut = [];
+
+    for (let i = 0; i < rawConns.length; i += 1) {
+      const c = rawConns[i];
+      if (!c || typeof c !== 'object') continue;
+      const inbound = c.metadata?.inboundName || 'unknown';
+      const inboundPort = Number(c.metadata?.inboundPort || 0);
+      const rawHost = String(c.metadata?.host || c.metadata?.destinationIP || '').trim();
+      const hostKey = rawHost ? rawHost.toLowerCase() : '(unknown)';
+      const chainsArr = Array.isArray(c.chains) ? c.chains.map(String) : [];
+      const chain = chainsArr.join(' → ');
+      const upload = Number(c.upload || 0);
+      const download = Number(c.download || 0);
+      const isRejectChain = chainsArr.some((x) => /^REJECT(?:-|$)/i.test(x.trim()));
+      const rejectAction = isRejectChain
+        ? (chainsArr.find((x) => /^REJECT(?:-|$)/i.test(x.trim())) || 'REJECT').trim().toUpperCase()
+        : '';
+
+      nextByInbound[inbound] = (nextByInbound[inbound] || 0) + 1;
+      if (inboundPort > 0) nextByPort[String(inboundPort)] = (nextByPort[String(inboundPort)] || 0) + 1;
+      nextActiveByHost.set(hostKey, (nextActiveByHost.get(hostKey) || 0) + 1);
+
+      const connId = String(c.id || '').trim();
+      const hostEntry = getOrCreateHost(hostKey);
+      let deltaUp = 0;
+      let deltaDown = 0;
+
+      if (connId) {
+        nextActiveConnIds.add(connId);
+        const prev = seenConns.get(connId);
+        if (!prev) {
+          deltaUp = Math.max(0, upload);
+          deltaDown = Math.max(0, download);
+          hostEntry.connCount += 1;
+          if (isRejectChain) hostEntry.rejectedConnCount += 1;
+          let blockedCounted = false;
+          if (isRejectChain) {
+            if (!wsStatus.logs) {
+              recordBlockedEvent(hostKey, ts, '', rejectAction || 'REJECT');
+            }
+            blockedCounted = true;
+          }
+          seenConns.set(connId, {
+            lastUp: upload,
+            lastDown: download,
+            host: hostKey,
+            chains: chain,
+            blocked: isRejectChain,
+            counted: true,
+            blockedCounted,
+            lastSeenAt: ts,
+          });
+        } else {
+          deltaUp = Math.max(0, upload - prev.lastUp);
+          deltaDown = Math.max(0, download - prev.lastDown);
+          if (!prev.counted) {
+            hostEntry.connCount += 1;
+            if (isRejectChain) hostEntry.rejectedConnCount += 1;
+            prev.counted = true;
+          } else if (isRejectChain && !prev.blocked) {
+            hostEntry.rejectedConnCount += 1;
+          }
+          if (isRejectChain && !prev.blockedCounted) {
+            if (!wsStatus.logs) {
+              recordBlockedEvent(hostKey, ts, '', rejectAction || 'REJECT');
+            }
+            prev.blockedCounted = true;
+          }
+          prev.lastUp = upload;
+          prev.lastDown = download;
+          prev.host = hostKey;
+          prev.chains = chain;
+          prev.blocked = isRejectChain;
+          prev.lastSeenAt = ts;
+        }
+      } else {
+        deltaUp = Math.max(0, upload);
+        deltaDown = Math.max(0, download);
+        hostEntry.connCount += 1;
+        if (isRejectChain) {
+          hostEntry.rejectedConnCount += 1;
+          if (!wsStatus.logs) recordBlockedEvent(hostKey, ts, '', rejectAction || 'REJECT');
+        }
+      }
+
+      hostEntry.upload += deltaUp;
+      hostEntry.download += deltaDown;
+      hostEntry.lastSeenAt = ts;
+      addChain(hostEntry, chain);
+
+      connsOut.push({
+        host: rawHost,
+        inbound,
+        inboundPort: inboundPort || null,
+        chain,
+        upload,
+        download,
+        blocked: isRejectChain,
+      });
+    }
+
+    activeCount = connsOut.length;
+    byInbound = nextByInbound;
+    byPort = nextByPort;
+    lastActiveByHost = nextActiveByHost;
+    lastActiveConnIds = nextActiveConnIds;
+    activeConnections = connsOut.slice(0, 40);
+
+    evictConnsIfNeeded(nextActiveConnIds);
+    evictHostsIfNeeded();
+  }
+
+  function ingestLogMessage(msg) {
+    const payload = typeof msg === 'string' ? msg : msg?.payload;
+    const parsed = parseRejectLogPayload(payload);
+    if (!parsed) return null;
+    recordBlockedEvent(parsed.host, now(), parsed.rule, parsed.action);
+    evictHostsIfNeeded();
+    return parsed;
+  }
+
+  function resetStats() {
+    domainTotals.clear();
+    blockedByHost.clear();
+    for (const [id, rec] of seenConns.entries()) {
+      if (!lastActiveConnIds.has(id)) {
+        seenConns.delete(id);
+      } else {
+        rec.counted = false;
+      }
+    }
+    telemetryBlockedCount = 0;
+    lastBlockedAt = 0;
+    startedAt = now();
+    return { startedAt };
+  }
+
+  function getSnapshot() {
+    const byHost = Array.from(domainTotals.values())
+      .map((e) => ({
+        host: e.host,
+        count: e.connCount,
+        activeCount: lastActiveByHost.get(e.host) || 0,
+        upload: e.upload,
+        download: e.download,
+        chains: Array.from(e.chains),
+        blocked: (e.connCount === 0 && e.blockedCount > 0) || (e.connCount > 0 && e.rejectedConnCount === e.connCount),
+        blockedCount: e.blockedCount,
+        telemetry: e.telemetry,
+        lastSeenAt: e.lastSeenAt,
+      }))
+      .sort((a, b) => (b.upload - a.upload) || (b.download - a.download) || (b.blockedCount - a.blockedCount) || (b.count - a.count))
+      .slice(0, 30);
+
+    const topBlocked = Array.from(blockedByHost.values())
+      .sort((a, b) => (b.count - a.count) || (b.lastBlockedAt - a.lastBlockedAt))
+      .slice(0, 10)
+      .map((b) => ({ ...b }));
+
+    return {
+      byHost,
+      telemetryBlockedCount,
+      lastBlockedAt,
+      blockedByHost: topBlocked,
+      startedAt,
+      totalHostCount: domainTotals.size,
+      wsStatus: { ...wsStatus },
+      hasConnectionsFrame,
+      uploadTotal,
+      downloadTotal,
+      activeCount,
+      byInbound: { ...byInbound },
+      byPort: { ...byPort },
+      connections: activeConnections.map((c) => ({ ...c })),
+    };
+  }
+
+  return {
+    ingestConnectionsFrame,
+    ingestLogMessage,
+    resetStats,
+    getSnapshot,
+    setWsStatus,
+    _debugSizes: () => ({ seenConns: seenConns.size, domainTotals: domainTotals.size, blockedByHost: blockedByHost.size }),
+  };
+}
+
+const statsTracker = createMihomoStatsTracker();
+
+function startMihomoWsClients(tracker = statsTracker) {
+  let stopped = false;
+  const activeSockets = new Set();
+  const timers = new Set();
+
+  function connectLoop(kind, url, onJson) {
+    let attempt = 0;
+    let reconnectTimer = null;
+    let currentSocket = null;
+
+    function scheduleReconnect() {
+      if (stopped || reconnectTimer) return;
+      const delay = WS_RECONNECT_DELAYS_MS[Math.min(attempt, WS_RECONNECT_DELAYS_MS.length - 1)];
+      attempt += 1;
+      reconnectTimer = setTimeout(() => {
+        timers.delete(reconnectTimer);
+        reconnectTimer = null;
+        open();
+      }, delay);
+      reconnectTimer.unref?.();
+      timers.add(reconnectTimer);
+    }
+
+    function open() {
+      if (stopped) return;
+      let ws;
+      try {
+        ws = new globalThis.WebSocket(url);
+      } catch {
+        tracker.setWsStatus({ [kind]: false });
+        scheduleReconnect();
+        return;
+      }
+      currentSocket = ws;
+      activeSockets.add(ws);
+
+      ws.addEventListener('open', () => {
+        if (stopped || ws !== currentSocket) return;
+        attempt = 0;
+        tracker.setWsStatus({ [kind]: true });
+      });
+
+      ws.addEventListener('message', (event) => {
+        if (stopped || ws !== currentSocket) return;
+        try {
+          const text = typeof event.data === 'string'
+            ? event.data
+            : (event.data != null ? Buffer.from(event.data).toString('utf8') : '');
+          if (!text) return;
+          const parsed = JSON.parse(text);
+          onJson(parsed);
+        } catch { /* ignore malformed frame */ }
+      });
+
+      ws.addEventListener('error', () => {
+        if (ws !== currentSocket) return;
+        tracker.setWsStatus({ [kind]: false });
+      });
+
+      ws.addEventListener('close', () => {
+        activeSockets.delete(ws);
+        if (ws !== currentSocket) return;
+        currentSocket = null;
+        tracker.setWsStatus({ [kind]: false });
+        scheduleReconnect();
+      });
+    }
+
+    open();
+  }
+
+  connectLoop('connections', `${MIHOMO_WS_BASE}/connections?interval=1000`, (frame) => {
+    tracker.ingestConnectionsFrame(frame);
+  });
+  connectLoop('logs', `${MIHOMO_WS_BASE}/logs?level=info`, (msg) => {
+    tracker.ingestLogMessage(msg);
+  });
+
+  return () => {
+    stopped = true;
+    for (const t of timers) clearTimeout(t);
+    timers.clear();
+    for (const ws of activeSockets) {
+      try { ws.close(); } catch { /* ignore */ }
+    }
+    activeSockets.clear();
+  };
 }
 
 function unquoteYaml(raw) {
@@ -247,91 +680,40 @@ async function getMihomoLive(subRulesInfo = null) {
   const subRulesActive = Boolean(subRulesInfo?.active);
   const subRulesBlockedDomainCount = Number(subRulesInfo?.blockedDomainCount || 0);
   const subRulesBlockedDomains = Array.isArray(subRulesInfo?.blockedDomains) ? subRulesInfo.blockedDomains : [];
+  const currentSnap = statsTracker.getSnapshot();
+  if (currentSnap.wsStatus.connections && currentSnap.hasConnectionsFrame) {
+    return {
+      ok: true,
+      source: 'ws',
+      ...currentSnap,
+      subRulesActive,
+      subRulesBlockedDomainCount,
+      subRulesBlockedDomains,
+    };
+  }
   try {
     const res = await fetch(`${MIHOMO_API}/connections`, { signal: AbortSignal.timeout(2000) });
     const j = await res.json();
-    const byInbound = {};
-    const byPort = {};
-    const hostMap = new Map();
-    const conns = (j.connections || []).map((c) => {
-      const inbound = c.metadata?.inboundName || 'unknown';
-      const inboundPort = Number(c.metadata?.inboundPort || 0);
-      const host = String(c.metadata?.host || c.metadata?.destinationIP || '');
-      const chainsArr = Array.isArray(c.chains) ? c.chains.map(String) : [];
-      const chain = chainsArr.join(' → ');
-      const upload = Number(c.upload || 0);
-      const download = Number(c.download || 0);
-      const isRejectChain = chainsArr.some((x) => /^REJECT(?:-|$)/i.test(x.trim()));
-      const isTelemetryHost = TELEMETRY_HOSTS.has(host.toLowerCase());
-      if (isRejectChain) {
-        recordTelemetryBlocked(c.id, host);
-      }
-
-      byInbound[inbound] = (byInbound[inbound] || 0) + 1;
-      if (inboundPort > 0) byPort[String(inboundPort)] = (byPort[String(inboundPort)] || 0) + 1;
-
-      const hostKey = host || '(unknown)';
-      let entry = hostMap.get(hostKey);
-      if (!entry) {
-        entry = { host: hostKey, count: 0, upload: 0, download: 0, chainsSet: new Set(), blockedCount: 0, telemetry: isTelemetryHost };
-        hostMap.set(hostKey, entry);
-      }
-      entry.count += 1;
-      entry.upload += upload;
-      entry.download += download;
-      if (chain) entry.chainsSet.add(chain);
-      if (isRejectChain) entry.blockedCount += 1;
-
-      return {
-        host,
-        inbound,
-        inboundPort: inboundPort || null,
-        chain,
-        upload,
-        download,
-        blocked: isRejectChain,
-      };
-    });
-
-    const byHost = Array.from(hostMap.values())
-      .map((e) => ({
-        host: e.host,
-        count: e.count,
-        upload: e.upload,
-        download: e.download,
-        chains: Array.from(e.chainsSet),
-        blocked: e.count > 0 && e.blockedCount === e.count,
-      }))
-      .sort((a, b) => (b.upload - a.upload) || (b.download - a.download) || (b.count - a.count))
-      .slice(0, 15);
-
+    statsTracker.ingestConnectionsFrame(j);
+    const snap = statsTracker.getSnapshot();
     return {
       ok: true,
-      uploadTotal: j.uploadTotal || 0,
-      downloadTotal: j.downloadTotal || 0,
-      activeCount: conns.length,
-      byInbound,
-      byPort,
-      byHost,
-      telemetryBlockedCount: telemetryBlockedOverflow + telemetryBlockedConns.size,
+      source: 'poll',
+      ...snap,
       subRulesActive,
       subRulesBlockedDomainCount,
       subRulesBlockedDomains,
-      connections: conns.slice(0, 40),
     };
   } catch (err) {
+    const snap = statsTracker.getSnapshot();
     return {
       ok: false,
+      source: 'poll',
       error: String(err.message || err),
-      activeCount: 0,
-      byInbound: {},
-      byPort: {},
-      byHost: [],
-      telemetryBlockedCount: telemetryBlockedOverflow + telemetryBlockedConns.size,
+      ...snap,
       subRulesActive,
       subRulesBlockedDomainCount,
       subRulesBlockedDomains,
-      connections: [],
     };
   }
 }
@@ -623,6 +1005,12 @@ const HTML = `<!doctype html>
   button.btn:hover { background: var(--surface-hover); border-color: #364a64; }
   button.btn:active { transform: translateY(1px); }
   button.btn:disabled { opacity: 0.6; cursor: default; }
+  button.btn-xs {
+    height: 22px;
+    padding: 0 8px;
+    font-size: 11px;
+    border-radius: 5px;
+  }
 
   /* Row 1: 4-column compact KPI strip */
   .kpi-grid {
@@ -1141,6 +1529,48 @@ const HTML = `<!doctype html>
     font-size: 11px;
     color: var(--muted);
   }
+  .card-ft-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .ws-acc-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ws-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--warn);
+  }
+  .ws-dot.on {
+    background: var(--ok);
+    box-shadow: 0 0 0 2px rgba(63, 185, 80, 0.22);
+  }
+  .conn-active {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    margin-left: 4px;
+    font-size: 11px;
+    color: var(--ok);
+    font-weight: 500;
+  }
+  .conn-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--ok);
+    flex-shrink: 0;
+  }
   .ck-summary-line {
     flex: 0 0 auto;
     display: flex;
@@ -1259,8 +1689,8 @@ const HTML = `<!doctype html>
       </div>
       <div class="kpi-main guard-warn" id="guardMain">检测中…</div>
       <div class="kpi-sublines">
-        <div class="kpi-line"><span>累计拦截遥测</span><span id="telemetryBlockedBadge" class="val">0 次</span></div>
-        <div class="kpi-line"><span id="topHostPeek" class="top-host-link" title="当前 Top 1 上传域名">Top 1: —</span></div>
+        <div class="kpi-line"><span id="telemetryBlockedLabel">累计拦截遥测</span><span id="telemetryBlockedBadge" class="val">0 次</span></div>
+        <div class="kpi-line"><span id="topHostPeek" class="top-host-link" title="后台累计 Top 1 上传域名">Top 1: —</span></div>
       </div>
     </article>
 
@@ -1318,12 +1748,15 @@ const HTML = `<!doctype html>
                 <th>出口节点</th>
               </tr>
             </thead>
-            <tbody id="byHostBody"><tr><td colspan="6" class="empty-cell">当前无活跃连接</td></tr></tbody>
+            <tbody id="byHostBody"><tr><td colspan="6" class="empty-cell">暂无累计域名记录</td></tr></tbody>
           </table>
         </div>
         <div class="card-ft">
-          <span>提示：点击任意域名行可自动跳转至「活跃连接明细」并填入筛选词</span>
-          <span class="mono" id="byHostTotalMeta">汇总 ↑ 0 B / ↓ 0 B</span>
+          <span class="ws-acc-status" id="wsAccStatus" title="提示：点击任意域名行可自动跳转至「活跃连接明细」并填入筛选词"><span class="ws-dot" id="wsAccDot"></span><span id="wsAccText">后台 WS 初始化中…</span></span>
+          <span class="card-ft-right">
+            <span class="mono" id="byHostTotalMeta">汇总 ↑ 0 B / ↓ 0 B</span>
+            <button class="btn btn-xs" id="resetStatsBtn" type="button" title="清空域名上传榜与拦截累计（活跃连接从当前字节重算增量）">清空累计</button>
+          </span>
         </div>
       </div>
 
@@ -1509,6 +1942,16 @@ const portFromUrl = (u) => {
   return m ? m[1] : '';
 };
 const isTelemetryHost = (host) => /^(play|firebaselogging-pa)\\.googleapis\\.com$/i.test(String(host || ''));
+const fmtTimeHM = (ts) => {
+  const n = Number(ts || 0);
+  if (!Number.isFinite(n) || n <= 0) return '--:--';
+  return new Date(n).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
+};
+const fmtTimeHMS = (ts) => {
+  const n = Number(ts || 0);
+  if (!Number.isFinite(n) || n <= 0) return '--:--:--';
+  return new Date(n).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+};
 
 function getFilterQuery() {
   return (document.getElementById('connFilter')?.value || '').trim();
@@ -1660,6 +2103,17 @@ function renderConnections(d, qLower) {
 
 function renderByHost(d, qLower) {
   const allRows = d?.live?.byHost || [];
+  const totalHostCount = Number(d?.live?.totalHostCount ?? allRows.length);
+  const wsConnOnline = Boolean(d?.live?.wsStatus?.connections);
+  const startedLabel = fmtTimeHM(d?.live?.startedAt);
+  const wsAccDot = document.getElementById('wsAccDot');
+  const wsAccText = document.getElementById('wsAccText');
+  if (wsAccDot) wsAccDot.className = 'ws-dot' + (wsConnOnline ? ' on' : '');
+  if (wsAccText) {
+    wsAccText.textContent = (wsConnOnline ? '后台 WS 累计中' : '轮询回落')
+      + '（始于 ' + startedLabel + ' · ' + totalHostCount + ' 域名）';
+  }
+
   let sumUp = 0;
   let sumDown = 0;
   for (const h of allRows) {
@@ -1667,16 +2121,31 @@ function renderByHost(d, qLower) {
     sumDown += Number(h.download || 0);
   }
 
-  document.getElementById('hostTabCount').textContent = '(' + allRows.length + ')';
+  document.getElementById('hostTabCount').textContent = '(' + totalHostCount + ')';
   document.getElementById('byHostTotalMeta').textContent = '榜单汇总 ↑ ' + fmtB(sumUp) + ' / ↓ ' + fmtB(sumDown);
+
+  const activePortsByHost = new Map();
+  const bind = d?.bindings || { byInbound: {}, byPort: {} };
+  for (const c of (d?.live?.connections || [])) {
+    const hKey = String(c.host || '').trim().toLowerCase();
+    if (!hKey) continue;
+    const b = bind.byInbound?.[c.inbound] || (c.inboundPort ? bind.byPort?.[String(c.inboundPort)] : null);
+    const p = b ? ':' + b.port : (c.inboundPort ? ':' + c.inboundPort : '');
+    if (!p) continue;
+    if (!activePortsByHost.has(hKey)) activePortsByHost.set(hKey, []);
+    activePortsByHost.get(hKey).push(p);
+  }
 
   const rows = allRows.filter((h) => {
     if (!qLower) return true;
     const chainsText = Array.isArray(h.chains) ? h.chains.join(' / ') : '';
+    const portsText = (activePortsByHost.get(String(h.host || '').toLowerCase()) || []).join(' ');
+    const blockedCnt = Number(h.blockedCount || 0);
     const kw = [
       h.host || '',
+      portsText,
       chainsText,
-      h.blocked ? 'reject 已拦截' : '',
+      h.blocked || blockedCnt > 0 ? 'reject 已拦截' : '',
       !h.blocked && isTelemetryHost(h.host) ? '遥测未拦 telemetry' : '',
       !h.blocked && Number(h.upload || 0) >= HIGH_UP_BYTES ? '高上传 high' : '',
     ].join(' ').toLowerCase();
@@ -1687,6 +2156,9 @@ function renderByHost(d, qLower) {
     ? rows.map((h) => {
         const up = Number(h.upload || 0);
         const down = Number(h.download || 0);
+        const blockedCnt = Number(h.blockedCount || 0);
+        const totalCnt = Number(h.count || 0);
+        const activeCnt = Number(h.activeCount || 0);
         const pct = sumUp > 0 ? Math.min(100, (up / sumUp) * 100) : 0;
         const isTel = isTelemetryHost(h.host);
         const isHighUp = up >= HIGH_UP_BYTES;
@@ -1709,20 +2181,26 @@ function renderByHost(d, qLower) {
           fillCls = 'high';
           upCls = 'high';
         }
+        const blockedBadge = blockedCnt > 0
+          ? '<span class="tag ok">已拦截 ' + blockedCnt + ' 次</span>'
+          : '';
         const chainsText = Array.isArray(h.chains) && h.chains.length ? h.chains.join(' / ') : '—';
         const hostText = String(h.host || '(unknown)');
         const canDrill = hostText !== '(unknown)';
+        const countHtml = activeCnt > 0
+          ? totalCnt + ' <span class="conn-active"><span class="conn-dot"></span>(' + activeCnt + ' 活跃)</span>'
+          : String(totalCnt);
         const tabAttr = canDrill ? ' tabindex="0" data-host="' + esc(hostText) + '" title="点击查看 ' + esc(hostText) + ' 的活跃连接"' : '';
         return '<tr class="' + (canDrill ? rowCls : rowCls.replace('clickable', '').trim()) + '"' + tabAttr + '>'
-          + '<td class="mono host-cell"><div class="host-inner"><span class="host-text" title="' + esc(hostText) + '">' + esc(hostText) + '</span>' + badge + (canDrill ? '<span class="drill-hint">↗</span>' : '') + '</div></td>'
+          + '<td class="mono host-cell"><div class="host-inner"><span class="host-text" title="' + esc(hostText) + '">' + esc(hostText) + '</span>' + badge + blockedBadge + (canDrill ? '<span class="drill-hint">↗</span>' : '') + '</div></td>'
           + '<td class="num"><div class="pct-cell"><div class="pct-track"><div class="pct-fill ' + fillCls + '" style="width:' + (pct > 0 ? Math.max(2, pct) : 0).toFixed(1) + '%"></div></div><span class="pct-num mono">' + pct.toFixed(1) + '%</span></div></td>'
-          + '<td class="num mono">' + Number(h.count || 0) + '</td>'
+          + '<td class="num mono">' + countHtml + '</td>'
           + '<td class="num mono"><span class="up-val ' + upCls + '">' + esc(fmtB(up)) + '</span></td>'
           + '<td class="num mono muted">' + esc(fmtB(down)) + '</td>'
           + '<td class="truncate" title="' + esc(chainsText) + '">' + esc(chainsText) + '</td>'
           + '</tr>';
       }).join('')
-    : '<tr><td colspan="6" class="empty-cell">' + (qLower ? '无匹配域名' : '当前无活跃连接') + '</td></tr>';
+    : '<tr><td colspan="6" class="empty-cell">' + (qLower ? '无匹配域名' : '暂无累计域名记录') + '</td></tr>';
 
   return { shown: rows.length, total: allRows.length };
 }
@@ -1745,6 +2223,7 @@ function renderMainPanels(d) {
 
 function renderGuard(d) {
   const ruleBadge = document.getElementById('telemetryRuleBadge');
+  const blockedLabel = document.getElementById('telemetryBlockedLabel');
   const blockedBadge = document.getElementById('telemetryBlockedBadge');
   const guardCard = document.getElementById('guardCard');
   const guardMain = document.getElementById('guardMain');
@@ -1755,6 +2234,9 @@ function renderGuard(d) {
   const domainCnt = Number(d?.live?.subRulesBlockedDomainCount || 0);
   const domains = Array.isArray(d?.live?.subRulesBlockedDomains) ? d.live.subRulesBlockedDomains : [];
   const blockedCnt = Number(d?.live?.telemetryBlockedCount || 0);
+  const logsWsOnline = Boolean(d?.live?.wsStatus?.logs);
+  const topBlocked = (d?.live?.blockedByHost || [])[0] || null;
+  const lastBlockedTs = Number(d?.live?.lastBlockedAt || topBlocked?.lastBlockedAt || 0);
 
   ruleBadge.className = 'tag ' + (active ? 'ok' : 'warn');
   ruleBadge.textContent = active
@@ -1772,20 +2254,37 @@ function renderGuard(d) {
   guardModeTag.className = 'tag ' + (active ? 'ok' : 'warn');
   guardModeTag.textContent = active ? 'sub-rules' : '风险';
 
-  blockedBadge.textContent = blockedCnt + ' 次';
-  blockedBadge.style.color = blockedCnt > 0 ? 'var(--ok)' : 'var(--muted)';
+  if (blockedCnt > 0) {
+    const topPart = topBlocked?.host ? (' · ' + topBlocked.host) : '';
+    const timePart = lastBlockedTs > 0 ? (' · ' + fmtTimeHMS(lastBlockedTs)) : '';
+    if (blockedLabel) {
+      blockedLabel.textContent = '拦截' + topPart + timePart;
+      blockedLabel.title = topBlocked?.host
+        ? ('Top 拦截: ' + topBlocked.host + ' (' + topBlocked.count + ' 次)' + (lastBlockedTs > 0 ? ' · 最近 ' + fmtTimeHMS(lastBlockedTs) : ''))
+        : '累计拦截遥测次数';
+    }
+    blockedBadge.textContent = blockedCnt + ' 次';
+    blockedBadge.style.color = 'var(--ok)';
+  } else {
+    if (blockedLabel) {
+      blockedLabel.textContent = '累计拦截遥测';
+      blockedLabel.title = logsWsOnline ? '后台 /logs WS 监听中，暂无拦截记录' : '日志 WS 暂未连接，使用轮询兜底';
+    }
+    blockedBadge.textContent = (logsWsOnline ? '后台 WS 监听中' : '日志 WS 离线') + ' · 0 次';
+    blockedBadge.style.color = 'var(--muted)';
+  }
 
   const topHost = (d?.live?.byHost || [])[0];
   if (topHost && topHost.host) {
     const hName = String(topHost.host);
     const hUp = fmtBCompact(topHost.upload);
     topHostPeek.setAttribute('data-host', hName === '(unknown)' ? '' : hName);
-    topHostPeek.title = 'Top 1 上传域名: ' + hName + ' · ↑ ' + fmtB(topHost.upload) + (hName !== '(unknown)' ? '（点击查看连接）' : '');
+    topHostPeek.title = '累计 Top 1 上传域名: ' + hName + ' · ↑ ' + fmtB(topHost.upload) + (hName !== '(unknown)' ? '（点击查看连接）' : '');
     topHostPeek.innerHTML = '<span>Top 1:</span> <span class="mono">' + esc(hName) + '</span> <span class="muted">· ' + esc(hUp) + '</span>';
   } else {
     topHostPeek.setAttribute('data-host', '');
-    topHostPeek.title = '当前无活跃上传域名';
-    topHostPeek.textContent = 'Top 1: 当前无活跃上传';
+    topHostPeek.title = '暂无累计上传域名';
+    topHostPeek.textContent = 'Top 1: 暂无累计上传';
   }
 }
 
@@ -1867,8 +2366,10 @@ async function refresh() {
     const jpCnt = Number(d.sys?.jpTotal ?? 0);
     const tntCnt = Number(d.sys?.tntTotal ?? 0);
     document.getElementById('kpiActiveCount').textContent = String(activeCnt);
-    document.getElementById('liveActiveBadge').textContent = d.live?.ok ? '19090 在线' : '19090 离线';
-    document.getElementById('liveActiveBadge').className = 'tag ' + (d.live?.ok ? 'ok' : 'bad');
+    const liveBadgeEl = document.getElementById('liveActiveBadge');
+    const wsConnOn = Boolean(d.live?.wsStatus?.connections);
+    liveBadgeEl.textContent = d.live?.ok ? (wsConnOn ? '19090 WS' : '19090 轮询') : '19090 离线';
+    liveBadgeEl.className = 'tag ' + (d.live?.ok ? (wsConnOn ? 'ok' : 'warn') : 'bad');
     document.getElementById('pillJp').textContent = '悠兔端口 ' + jpCnt;
     document.getElementById('pillTnt').textContent = 'TNTCloud ' + tntCnt;
     document.getElementById('pillCk').textContent = 'Cockpit ' + ckN + ' 进程 (' + ckMB + ' MB)';
@@ -1963,6 +2464,31 @@ async function refresh() {
 // Event bindings
 document.getElementById('refreshBtn').addEventListener('click', refresh);
 
+const resetStatsBtn = document.getElementById('resetStatsBtn');
+if (resetStatsBtn) {
+  resetStatsBtn.addEventListener('click', async () => {
+    if (resetStatsBtn.disabled) return;
+    resetStatsBtn.disabled = true;
+    const origText = resetStatsBtn.textContent;
+    resetStatsBtn.textContent = '清空中…';
+    try {
+      const res = await fetch('/api/reset-stats', { method: 'POST' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      resetStatsBtn.title = '已清空累计统计';
+      await refresh();
+      resetStatsBtn.textContent = origText;
+    } catch (err) {
+      resetStatsBtn.textContent = '清空失败';
+      resetStatsBtn.title = String(err);
+      setTimeout(() => {
+        resetStatsBtn.textContent = origText;
+      }, 1800);
+    } finally {
+      resetStatsBtn.disabled = false;
+    }
+  });
+}
+
 document.querySelectorAll('[data-main-tab]').forEach((btn) => {
   btn.addEventListener('click', () => setMainTab(btn.getAttribute('data-main-tab')));
 });
@@ -2025,23 +2551,104 @@ document.addEventListener('visibilitychange', () => {
 </body>
 </html>`;
 
-const server = http.createServer(async (req, res) => {
-  if (req.url === '/api/status') {
-    const bindings = getBindingsInfo();
-    const [sub, live, gw, sys] = await Promise.all([
-      getSubInfo(),
-      getMihomoLive(bindings.subRules),
-      getGeminiWebPool(),
-      getSystemSnapshot(),
-    ]);
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify({ sub, live, gw, sys, bindings }));
-    return;
-  }
-  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  res.end(HTML);
-});
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const selfPath = path.resolve(fileURLToPath(import.meta.url));
+  const argPath = path.resolve(process.argv[1]);
+  return process.platform === 'win32'
+    ? selfPath.toLowerCase() === argPath.toLowerCase()
+    : selfPath === argPath;
+}
 
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`Mihomo Dashboard listening at http://127.0.0.1:${PORT}`);
-});
+function isLoopbackHostHeader(hostHeader) {
+  const raw = String(hostHeader || '').trim();
+  if (!raw) return false;
+  try {
+    const parsed = new URL(`http://${raw}`);
+    const h = parsed.hostname.toLowerCase();
+    const isLoop = h === '127.0.0.1' || h === 'localhost' || h === '[::1]';
+    if (!isLoop) return false;
+    const p = parsed.port || '80';
+    return p === String(PORT);
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedLocalPost(req) {
+  const host = String(req.headers.host || '').trim();
+  if (!isLoopbackHostHeader(host)) return false;
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (secFetchSite === 'cross-site') return false;
+  const origin = req.headers.origin;
+  if (origin !== undefined) {
+    try {
+      const originUrl = new URL(String(origin));
+      if (originUrl.protocol !== 'http:') return false;
+      if (originUrl.host.toLowerCase() !== host.toLowerCase()) return false;
+    } catch {
+      return false;
+    }
+  } else if (req.headers.referer !== undefined) {
+    try {
+      const refUrl = new URL(String(req.headers.referer));
+      if (refUrl.protocol !== 'http:') return false;
+      if (refUrl.host.toLowerCase() !== host.toLowerCase()) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function startDashboardServer() {
+  const stopWs = startMihomoWsClients(statsTracker);
+  const server = http.createServer(async (req, res) => {
+    const pathname = new URL(req.url || '/', `http://127.0.0.1:${PORT}`).pathname;
+    if (pathname === '/api/reset-stats') {
+      if (req.method !== 'POST') {
+        res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: 'Method Not Allowed' }));
+        return;
+      }
+      if (!isAllowedLocalPost(req)) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
+        return;
+      }
+      const { startedAt } = statsTracker.resetStats();
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: true, startedAt }));
+      return;
+    }
+    if (pathname === '/api/status') {
+      const bindings = getBindingsInfo();
+      const [sub, live, gw, sys] = await Promise.all([
+        getSubInfo(),
+        getMihomoLive(bindings.subRules),
+        getGeminiWebPool(),
+        getSystemSnapshot(),
+      ]);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ sub, live, gw, sys, bindings }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(HTML);
+  });
+
+  const shutdown = () => {
+    stopWs();
+    server.close();
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+
+  server.listen(PORT, '127.0.0.1', () => {
+    console.log(`Mihomo Dashboard listening at http://127.0.0.1:${PORT}`);
+  });
+}
+
+if (isMainModule()) {
+  startDashboardServer();
+}
