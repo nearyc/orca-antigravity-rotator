@@ -2638,6 +2638,9 @@ test('R7 P1-1 + P1-2 + P2-1 + P2-2: line-boundary KV redactor, full verdict-fing
   assert.equal(redactSensitiveText('token=secret=DEMO_CANARY'), 'token=secret=[REDACTED]');
   assert.equal(redactSensitiveText(redactSensitiveText('token=abc')), 'token=[REDACTED]');
   assert.equal(redactSensitiveText('token=[REDACTED]REAL_SECRET'), 'token=[REDACTED]');
+  assert.equal(redactSensitiveText('note="ends with token=" access_token="DEMO_CANARY"'), 'note="ends with token=" access_token="[REDACTED]"');
+  assert.equal(redactSensitiveText('foo="bar access_token="DEMO_CANARY').includes('DEMO_CANARY'), false);
+  assert.equal(redactSensitiveText("don't leak access_token='DEMO_SINGLE'").includes('DEMO_SINGLE'), false);
 
   const r7Sends = [];
   const r7Store = makeMemoryStorage();

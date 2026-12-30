@@ -73,6 +73,27 @@ export function sanitizeSafeExternalId(rawId, prefix = 'ext') {
   return `${safePrefix}_${hash}`;
 }
 
+function isOddQuoteBefore(line, endIdx, quoteChar) {
+  let count = 0;
+  for (let i = 0; i < endIdx; i += 1) {
+    if (line[i] !== quoteChar) continue;
+    let slashes = 0;
+    for (let j = i - 1; j >= 0 && line[j] === '\\'; j -= 1) slashes += 1;
+    if (slashes % 2 === 1) continue;
+    if (
+      quoteChar === "'" &&
+      i > 0 &&
+      i + 1 < line.length &&
+      /[A-Za-z]/.test(line[i - 1]) &&
+      /[A-Za-z]/.test(line[i + 1])
+    ) {
+      continue;
+    }
+    count += 1;
+  }
+  return count % 2 === 1;
+}
+
 function redactKvLine(line) {
   if (!line) return line;
   let out = '';
@@ -111,7 +132,11 @@ function redactKvLine(line) {
 
     const first = rest[0];
     if (first === '"' || first === "'") {
-      if (rest.length === 1) {
+      const nextCh = rest[1] ?? '';
+      const isClosingOuterQuote =
+        rest.length === 1 ||
+        (isOddQuoteBefore(line, keyEnd, first) && (nextCh === '' || /[\s,;<>\]})]/.test(nextCh)));
+      if (isClosingOuterQuote) {
         out += first;
         cursor = keyEnd + 1;
         continue;
