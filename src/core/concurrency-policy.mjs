@@ -794,10 +794,14 @@ export function createPoolMonitor({
     }
 
     if (allowDispatch && dispatcher && intel && config.enabled) {
+      const baselineEvents = typeof intel.getRecentBaselineEvents === 'function'
+        ? intel.getRecentBaselineEvents(3)
+        : [];
       const pendingAux = intel.getUnreviewedAuxEvents(at);
       if (pendingAux.length > 0 && config.auxAutoWake) {
         const wakeRes = await dispatcher.wakeAuxSession({
           events: pendingAux,
+          baselineEvents,
           reason: `发现 ${pendingAux.length} 条待复核重置线索`,
           controlPort: getControlPort(),
           manual: false,
@@ -807,7 +811,7 @@ export function createPoolMonitor({
           appendLog('aux', `已唤醒辅会话复核 ${wakeRes.eventIds.length} 条线索`);
         }
       }
-      await dispatcher.maybeRunScheduledAuxSweep({ controlPort: getControlPort(), at });
+      await dispatcher.maybeRunScheduledAuxSweep({ controlPort: getControlPort(), baselineEvents, at });
     }
 
     onChanged();
@@ -1018,6 +1022,22 @@ export function createPoolMonitor({
     };
   }
 
+  async function clearAuxIntel(platform = 'all') {
+    await ready;
+    if (!intel || typeof intel.clearAuxReport !== 'function') {
+      return { success: false, reason: '情报模块未启用', snapshot: snapshot() };
+    }
+    const res = await intel.clearAuxReport(platform);
+    if (!res?.success) return { success: false, reason: res?.reason || '清除失败', snapshot: snapshot() };
+    await evaluate({ allowDispatch: false });
+    return {
+      success: true,
+      cleared: res.cleared,
+      monitor: toCompactMonitor(lastEval, recommendation, recommendationHistory),
+      snapshot: snapshot(),
+    };
+  }
+
   async function listOrcaSessions(options = {}) {
     await ready;
     if (!dispatcher) return { ok: false, checkedAt: now(), bots: [], error: '调度模块未启用' };
@@ -1028,8 +1048,12 @@ export function createPoolMonitor({
     await ready;
     if (!dispatcher) return { success: false, error: '调度模块未启用', snapshot: snapshot() };
     const pending = intel ? intel.getUnreviewedAuxEvents(now()) : [];
+    const baselineEvents = intel && typeof intel.getRecentBaselineEvents === 'function'
+      ? intel.getRecentBaselineEvents(3)
+      : [];
     const res = await dispatcher.wakeAuxSession({
       events: pending,
+      baselineEvents,
       reason: '手动派发辅会话情报研判',
       controlPort: getControlPort(),
       manual: true,
@@ -1082,6 +1106,7 @@ export function createPoolMonitor({
     setConfig,
     setRecommendation,
     reportIntel,
+    clearAuxIntel,
     listOrcaSessions,
     wakeAuxNow,
     testMainPush,

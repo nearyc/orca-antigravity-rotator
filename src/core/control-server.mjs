@@ -696,6 +696,32 @@ export function createControlServer({
       return;
     }
 
+    if (req.method === 'POST' && pathname === '/intel/clear') {
+      if (!policyEngine || typeof policyEngine.clearAuxIntel !== 'function') {
+        writeJson(res, 503, { error: 'Monitor engine is not enabled.' });
+        return;
+      }
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        writeJson(res, 400, { error: err?.message || 'Invalid JSON body.' });
+        return;
+      }
+      try {
+        const target = body?.platform ?? body?.provider ?? 'all';
+        const cleared = await policyEngine.clearAuxIntel(target);
+        if (!cleared?.success) {
+          writeJson(res, 400, { success: false, error: cleared?.reason || 'Invalid provider.' });
+          return;
+        }
+        writeJson(res, 200, { success: true, cleared: cleared.cleared, monitor: cleared.monitor });
+      } catch (err) {
+        writeJson(res, 500, { error: err?.message || 'Intel clear failed.' });
+      }
+      return;
+    }
+
     if (req.method === 'POST' && pathname === '/intel/refresh') {
       if (!policyEngine) {
         writeJson(res, 503, { error: 'Monitor engine is not enabled.' });

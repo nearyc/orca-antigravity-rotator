@@ -832,6 +832,8 @@ test('worker wires all monitor IPC handlers with isolated cockpitUsageDir DI and
   assert.equal(recRes.success, true);
   assert.equal(recRes.pushedToMain, true);
   assert.equal((await handlers.get('policy.reportIntel')({ provider: 'codex', level: 'L0', summary: 'test' })).success, true);
+  assert.equal(handlers.has('policy.clearAuxIntel'), true);
+  assert.equal((await handlers.get('policy.clearAuxIntel')({ platform: 'codex' })).success, true);
   assert.equal((await handlers.get('policy.testMainPush')()).success, true);
   assert.equal((await handlers.get('policy.wakeAuxNow')()).success, true);
   assert.equal((await handlers.get('policy.clearLogs')()).snapshot.logs.length, 0);
@@ -840,4 +842,89 @@ test('worker wires all monitor IPC handlers with isolated cockpitUsageDir DI and
   for (const t of scheduled) {
     assert.ok(cancelled.includes(t.id), `timer ${t.id} (${t.ms}ms) not cancelled on dispose`);
   }
+});
+
+test('aux wake feeds latest 3-source baseline with local time, newer primary supersedes stale aux, and clearAuxReport restores primary', async () => {
+  const storage = createMemoryStorage();
+  let clock = Date.parse('2026-12-30T07:00:00Z');
+  const codexPrimaryAt = Date.parse('2026-12-30T01:43:00Z');
+
+  const intel = createResetIntel({
+    storage,
+    now: () => clock,
+    fetchFn: async (url) => {
+      if (url.includes('codex-reset.com.cn')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{
+            id: 'auto-1',
+            type: 'reset',
+            createdAt: new Date(codexPrimaryAt).toISOString(),
+            title: 'Codex 重置预告',
+            note: 'Last one for a bit.',
+            url: 'https://x.com/thsottiaux/status/1',
+          }],
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ events: [], providers: {} }) };
+    },
+  });
+  await intel.refresh();
+  const baseline = intel.getRecentBaselineEvents(3);
+  assert.equal(baseline.length, 1);
+  assert.equal(baseline[0].level, 'L0');
+
+  // 1) Aux report citing an OLDER post (12-29) must NOT override newer 12-30 primary event
+  await intel.reportIntel({
+    provider: 'codex',
+    level: 'L2',
+    confidence: 85,
+    mode: 'soft_sprint',
+    basedOnEventAt: '2026-12-29T01:00:00Z',
+    summary: 'Stale 12-29 rumor',
+  });
+  const afterStaleAux = intel.getEffectiveIntelForPlatform('codex', clock);
+  assert.equal(afterStaleAux.level, 'L0');
+  assert.equal(afterStaleAux.judgedBy, 'rule');
+
+  // 2) Aux report citing the current post overrides cleanly, and clearAuxReport restores primary
+  await intel.reportIntel({
+    provider: 'codex',
+    level: 'L2',
+    confidence: 80,
+    mode: 'soft_sprint',
+    basedOnEventAt: new Date(codexPrimaryAt).toISOString(),
+    summary: 'Fresh aux check',
+  });
+  assert.equal(intel.getEffectiveIntelForPlatform('codex', clock).judgedBy, 'aux');
+  const cleared = await intel.clearAuxReport('codex');
+  assert.equal(cleared.success, true);
+  assert.equal(intel.getEffectiveIntelForPlatform('codex', clock).judgedBy, 'rule');
+  assert.equal(intel.getEffectiveIntelForPlatform('codex', clock).level, 'L0');
+
+  // 3) Wake aux body carries local timestamp + 3-source baseline even with empty pending events
+  const capturedBodies = [];
+  const disp = createSessionDispatcher({
+    storage: createMemoryStorage(),
+    now: () => clock,
+    getConfig: () => ({ auxBotName: '外交官 helium', auxChatId: 'chat_1', auxAutoWake: true }),
+    execOrca: async (args) => {
+      const idx = args.indexOf('--body-file');
+      if (idx >= 0) capturedBodies.push(readFileSync(args[idx + 1], 'utf8'));
+      return { messageId: 'msg_aux' };
+    },
+  });
+  const wakeRes = await disp.wakeAuxSession({
+    events: [],
+    baselineEvents: baseline,
+    reason: '手动派发辅会话情报研判',
+    controlPort: 18472,
+    manual: true,
+  });
+  assert.equal(wakeRes.sent, true);
+  assert.match(capturedBodies[0], /当前本地时间：/);
+  assert.match(capturedBodies[0], /当前三源最新一手底稿/);
+  assert.match(capturedBodies[0], /codex-reset-cn:auto-1/);
+  assert.match(capturedBodies[0], /basedOnEventAt/);
 });

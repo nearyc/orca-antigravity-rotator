@@ -847,6 +847,11 @@ export function createResetIntel({
     const summary = truncateText(input.summary || `${level} 研判（${mode}）`, SUMMARY_MAX_LEN);
     const sourceUrl = sanitizeHttpUrl(input.sourceUrl);
     const eventId = cleanText(input.eventId) || `aux:${provider}:${at}`;
+    const matchedEvent = events.find((ev) => ev?.eventId === eventId) || null;
+    const explicitBasedOn = parseTimestamp(input.basedOnEventAt);
+    const basedOnEventAt = Number.isFinite(explicitBasedOn)
+      ? explicitBasedOn
+      : (Number.isFinite(matchedEvent?.at) ? matchedEvent.at : null);
 
     const report = {
       eventId,
@@ -856,6 +861,7 @@ export function createResetIntel({
       mode,
       summary,
       sourceUrl,
+      basedOnEventAt,
       windowEndAt: Number.isFinite(parsedWindowEnd) ? parsedWindowEnd : null,
       ttlHours,
       reportedAt: at,
@@ -888,30 +894,35 @@ export function createResetIntel({
     return { success: true, report };
   }
 
+  async function clearAuxReport(provider = 'all') {
+    await ready;
+    const raw = cleanText(provider || 'all').toLowerCase();
+    if (!raw || raw === 'all') {
+      activeReports.codex = null;
+      activeReports.antigravity = null;
+      await persist();
+      onLog('已清除全部辅会话研判覆盖，恢复三源判定');
+      onChanged();
+      return { success: true, cleared: ['codex', 'antigravity'] };
+    }
+    const p = normalizeProvider(raw);
+    if (!p) return { success: false, reason: 'provider 必须为 all / codex / antigravity' };
+    activeReports[p] = null;
+    await persist();
+    onLog(`已清除 ${p} 辅会话研判覆盖，恢复三源判定`);
+    onChanged();
+    return { success: true, cleared: [p] };
+  }
+
   /**
-   * Resolve effective intel for a platform using strict priority:
-   * unexpired aux report > unexpired local_jump / rule-classified event.
+   * Resolve effective intel for a platform:
+   * unexpired aux report wins unless a strictly newer primary event / local_jump arrived
+   * (or the aux report explicitly judged an older post than our latest primary event).
    */
   function getEffectiveIntelForPlatform(provider, at = now()) {
     const p = normalizeProvider(provider);
     if (!p) return null;
     pruneExpired(at);
-
-    const auxReport = activeReports[p];
-    if (auxReport && (!Number.isFinite(auxReport.expiresAt) || auxReport.expiresAt > at)) {
-      return {
-        source: 'aux',
-        eventId: auxReport.eventId,
-        provider: p,
-        level: auxReport.level,
-        mode: auxReport.mode,
-        confidence: auxReport.confidence,
-        summary: auxReport.summary,
-        sourceUrl: auxReport.sourceUrl ?? null,
-        expiresAt: auxReport.expiresAt ?? null,
-        judgedBy: 'aux',
-      };
-    }
 
     const candidates = [];
     for (const jump of localJumps) {
@@ -930,15 +941,41 @@ export function createResetIntel({
         candidates.push(ev);
       }
     }
-    if (!candidates.length) return null;
-
     const levelRank = { L0: 3, L3: 2, L2: 1, L1: 0 };
     candidates.sort((a, b) => {
       const dt = (b.at ?? 0) - (a.at ?? 0);
       if (dt !== 0) return dt;
       return (levelRank[b.level] ?? 0) - (levelRank[a.level] ?? 0);
     });
-    const best = candidates[0];
+    const best = candidates[0] || null;
+
+    const auxReport = activeReports[p];
+    if (auxReport && (!Number.isFinite(auxReport.expiresAt) || auxReport.expiresAt > at)) {
+      const primaryAt = Number.isFinite(best?.at) ? best.at : null;
+      const supersededByNewerPrimary = primaryAt !== null && (
+        (Number.isFinite(auxReport.reportedAt) && primaryAt > auxReport.reportedAt) ||
+        (Number.isFinite(auxReport.basedOnEventAt) && primaryAt > auxReport.basedOnEventAt)
+      );
+      if (!supersededByNewerPrimary) {
+        return {
+          source: 'aux',
+          eventId: auxReport.eventId,
+          provider: p,
+          level: auxReport.level,
+          mode: auxReport.mode,
+          confidence: auxReport.confidence,
+          summary: auxReport.summary,
+          sourceUrl: auxReport.sourceUrl ?? null,
+          reportedAt: auxReport.reportedAt ?? null,
+          basedOnEventAt: auxReport.basedOnEventAt ?? null,
+          expiresAt: auxReport.expiresAt ?? null,
+          judgedBy: 'aux',
+        };
+      }
+    }
+
+    if (!best) return null;
+
     let displaySummary = best.summary || best.title;
     if (best.level === 'L0' && best.mode === 'cooldown' && Number.isFinite(best.at) && (at - best.at) >= 2 * HOUR_MS) {
       const dt = new Date(best.at);
@@ -958,6 +995,26 @@ export function createResetIntel({
       expiresAt: best.expiresAt ?? null,
       judgedBy: best.judgedBy || 'rule',
     };
+  }
+
+  function getRecentBaselineEvents(perProvider = 3) {
+    const limit = Math.max(1, Math.min(10, Math.floor(Number(perProvider) || 3)));
+    const picked = [];
+    const seen = new Set();
+    for (const provider of ['codex', 'antigravity']) {
+      let count = 0;
+      for (const ev of events) {
+        if (ev?.provider !== provider) continue;
+        const key = ev.eventId || `${ev.provider}:${ev.at}:${ev.title}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        picked.push({ ...ev });
+        count += 1;
+        if (count >= limit) break;
+      }
+    }
+    picked.sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
+    return picked;
   }
 
   function getUnreviewedAuxEvents(at = now()) {
@@ -1009,7 +1066,9 @@ export function createResetIntel({
     refresh,
     detectLocalPoolJump,
     reportIntel,
+    clearAuxReport,
     getEffectiveIntelForPlatform,
+    getRecentBaselineEvents,
     getUnreviewedAuxEvents,
     markAuxDispatched,
     snapshot,

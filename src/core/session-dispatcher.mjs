@@ -78,23 +78,48 @@ export function formatManualOverridePushBody({ prev, next, reason, updatedBy }) 
   ].join('\n');
 }
 
-function formatAuxWakeBody({ events, reason, controlPort }) {
+function formatLocalStamp(tsMs) {
+  if (!Number.isFinite(tsMs)) return '未知时间';
+  const d = new Date(tsMs);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const offsetMin = -d.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? '+' : '-';
+  const abs = Math.abs(offsetMin);
+  const tz = `${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())} (UTC${tz})`;
+}
+
+export function formatAuxWakeBody({ events, baselineEvents, reason, controlPort, nowMs = Date.now() }) {
   const endpoint = Number.isFinite(controlPort) && controlPort > 0
     ? `POST http://127.0.0.1:${controlPort}/intel`
     : 'MCP rotator_intel_report';
   const lines = [
+    `当前本地时间：${formatLocalStamp(nowMs)}`,
     `触发原因：${singleLine(reason || '重置情报复核')}`,
     '',
     '任务约束（严格遵守）：',
-    '1. 只做情报核验与语境判断（可查网核对官方口径），严禁改代码或打扰主会话。',
-    `2. 完成后调用 ${endpoint}（或 MCP 工具 rotator_intel_report）提交结构化判定并静默结束。`,
-    '3. 上报字段：{ provider, level: "L0"|"L1"|"L2"|"L3", confidence: 0..100, mode: "sprint"|"soft_sprint"|"cooldown"|"none", windowEndAt?, ttlHours?, summary, sourceUrl?, eventId? }。',
+    '1. 必须先阅读下方「当前三源最新一手底稿」并结合当前时间判断，再搜网核查是否有比最新底稿更晚的官方动态；严禁拿早于底稿时间的旧闻推翻更新的一手原帖。',
+    '2. 只做只读情报核验与语境判断，严禁改代码或直接打扰主会话。',
+    `3. 完成后调用 ${endpoint}（或 MCP 工具 rotator_intel_report）提交结构化判定并静默结束。`,
+    '4. 上报字段：{ provider, level: "L0"|"L1"|"L2"|"L3", confidence: 0..100, mode: "sprint"|"soft_sprint"|"cooldown"|"none", basedOnEventAt?, windowEndAt?, ttlHours?, summary, sourceUrl?, eventId? }（建议传入 basedOnEventAt 为所依据原帖的 ISO 时间戳）。',
   ];
+  if (Array.isArray(baselineEvents) && baselineEvents.length > 0) {
+    lines.push('', '当前三源最新一手底稿（按时间降序，勿用更早旧闻覆盖）：');
+    for (const ev of baselineEvents.slice(0, 6)) {
+      const when = Number.isFinite(ev?.at) ? formatLocalStamp(ev.at) : '未知时间';
+      const urlNote = ev?.url ? ` (${ev.url})` : '';
+      lines.push(`- [${ev.provider}] ${when} | ${ev.level || 'L1'}/${ev.kind || 'event'} | eventId=${ev.eventId} | ${singleLine(ev.title || ev.summary, 110)}${urlNote}`);
+      if (ev.summary && ev.summary !== ev.title) {
+        lines.push(`  摘要：${singleLine(ev.summary, 180)}`);
+      }
+    }
+  }
   if (Array.isArray(events) && events.length > 0) {
-    lines.push('', '待核验事件：');
+    lines.push('', '待重点复核线索：');
     for (const ev of events.slice(0, 5)) {
+      const when = Number.isFinite(ev?.at) ? formatLocalStamp(ev.at) : '未知时间';
       const urlNote = ev.url ? ` (${ev.url})` : '';
-      lines.push(`- [${ev.provider}] eventId=${ev.eventId} | kind=${ev.kind} | ${singleLine(ev.title || ev.summary, 120)}${urlNote}`);
+      lines.push(`- [${ev.provider}] ${when} | eventId=${ev.eventId} | kind=${ev.kind} | ${singleLine(ev.title || ev.summary, 120)}${urlNote}`);
       if (ev.summary && ev.summary !== ev.title) {
         lines.push(`  摘要：${singleLine(ev.summary, 180)}`);
       }
@@ -363,7 +388,7 @@ export function createSessionDispatcher({
     return { sent: true, subject, body };
   }
 
-  async function wakeAuxSession({ events = [], reason = '情报核验', controlPort = null, manual = false } = {}) {
+  async function wakeAuxSession({ events = [], baselineEvents = [], reason = '情报核验', controlPort = null, manual = false } = {}) {
     await ready;
     const at = now();
     ensureToday(at);
@@ -381,7 +406,7 @@ export function createSessionDispatcher({
       return { sent: false, skipped: 'already_dispatched' };
     }
 
-    const body = formatAuxWakeBody({ events: filteredEvents, reason, controlPort });
+    const body = formatAuxWakeBody({ events: filteredEvents, baselineEvents, reason, controlPort, nowMs: at });
     const subject = `[号池情报研判] ${singleLine(reason || '例行核验', 40)}`;
     const args = [
       'orchestration',
@@ -427,7 +452,7 @@ export function createSessionDispatcher({
     }
   }
 
-  async function maybeRunScheduledAuxSweep({ controlPort = null, at = now() } = {}) {
+  async function maybeRunScheduledAuxSweep({ controlPort = null, baselineEvents = [], at = now() } = {}) {
     await ready;
     ensureToday(at);
     const cfg = { ...DEFAULT_DISPATCH_CONFIG, ...(getConfig() || {}) };
@@ -445,6 +470,7 @@ export function createSessionDispatcher({
     const slotKey = `${state.dateKey}:${String(dueSlot).padStart(2, '0')}`;
     const res = await wakeAuxSession({
       events: [],
+      baselineEvents,
       reason: `每日定时情报巡检（${String(dueSlot).padStart(2, '0')}:00）`,
       controlPort,
       manual: false,

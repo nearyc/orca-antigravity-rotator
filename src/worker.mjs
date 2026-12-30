@@ -517,6 +517,9 @@ export function createWorker(orca, {
     orca.panels.handle('policy.wakeAuxNow', () => (
       policyEngine ? policyEngine.wakeAuxNow() : { success: false, error: '监控引擎未启用', snapshot: disabledPolicySnapshot() }
     )),
+    orca.panels.handle('policy.clearAuxIntel', (input) => (
+      policyEngine ? policyEngine.clearAuxIntel(input?.platform ?? input?.provider ?? 'all') : { success: false, reason: '监控引擎未启用', snapshot: disabledPolicySnapshot() }
+    )),
     orca.panels.handle('policy.testMainPush', () => (
       policyEngine ? policyEngine.testMainPush() : { success: false, error: '监控引擎未启用', snapshot: disabledPolicySnapshot() }
     )),
