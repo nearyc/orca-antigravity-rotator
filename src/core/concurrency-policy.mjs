@@ -337,7 +337,17 @@ export function summarizePlatformPool(platform, state, at = Date.now(), staleMs 
   const capacity = estimatePoolCapacity(platform, eligibleAccounts, calibration);
   const rawUsage = options?.usage && typeof options.usage === 'object' ? options.usage : { available: false };
   const estimatedDaysLeft = computeEstimatedDaysLeft(platform, capacity, rawUsage, calibration);
-  const usage = { ...rawUsage, estimatedDaysLeft };
+  let usage = { ...rawUsage, estimatedDaysLeft };
+  if (platform === 'antigravity' && rawUsage.available) {
+    const mult = sanitizeQuotaCalibration(calibration).agyHeliumMultiplier;
+    const todayNeonEquivalentTokens = Math.round(
+      (Number(rawUsage.todayNeonTokens) || 0) + (Number(rawUsage.todayHeliumTokens) || 0) / mult,
+    );
+    const weekNeonEquivalentTokens = Math.round(
+      (Number(rawUsage.weekNeonTokens) || 0) + (Number(rawUsage.weekHeliumTokens) || 0) / mult,
+    );
+    usage = { ...usage, todayNeonEquivalentTokens, weekNeonEquivalentTokens };
+  }
 
   const base = {
     platform,

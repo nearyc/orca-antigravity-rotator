@@ -845,7 +845,7 @@ test('worker wires all monitor IPC handlers with isolated cockpitUsageDir DI and
 });
 
 test('aux wake feeds latest 3-source baseline with local time, newer primary supersedes stale aux, and clearAuxReport restores primary', async () => {
-  const storage = createMemoryStorage();
+  const storage = makeMemoryStorage();
   let clock = Date.parse('2026-12-30T07:00:00Z');
   const codexPrimaryAt = Date.parse('2026-12-30T01:43:00Z');
 
@@ -906,7 +906,7 @@ test('aux wake feeds latest 3-source baseline with local time, newer primary sup
   // 3) Wake aux body carries local timestamp + 3-source baseline even with empty pending events
   const capturedBodies = [];
   const disp = createSessionDispatcher({
-    storage: createMemoryStorage(),
+    storage: makeMemoryStorage(),
     now: () => clock,
     getConfig: () => ({ auxBotName: '外交官 helium', auxChatId: 'chat_1', auxAutoWake: true }),
     execOrca: async (args) => {
@@ -927,4 +927,23 @@ test('aux wake feeds latest 3-source baseline with local time, newer primary sup
   assert.match(capturedBodies[0], /当前三源最新一手底稿/);
   assert.match(capturedBodies[0], /codex-reset-cn:auto-1/);
   assert.match(capturedBodies[0], /basedOnEventAt/);
+
+  // 4) Antigravity summary exposes Neon-equivalent daily & weekly usage
+  const agySummary = summarizePlatformPool('antigravity', {
+    checkedAt: clock,
+    accounts: [{ id: 'a1', valid: true, fiveHour: { remaining: 80, valid: true }, weekly: { remaining: 80, valid: true } }],
+  }, clock, 10 * MINUTE, {
+    calibration: { agyHeliumMultiplier: 2.0 },
+    usage: {
+      available: true,
+      todayTotalTokens: 740_000_000,
+      todayNeonTokens: 360_000_000,
+      todayHeliumTokens: 380_000_000,
+      weekTotalTokens: 5_000_000_000,
+      weekNeonTokens: 2_000_000_000,
+      weekHeliumTokens: 3_000_000_000,
+    },
+  });
+  assert.equal(agySummary.usage.todayNeonEquivalentTokens, 550_000_000);
+  assert.equal(agySummary.usage.weekNeonEquivalentTokens, 3_500_000_000);
 });

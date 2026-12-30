@@ -2398,18 +2398,41 @@
     ].filter(Boolean).join(' · ');
 
     if (usage.available) {
-      usedMain.textContent = formatTokensCn(usage.todayTotalTokens);
+      const mult = Number.isFinite(cap.heliumMultiplier) && cap.heliumMultiplier > 0 ? cap.heliumMultiplier : 2;
+      const todayNeonEq = Number.isFinite(usage.todayNeonEquivalentTokens)
+        ? usage.todayNeonEquivalentTokens
+        : (Number.isFinite(usage.todayNeonTokens) || Number.isFinite(usage.todayHeliumTokens)
+            ? Math.round((Number(usage.todayNeonTokens) || 0) + (Number(usage.todayHeliumTokens) || 0) / mult)
+            : null);
+      const weekNeonEq = Number.isFinite(usage.weekNeonEquivalentTokens)
+        ? usage.weekNeonEquivalentTokens
+        : (Number.isFinite(usage.weekNeonTokens) || Number.isFinite(usage.weekHeliumTokens)
+            ? Math.round((Number(usage.weekNeonTokens) || 0) + (Number(usage.weekHeliumTokens) || 0) / mult)
+            : null);
+      if (Number.isFinite(todayNeonEq) && todayNeonEq > 0) {
+        usedMain.replaceChildren(
+          document.createTextNode(formatTokensCn(usage.todayTotalTokens)),
+          node('span', `≈ ${formatTokensCn(todayNeonEq)} Neon`, 'monitor-kpi-unit'),
+        );
+      } else {
+        usedMain.textContent = formatTokensCn(usage.todayTotalTokens);
+      }
       usedMain.title = [
+        Number.isFinite(todayNeonEq) ? `今日折合 ${formatTokensCn(todayNeonEq)} Neon（按 Helium ${multText}×）` : '',
+        Number.isFinite(weekNeonEq) ? `7日折合 ${formatTokensCn(weekNeonEq)} Neon` : '',
         Number.isFinite(usage.todayOtherTokens) && usage.todayOtherTokens > 0 ? `其他 ${formatTokensCn(usage.todayOtherTokens)}` : '',
-        Number.isFinite(usage.avgDailyTokens) ? `日均 ${formatTokensCn(usage.avgDailyTokens)}` : '',
+        Number.isFinite(usage.avgDailyTokens) ? `日均总计 ${formatTokensCn(usage.avgDailyTokens)}` : '',
       ].filter(Boolean).join(' · ');
       const parts = [];
       if (Number.isFinite(usage.todayNeonTokens)) parts.push(`Neon ${formatTokensCn(usage.todayNeonTokens)}`);
       if (Number.isFinite(usage.todayHeliumTokens)) parts.push(`Helium ${formatTokensCn(usage.todayHeliumTokens)}`);
-      if (Number.isFinite(usage.weekTotalTokens)) parts.push(`7日 ${formatTokensCn(usage.weekTotalTokens)}`);
+      if (Number.isFinite(usage.weekTotalTokens)) {
+        const weekSuffix = Number.isFinite(weekNeonEq) && weekNeonEq > 0 ? `（≈${formatTokensCn(weekNeonEq)} Neon）` : '';
+        parts.push(`7日 ${formatTokensCn(usage.weekTotalTokens)}${weekSuffix}`);
+      }
       usedSub.textContent = parts.join(' · ') || 'Cockpit 只读统计';
     } else {
-      usedMain.textContent = '—';
+      usedMain.replaceChildren('—');
       usedMain.title = '';
       usedSub.textContent = '仅 Cockpit 可统计';
     }
