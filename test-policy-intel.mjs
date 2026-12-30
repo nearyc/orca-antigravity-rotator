@@ -3248,6 +3248,30 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
   assert.equal(foldedSubKey.includes('S_FOLD_SUB_OK'), true);
   assert.strictEqual(cleanRedactedText(foldedSubKey), foldedSubKey);
 
+  // Folded Cookie header starting with bare [REDACTED]; continuation
+  const foldedRedInput = 'Cookie:\n  [REDACTED]; session=DEMO_B\nS_FOLD_RED_OK';
+  const foldedRedRaw = redactSensitiveText(foldedRedInput);
+  const foldedRed1 = cleanRedactedText(foldedRedInput);
+  const foldedRed2 = cleanRedactedText(foldedRed1);
+  assert.equal(foldedRedRaw.includes('DEMO_B'), false);
+  assert.equal(foldedRedRaw.includes('session='), false);
+  assert.equal(foldedRedRaw.includes('S_FOLD_RED_OK'), true);
+  assert.equal(foldedRed1.includes('DEMO_B'), false);
+  assert.equal(foldedRed1.includes('session='), false);
+  assert.equal(foldedRed1.includes('S_FOLD_RED_OK'), true);
+  assert.strictEqual(foldedRed2, foldedRed1);
+
+  // Equal-indent embedded JSON primitive value
+  const numJsonInput = 'ctx {\n  "password":\n  123456,\n  "safe": "S_NUM_OK"\n}';
+  const numJsonRaw = redactSensitiveText(numJsonInput);
+  const numJson1 = cleanRedactedText(numJsonInput);
+  const numJson2 = cleanRedactedText(numJson1);
+  assert.equal(numJsonRaw.includes('123456'), false);
+  assert.equal(numJsonRaw.includes('S_NUM_OK'), true);
+  assert.equal(numJson1.includes('123456'), false);
+  assert.equal(numJson1.includes('S_NUM_OK'), true);
+  assert.strictEqual(numJson2, numJson1);
+
   for (const mc of multilineCases) {
     const r1 = redactSensitiveText(mc.input);
     const c1 = cleanRedactedText(mc.input);
