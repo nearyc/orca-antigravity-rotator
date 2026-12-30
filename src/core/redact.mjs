@@ -357,6 +357,147 @@ function redactCrossLineValue(nextLine, { isCookie, keyIndent, keyLineState, isJ
   return `${indent}${isCookie ? '"[REDACTED]"' : '[REDACTED]'}${trimmedNext.slice(endRel)}`;
 }
 
+const COOKIE_UNFOLD_LINE_RE = /(?<![A-Za-z0-9_"'])cookie[ \t]*[:=]/i;
+const CONTAINER_CLOSE_LINE_RE = /^[ \t]*[}\])]/;
+const JSON_PROP_KEY_LINE_RE = /^[ \t]*["'][^"'\r\n]+["'][ \t]*:/;
+
+function unfoldCookieContinuations(text) {
+  const parts = text.split(/(\r\n|\n|\r)/);
+  const out = [];
+  let i = 0;
+  while (i < parts.length) {
+    const line = parts[i];
+    if (!COOKIE_UNFOLD_LINE_RE.test(line)) {
+      out.push(line);
+      if (i + 1 < parts.length) out.push(parts[i + 1]);
+      i += 2;
+      continue;
+    }
+    const keyIndent = line.match(/^[ \t]*/)[0].length;
+    let merged = line;
+    let nextIdx = i + 2;
+    while (nextIdx < parts.length) {
+      const nextLine = parts[nextIdx];
+      if (!nextLine.trim()) break;
+      const nextIndent = nextLine.match(/^[ \t]*/)[0].length;
+      if (nextIndent <= keyIndent) break;
+      if (CONTAINER_CLOSE_LINE_RE.test(nextLine)) break;
+      if (JSON_PROP_KEY_LINE_RE.test(nextLine)) break;
+      merged = `${merged} ${nextLine.trim()}`;
+      nextIdx += 2;
+    }
+    out.push(merged);
+    if (nextIdx - 1 < parts.length && nextIdx - 1 > i) {
+      out.push(parts[nextIdx - 1]);
+    }
+    i = nextIdx;
+  }
+  return out.join('');
+}
+
+function getLineIndentAt(text, idx) {
+  let lineStart = idx;
+  while (lineStart > 0 && text[lineStart - 1] !== '\n' && text[lineStart - 1] !== '\r') lineStart -= 1;
+  let p = lineStart;
+  while (p < text.length && (text[p] === ' ' || text[p] === '\t')) p += 1;
+  return p - lineStart;
+}
+
+function isStructuredContainerStart(text, idx) {
+  const pair = text.slice(idx, idx + 2);
+  if (/^(?:\{["'\r\n]|\["|\['|\[\{|\[\[|\[\r|\[\n|\{\{)/.test(pair)) return true;
+  if (text[idx] === '{' && pair[1] === ' ') {
+    return /[:'"]/.test(text.slice(idx, idx + 40));
+  }
+  return false;
+}
+
+function consumeBalancedContainer(text, startIdx) {
+  let depth = 0;
+  let inString = false;
+  let quoteChar = '';
+  for (let i = startIdx; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === '\\') {
+        if (i + 1 < text.length) i += 1;
+        continue;
+      }
+      if (ch === quoteChar) {
+        inString = false;
+        quoteChar = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inString = true;
+      quoteChar = ch;
+      continue;
+    }
+    if (ch === '{' || ch === '[') {
+      depth += 1;
+      continue;
+    }
+    if (ch === '}' || ch === ']') {
+      depth -= 1;
+      if (depth === 0) return { endIdx: i + 1, closed: true };
+    }
+  }
+  return { endIdx: text.length, closed: false };
+}
+
+function redactContainerKvValues(text) {
+  if (!text || (!text.includes('{') && !text.includes('['))) return text;
+  let out = '';
+  let cursor = 0;
+  KV_PREFIX_RE.lastIndex = 0;
+  while (cursor < text.length) {
+    KV_PREFIX_RE.lastIndex = cursor;
+    const match = KV_PREFIX_RE.exec(text);
+    if (!match) {
+      out += text.slice(cursor);
+      break;
+    }
+    const prefix = match[1];
+    const start = match.index;
+    const keyEnd = start + prefix.length;
+    let valStart = keyEnd;
+    let crossedNewline = false;
+    while (valStart < text.length) {
+      const ch = text[valStart];
+      if (ch === ' ' || ch === '\t') { valStart += 1; continue; }
+      if (ch === '\r' || ch === '\n') { crossedNewline = true; valStart += 1; continue; }
+      break;
+    }
+    const first = text[valStart];
+    if (first !== '{' && first !== '[') {
+      out += text.slice(cursor, keyEnd);
+      cursor = keyEnd;
+      continue;
+    }
+    if (text.startsWith('[REDACTED]', valStart)) {
+      out += text.slice(cursor, keyEnd);
+      cursor = keyEnd;
+      continue;
+    }
+    if (crossedNewline) {
+      const isJsonQuotedKey = /^["']/.test(prefix);
+      const keyIndent = getLineIndentAt(text, start);
+      const valLineIndent = getLineIndentAt(text, valStart);
+      if (!isJsonQuotedKey && valLineIndent <= keyIndent && !isStructuredContainerStart(text, valStart)) {
+        out += text.slice(cursor, keyEnd);
+        cursor = keyEnd;
+        continue;
+      }
+    }
+    const { endIdx } = consumeBalancedContainer(text, valStart);
+    out += text.slice(cursor, valStart);
+    out += '"[REDACTED]"';
+    cursor = endIdx;
+  }
+  return out;
+}
+
 function redactKvSecrets(text) {
   const parts = text.split(/(\r\n|\n|\r)/);
   for (let i = 0; i < parts.length; i += 2) {
@@ -447,6 +588,11 @@ export function redactSensitiveText(value, { jsonDepth = 0 } = {}) {
     .replace(SLACK_TOKEN_RE, '[REDACTED]')
     .replace(BEARER_RE, '$1 [REDACTED]');
 
+  // Stage 2: unfold contiguous deeper-indented non-JSON Cookie continuations
+  text = unfoldCookieContinuations(text);
+  // Stage 3: consume balanced/truncated embedded sensitive JSON containers (arrays/objects)
+  text = redactContainerKvValues(text);
+  // Stage 4: inline & cross-line scalar KV redaction
   return redactKvSecrets(text);
 }
 
