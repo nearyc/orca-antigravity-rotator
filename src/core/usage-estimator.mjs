@@ -596,9 +596,9 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at
   if (useScanToday) {
     todayInputTokens = Math.round(scanTodayInput + scanTodayCacheRead + scanTodayCacheWrite);
     todayCacheReadTokens = Math.round(scanTodayCacheRead);
-  } else if (overviewTodayInput !== null || overviewTodayCacheRead !== null || overviewTodayCacheWrite !== null) {
-    todayInputTokens = Math.round((overviewTodayInput ?? 0) + (overviewTodayCacheRead ?? 0) + (overviewTodayCacheWrite ?? 0));
-    todayCacheReadTokens = Math.round(overviewTodayCacheRead ?? 0);
+  } else if (overviewTodayInput !== null && overviewTodayCacheRead !== null) {
+    todayInputTokens = Math.round(overviewTodayInput + overviewTodayCacheRead + (overviewTodayCacheWrite ?? 0));
+    todayCacheReadTokens = Math.round(overviewTodayCacheRead);
   }
   const todayCacheHitRate = todayInputTokens !== null && todayInputTokens > 0
     ? Math.max(0, Math.min(1, Math.round((todayCacheReadTokens / todayInputTokens) * 1000) / 1000))

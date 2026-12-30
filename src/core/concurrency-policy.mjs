@@ -676,6 +676,26 @@ function buildPoolHeadline(label, pool, kind, q1Summary) {
     const val = pool.avgWeekly ?? pool.avgEffectiveRemaining ?? '—';
     return `${label} 周均余${verb} ${val}% · q1 ${q1Summary}`;
   }
+  const effRaw = pool.avgEffectiveRaw ?? pool.avgEffectiveRemaining;
+  const fhRaw = pool.avgFiveHourRaw ?? pool.avgFiveHour;
+  if (
+    pool.avgWeekly !== null &&
+    pool.avgWeekly !== undefined &&
+    effRaw !== null &&
+    effRaw !== undefined &&
+    fhRaw !== null &&
+    fhRaw !== undefined &&
+    effRaw < fhRaw
+  ) {
+    const wkRaw = pool.avgWeeklyRaw ?? pool.avgWeekly;
+    if (wkRaw !== null && wkRaw !== undefined && wkRaw <= effRaw + 0.001) {
+      return `${label} 周均余${verb} ${pool.avgWeekly}% · q1 ${q1Summary}`;
+    }
+    if (pool.avgFiveHour === 0 && (pool.avgEffectiveRemaining ?? 0) > 0) {
+      return `${label} 有效均余${verb} ${pool.avgEffectiveRemaining}%（可用 ${pool.usableCount} 号） · q1 ${q1Summary}`;
+    }
+    return `${label} 有效均余${verb} ${pool.avgEffectiveRemaining}%（周均余 ${pool.avgWeekly}%） · q1 ${q1Summary}`;
+  }
   if (pool.avgFiveHour === 0 && (pool.avgEffectiveRemaining ?? 0) > 0) {
     return `${label} 有效均余${verb} ${pool.avgEffectiveRemaining}%（可用 ${pool.usableCount} 号） · q1 ${q1Summary}`;
   }
@@ -1070,7 +1090,7 @@ export function createPoolMonitor({
   });
 
   function maybePersistSnapshot(result) {
-    if (!snapshotPath) return;
+    if (disposed || !snapshotPath) return;
     const fp = buildDiskFingerprint(result, recommendation, recommendationVersion, recommendationHistory);
     if (fp === lastDiskFingerprint) return;
     try {
@@ -1191,6 +1211,7 @@ export function createPoolMonitor({
       const baselineEvents = typeof intel.getRecentBaselineEvents === 'function'
         ? intel.getRecentBaselineEvents(3)
         : [];
+      const currentClearGen = intel.snapshot?.().clearGeneration ?? null;
       const pendingAux = intel.getUnreviewedAuxEvents(at);
       if (pendingAux.length > 0 && config.auxAutoWake && cleanText(config.auxBotName) && cleanText(config.auxChatId)) {
         const wakeRes = await dispatcher.wakeAuxSession({
@@ -1198,6 +1219,7 @@ export function createPoolMonitor({
           baselineEvents,
           reason: `发现 ${pendingAux.length} 条待复核重置线索`,
           controlPort: getControlPort(),
+          clearGeneration: currentClearGen,
           manual: false,
         });
         if (!disposed && wakeRes?.sent && wakeRes.eventIds?.length) {
@@ -1206,7 +1228,7 @@ export function createPoolMonitor({
         }
       }
       if (!disposed) {
-        await dispatcher.maybeRunScheduledAuxSweep({ controlPort: getControlPort(), baselineEvents, at });
+        await dispatcher.maybeRunScheduledAuxSweep({ controlPort: getControlPort(), baselineEvents, clearGeneration: currentClearGen, at });
       }
     }
 
@@ -1348,6 +1370,7 @@ export function createPoolMonitor({
 
   async function setConfig(patch) {
     await ready;
+    if (disposed) return { success: false, code: 'disposed', reason: '监控引擎已停止', snapshot: snapshot() };
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
       return { success: false, reason: '无效的配置参数', snapshot: snapshot() };
     }
@@ -1372,6 +1395,18 @@ export function createPoolMonitor({
 
   async function runSetRecommendation(rawInput, internalOpts = {}) {
     await ready;
+    if (disposed) {
+      return {
+        success: false,
+        code: 'disposed',
+        pushedToMain: false,
+        pushError: null,
+        reason: '监控引擎已停止',
+        currentVersion: recommendationVersion,
+        recommendation: cloneRecommendation(recommendation, recommendationVersion),
+        snapshot: snapshot(),
+      };
+    }
     const allowManualOverride = internalOpts?.allowManualOverride === true;
     if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
       return {
@@ -1489,6 +1524,18 @@ export function createPoolMonitor({
     const nextHistory = [pendingEntry, ...prevHistory].slice(0, RECOMMENDATION_HISTORY_LIMIT);
 
     // Persist local copies FIRST without mutating module state; uncommitted versions are NEVER visible!
+    if (disposed) {
+      return {
+        success: false,
+        code: 'disposed',
+        pushedToMain: false,
+        pushError: null,
+        reason: '监控引擎已停止',
+        currentVersion: prevVersion,
+        recommendation: cloneRecommendation(prevRecommendation, prevVersion),
+        snapshot: snapshot(),
+      };
+    }
     try {
       await persistRecommendationPayloadStrict(nextVersion, nextRecommendation, nextHistory);
     } catch {
@@ -1643,6 +1690,7 @@ export function createPoolMonitor({
       baselineEvents,
       reason: '手动派发辅会话情报研判',
       controlPort: getControlPort(),
+      clearGeneration: intel?.snapshot?.().clearGeneration ?? null,
       manual: true,
     });
     if (!disposed && res.sent && res.eventIds?.length && intel) {
@@ -1685,6 +1733,7 @@ export function createPoolMonitor({
 
   async function clearLogs() {
     await ready;
+    if (disposed) return { success: false, code: 'disposed', snapshot: snapshot() };
     logs = [];
     try { await storage?.set?.(POLICY_LOGS_STORAGE_KEY, []); } catch { /* ignore */ }
     if (!disposed) onChanged();
@@ -1693,6 +1742,7 @@ export function createPoolMonitor({
 
   function dispose() {
     disposed = true;
+    intel?.dispose?.();
     dispatcher?.dispose?.();
     usageReader?.dispose?.();
   }

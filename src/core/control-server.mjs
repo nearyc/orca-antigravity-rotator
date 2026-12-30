@@ -122,6 +122,7 @@ export const MCP_TOOLS = [
         summary: { type: 'string' },
         sourceUrl: { type: 'string' },
         eventId: { type: 'string' },
+        expectedClearGeneration: { type: ['integer', 'null'], minimum: 0 },
       },
       required: ['provider', 'level', 'summary'],
       additionalProperties: false,
@@ -141,6 +142,7 @@ const INTEL_ALLOWED_KEYS = new Set([
   'summary',
   'sourceUrl',
   'eventId',
+  'expectedClearGeneration',
 ]);
 const INTEL_CLEAR_ALLOWED_KEYS = new Set(['platform', 'provider']);
 const INTEL_CONFLICT_REASONS = new Set([
@@ -177,6 +179,18 @@ function validateAndPickObject(raw, allowedSet) {
     if (Object.hasOwn(raw, key) && raw[key] !== undefined) picked[key] = raw[key];
   }
   return { ok: true, value: picked };
+}
+
+function validateIntelPayload(raw) {
+  const validated = validateAndPickObject(raw, INTEL_ALLOWED_KEYS);
+  if (!validated.ok) return validated;
+  if (Object.hasOwn(validated.value, 'expectedClearGeneration') && validated.value.expectedClearGeneration !== null) {
+    const gen = validated.value.expectedClearGeneration;
+    if (!Number.isInteger(gen) || gen < 0) {
+      return { ok: false, error: 'expectedClearGeneration 必须为非负整数' };
+    }
+  }
+  return validated;
 }
 
 function safeErrorText(err, fallback = 'Internal error') {
@@ -254,8 +268,8 @@ function stringifyRedacted(payload) {
   return JSON.stringify(redactValue(payload));
 }
 
-function writeJson(res, statusCode, payload, extraHeaders = {}) {
-  const body = stringifyRedacted(payload);
+function writeJson(res, statusCode, payload, extraHeaders = {}, { redact = true } = {}) {
+  const body = redact ? stringifyRedacted(payload) : JSON.stringify(payload);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
@@ -611,7 +625,7 @@ export function createControlServer({
           };
         }
         if (toolName === 'rotator_intel_report' && policyEngine) {
-          const validated = validateAndPickObject(args, INTEL_ALLOWED_KEYS);
+          const validated = validateIntelPayload(args);
           if (!validated.ok) {
             return {
               jsonrpc: '2.0',
@@ -666,7 +680,7 @@ export function createControlServer({
         };
       }
     }
-    return jsonRpcError(id, -32601, `Method not found: ${method}`);
+    return jsonRpcError(id, -32601, `Method not found: ${cleanRedactedText(method, 64)}`);
   }
 
   async function handleRequest(req, res) {
@@ -807,7 +821,7 @@ export function createControlServer({
         writeJson(res, 400, { error: safeErrorText(err, 'Invalid JSON body.') });
         return;
       }
-      const validated = validateAndPickObject(body, INTEL_ALLOWED_KEYS);
+      const validated = validateIntelPayload(body);
       if (!validated.ok) {
         writeJson(res, 400, { success: false, accepted: false, applied: false, reason: validated.error, error: validated.error });
         return;
@@ -924,7 +938,7 @@ export function createControlServer({
         try {
           payload = await readJsonBody(req);
         } catch {
-          writeJson(res, 400, jsonRpcError(null, -32700, 'Parse error'));
+          writeJson(res, 400, jsonRpcError(null, -32700, 'Parse error'), {}, { redact: false });
           return;
         }
         if (Array.isArray(payload)) {
@@ -938,7 +952,7 @@ export function createControlServer({
             res.end();
             return;
           }
-          writeJson(res, 200, replies);
+          writeJson(res, 200, replies, {}, { redact: false });
           return;
         }
         const reply = await handleMcpMessage(payload);
@@ -947,7 +961,7 @@ export function createControlServer({
           res.end();
           return;
         }
-        writeJson(res, 200, reply);
+        writeJson(res, 200, reply, {}, { redact: false });
         return;
       }
     }
