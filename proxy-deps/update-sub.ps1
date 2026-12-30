@@ -158,11 +158,11 @@ external-controller: '127.0.0.1:19090'
         $idx = $i + 1
         $port = $targetPorts[$i]
         $ruleName = "agy-jp-$idx"
-        $proxyQuoted = Quote-YamlDouble $bindings[[string]$port]
+        $proxySingleEscaped = ([string]$bindings[[string]$port]) -replace "'", "''"
         $subRuleLines += "  ${ruleName}:"
         $subRuleLines += '    - DOMAIN,play.googleapis.com,REJECT'
         $subRuleLines += '    - DOMAIN,firebaselogging-pa.googleapis.com,REJECT'
-        $subRuleLines += "    - MATCH,$proxyQuoted"
+        $subRuleLines += "    - 'MATCH,$proxySingleEscaped'"
         $listenerLines += "  - name: jp-1x-$idx"
         $listenerLines += '    type: mixed'
         $listenerLines += '    listen: 127.0.0.1'

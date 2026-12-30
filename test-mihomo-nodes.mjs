@@ -550,8 +550,8 @@ test('updateMihomoListenersYaml updates sub-rules MATCH in place while preservin
   assert.equal(res.yaml.includes('\r\n'), true);
   assert.equal(res.yaml.includes('    - DOMAIN,play.googleapis.com,REJECT\r\n'), true);
   assert.equal(res.yaml.includes('    - DOMAIN,firebaselogging-pa.googleapis.com,REJECT\r\n'), true);
-  assert.equal(res.yaml.includes('    - MATCH,"高速隧道1x-台湾-1"\r\n'), true);
-  assert.equal(res.yaml.includes('    - MATCH,"高速隧道1x-美国-3"\r\n'), true);
+  assert.equal(res.yaml.includes("    - 'MATCH,高速隧道1x-台湾-1'\r\n"), true);
+  assert.equal(res.yaml.includes("    - 'MATCH,高速隧道1x-美国-3'\r\n"), true);
 
   const reparsed = parseMihomoConfig(res.yaml);
   assert.equal(reparsed.listeners.find((l) => l.port === 17891).proxy, '高速隧道1x-台湾-1');

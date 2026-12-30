@@ -288,7 +288,8 @@ export function updateMihomoListenersYaml(yamlText, assignments, validProxyNames
     if (b.rule) {
       const sr = subRuleBlocks.get(b.rule);
       if (sr && sr.matchIdx >= 0) {
-        lines[sr.matchIdx] = `${sr.matchIndent}- MATCH,${quoteYamlDouble(nextProxy)}`;
+        const escapedRule = `MATCH,${String(nextProxy).replace(/'/g, "''")}`;
+        lines[sr.matchIdx] = `${sr.matchIndent}- '${escapedRule}'`;
         updatedPorts.push(b.port);
       }
     }
