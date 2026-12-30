@@ -8,6 +8,7 @@ import {
   CIRCUIT_MAX,
   CIRCUIT_WINDOW,
   clampThreshold,
+  clampUpgradeMinutes,
   config,
   COOLDOWN,
   FIVE_HOUR_THRESHOLD,
@@ -28,6 +29,7 @@ import {
 import {
   defaultCockpitLocalAccessPath,
   detectCockpitManagedMode,
+  ensureCockpitSilentGroup,
   readCockpitLocalAccess,
 } from './cockpit-local-access.mjs';
 import { createCodexIqMonitor } from './iq-monitor.mjs';
@@ -119,6 +121,7 @@ export function createCodexController(orca, {
   sseRelay = null,
   cockpitCli = null,
   iqMonitor: injectedIqMonitor = null,
+  ensureSilentGroup = undefined,
   q1Proxy: injectedQ1Proxy = null,
   q1Monitor: injectedQ1Monitor = null,
   q1RunBatch = undefined,
@@ -157,6 +160,7 @@ export function createCodexController(orca, {
     fiveHourLow: FIVE_HOUR_THRESHOLD,
     weeklyLow: WEEKLY_THRESHOLD,
     switchStrategy: DEFAULT_SWITCH_STRATEGY,
+    upgradeMinutes: UPGRADE_MINUTES,
     autoContinue: false,
     fallbackOrigin: null,
     excludedKeys: [],
@@ -212,6 +216,7 @@ export function createCodexController(orca, {
         label: formatCodexLabel(rawEntry ?? { id: item.id }, idx, prefs.masked),
         inApiPool: poolIds.has(item.id),
         isApiKeyAccount: isCodexApiKeyAccount(rawEntry),
+        tags: Array.isArray(rawEntry?.tags) ? rawEntry.tags : [],
         excluded: item.excluded,
         fiveHour: item.fiveHour,
         weekly: item.weekly,
@@ -220,6 +225,10 @@ export function createCodexController(orca, {
     });
   }
 
+  const resolvedEnsureSilentGroup = ensureSilentGroup !== undefined
+    ? ensureSilentGroup
+    : (cockpitCli ? null : (opts) => ensureCockpitSilentGroup({ env, ...opts }));
+
   const iqMonitor = injectedIqMonitor ?? ((resolvedCli)
     ? createCodexIqMonitor({
         storage: orca.storage,
@@ -227,6 +236,7 @@ export function createCodexController(orca, {
         now,
         getAccounts: getAccountsForIq,
         isManaged: isCockpitManaged,
+        ensureSilentGroup: resolvedEnsureSilentGroup,
         onChanged: () => { if (!disposed) publish(); },
         onLog: appendIqLog,
         onPoolChanged: () => {
@@ -381,6 +391,7 @@ export function createCodexController(orca, {
       fiveHourLow: clampThreshold(saved?.fiveHourLow, FIVE_HOUR_THRESHOLD),
       weeklyLow: clampThreshold(saved?.weeklyLow, WEEKLY_THRESHOLD),
       switchStrategy: saved?.switchStrategy === 'periodic-upgrade' ? 'periodic-upgrade' : DEFAULT_SWITCH_STRATEGY,
+      upgradeMinutes: clampUpgradeMinutes(saved?.upgradeMinutes, UPGRADE_MINUTES),
       autoContinue: saved?.autoContinue === true,
       apiFallbackStats: bootApiStats,
       fallbackOrigin: originStillActive ? origin : null,
@@ -435,7 +446,7 @@ export function createCodexController(orca, {
   }
 
   function autoTargetOptions() {
-    return { strategy: prefs.switchStrategy, upgradeMinutes: UPGRADE_MINUTES };
+    return { strategy: prefs.switchStrategy, upgradeMinutes: prefs.upgradeMinutes };
   }
 
   function describeAutoReason(ranked, target) {
@@ -453,8 +464,8 @@ export function createCodexController(orca, {
       return scores ? `临期抢占（${leftText}，${scores}）` : `临期抢占（${leftText}）`;
     }
     return scores
-      ? `用满 ${UPGRADE_MINUTES} 分钟均衡轮换（${scores}）`
-      : `用满 ${UPGRADE_MINUTES} 分钟均衡轮换`;
+      ? `用满 ${prefs.upgradeMinutes} 分钟均衡轮换（${scores}）`
+      : `用满 ${prefs.upgradeMinutes} 分钟均衡轮换`;
   }
 
   async function savePrefs(next) {
@@ -818,7 +829,7 @@ export function createCodexController(orca, {
     } else if (prefs.switchStrategy === 'low-and-expiry') {
       policy = `监控中：5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}% 切换，24h 临期号出现可提前抢占`;
     } else {
-      policy = `监控中：5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}% 提前切换，满 ${UPGRADE_MINUTES} 分钟有更高分才切换`;
+      policy = `监控中：5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}% 提前切换，满 ${prefs.upgradeMinutes} 分钟有更高分才切换`;
     }
 
     const recommendedId = !error && !limit && !raw?.identityUnavailable && best && !best.active ? best.id : null;
@@ -924,7 +935,7 @@ export function createCodexController(orca, {
       fiveHourLow: prefs.fiveHourLow,
       weeklyLow: prefs.weeklyLow,
       switchStrategy: prefs.switchStrategy,
-      upgradeMinutes: UPGRADE_MINUTES,
+      upgradeMinutes: prefs.upgradeMinutes,
       policy,
       recommendedId: cockpitManaged ? null : recommendedId,
       recommendation: cockpitManaged ? '当前由 Cockpit 托管路由，请使用「加池/移池」调整服务池。' : recommendation,
@@ -1831,6 +1842,11 @@ export function createCodexController(orca, {
     const strategyChanged = (input?.switchStrategy === 'low-and-expiry' || input?.switchStrategy === 'periodic-upgrade') &&
       input.switchStrategy !== prefs.switchStrategy;
     if (strategyChanged) next.switchStrategy = input.switchStrategy;
+    const upgradeMinutesChanged = input?.upgradeMinutes !== undefined &&
+      clampUpgradeMinutes(input.upgradeMinutes, prefs.upgradeMinutes) !== prefs.upgradeMinutes;
+    if (input?.upgradeMinutes !== undefined) {
+      next.upgradeMinutes = clampUpgradeMinutes(input.upgradeMinutes, next.upgradeMinutes);
+    }
     if (next.fallbackMode === 'custom-provider' && !next.fallbackProvider) {
       configState = readCodexConfigState(codexConfigPath);
       if (configState.customProviders.length === 1) {
@@ -1892,7 +1908,7 @@ export function createCodexController(orca, {
       return refusal('无法保存 Codex 面板偏好。');
     } finally { saving = false; }
     if (changeSource && !disposed) await refresh(false, false);
-    else if ((shouldResume || input?.autoRedeemExpiringCredit === true || (fallbackJustArmed && isFallbackReady()) || ((thresholdChanged || strategyChanged) && next.auto)) && !disposed) {
+    else if ((shouldResume || input?.autoRedeemExpiringCredit === true || (fallbackJustArmed && isFallbackReady()) || ((thresholdChanged || strategyChanged || upgradeMinutesChanged) && next.auto)) && !disposed) {
       await refresh(true, false);
     }
     return { success: true };
@@ -2038,6 +2054,20 @@ export function createCodexController(orca, {
     return { success: true };
   }
 
+  async function iqEnsureSilentGroup() {
+    await ready;
+    if (disposed) return refusal('插件已停止。');
+    if (!iqMonitor?.ensureSilentGroupNow) return refusal('Codex 测智模块未启用。');
+    return iqMonitor.ensureSilentGroupNow();
+  }
+
+  async function iqRetestAllDegraded(opts = {}) {
+    await ready;
+    if (disposed) return refusal('插件已停止。');
+    if (!iqMonitor?.retestAllDegraded) return refusal('Codex 测智模块未启用。');
+    return iqMonitor.retestAllDegraded(opts);
+  }
+
   async function q1TestNow() {
     await ready;
     if (disposed) return refusal('插件已停止。');
@@ -2077,6 +2107,8 @@ export function createCodexController(orca, {
     iqReviveNow,
     iqSetConfig,
     iqClearLogs,
+    iqEnsureSilentGroup,
+    iqRetestAllDegraded,
     q1TestNow,
     q1SetBlocked,
     q1SetConfig,

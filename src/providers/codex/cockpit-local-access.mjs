@@ -31,6 +31,181 @@ export function defaultCockpitProvidersPath(opts = {}) {
   return join(resolveCockpitDataRoot(opts), 'codex_model_providers.json');
 }
 
+export function defaultCockpitAccountGroupsPath(opts = {}) {
+  return join(resolveCockpitDataRoot(opts), 'account_groups.sqlite');
+}
+
+const CODEX_ACCOUNT_GROUPS_SCOPE = 'codex_account_groups.json';
+
+function normalizeComparableBaseUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    let host = parsed.hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1') host = '127.0.0.1';
+    const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+    const path = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.protocol}//${host}:${port}${path}${parsed.search}`;
+  } catch {
+    return rawUrl.trim().replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+/**
+ * Strictly read-only check of whether the active `q1` provider in `codex_model_providers.json`
+ * points to the local circuit-breaker proxy URL. NEVER reads, returns, or logs `apiKey`/`apiKeys`.
+ */
+export function readQ1ProviderRoutingStatus(providersPath = defaultCockpitProvidersPath(), localBaseUrl = '') {
+  if (!providersPath) return { found: false, linked: false, currentBaseUrl: null };
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(providersPath, 'utf8'));
+  } catch {
+    return { found: false, linked: false, currentBaseUrl: null };
+  }
+  if (!Array.isArray(parsed)) return { found: false, linked: false, currentBaseUrl: null };
+  const entry = parsed.find((item) =>
+    item && typeof item === 'object' &&
+    !item.deletedAt &&
+    typeof item.name === 'string' &&
+    item.name.trim().toLowerCase() === 'q1');
+  if (!entry) return { found: false, linked: false, currentBaseUrl: null };
+  const currentBaseUrl = typeof entry.baseUrl === 'string' && entry.baseUrl.trim()
+    ? entry.baseUrl.trim()
+    : null;
+  const expected = normalizeComparableBaseUrl(localBaseUrl);
+  const actual = normalizeComparableBaseUrl(currentBaseUrl);
+  return {
+    found: true,
+    linked: Boolean(expected && actual && expected === actual),
+    currentBaseUrl,
+  };
+}
+
+/**
+ * Ensures the Cockpit silent quarantine group exists inside `account_groups.sqlite`
+ * with `quotaAutoRefreshMinutes: -1`. Strictly validates `user_version === 1`,
+ * runs inside `BEGIN IMMEDIATE` with rollback safety, and never throws.
+ */
+export async function ensureCockpitSilentGroup({
+  groupName = '降智隔离',
+  dbPath = undefined,
+  now = Date.now,
+  env = process.env,
+} = {}) {
+  const cleanName = typeof groupName === 'string' ? groupName.trim() : '';
+  if (!cleanName) return { ok: false, reason: 'empty_group' };
+  const resolvedDbPath = dbPath ?? defaultCockpitAccountGroupsPath({ env });
+  if (!resolvedDbPath || !existsSync(resolvedDbPath)) {
+    return { ok: false, reason: 'unavailable' };
+  }
+
+  let DatabaseSync;
+  try {
+    const mod = await import('node:sqlite');
+    DatabaseSync = mod?.DatabaseSync;
+  } catch {
+    return { ok: false, reason: 'unavailable' };
+  }
+  if (typeof DatabaseSync !== 'function') {
+    return { ok: false, reason: 'unavailable' };
+  }
+
+  let db = null;
+  let inTx = false;
+  try {
+    db = new DatabaseSync(resolvedDbPath);
+    const verRow = db.prepare('PRAGMA user_version').get();
+    if (Number(verRow?.user_version) !== 1) {
+      return { ok: false, reason: 'unsupported_schema' };
+    }
+
+    db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2000; BEGIN IMMEDIATE;');
+    inTx = true;
+
+    const colRow = db.prepare('SELECT state FROM collections WHERE scope = ?').get(CODEX_ACCOUNT_GROUPS_SCOPE);
+    let state;
+    if (colRow) {
+      try {
+        state = JSON.parse(colRow.state);
+      } catch {
+        db.exec('ROLLBACK;');
+        inTx = false;
+        return { ok: false, reason: 'invalid_collection_state' };
+      }
+      if (!state || typeof state !== 'object' || Array.isArray(state) || !Number.isInteger(state.source)) {
+        db.exec('ROLLBACK;');
+        inTx = false;
+        return { ok: false, reason: 'invalid_collection_state' };
+      }
+    } else {
+      state = { revision: 0, complete: true, present: true, source: 0, stamp: null, offset: 0, position: 0 };
+    }
+
+    const source = state.source;
+    const existing = db.prepare(
+      `SELECT group_id FROM account_groups
+       WHERE scope = ? AND source = ? AND lower(trim(name_key)) = lower(trim(?))
+       LIMIT 1`,
+    ).get(CODEX_ACCOUNT_GROUPS_SCOPE, source, cleanName);
+
+    if (existing) {
+      db.exec('COMMIT;');
+      inTx = false;
+      return { ok: true, created: false, groupId: existing.group_id ?? null };
+    }
+
+    const bounds = db.prepare(
+      `SELECT COALESCE(MAX(position), -1) + 1 AS nextPos, COALESCE(MAX(sort_order), 0) + 1 AS nextSort
+       FROM account_groups WHERE scope = ? AND source = ?`,
+    ).get(CODEX_ACCOUNT_GROUPS_SCOPE, source);
+    const nextPosition = Number.isInteger(bounds?.nextPos) ? bounds.nextPos : 0;
+    const nextSortOrder = Number.isInteger(bounds?.nextSort) ? bounds.nextSort : 1;
+    const ts = now();
+    const groupId = `grp_${ts}_iq`;
+    const metadata = JSON.stringify({
+      id: groupId,
+      name: cleanName,
+      sortOrder: nextSortOrder,
+      createdAt: ts,
+      quotaAutoRefreshMinutes: -1,
+    });
+
+    db.prepare(
+      `INSERT INTO account_groups (scope, source, position, group_id, name_key, sort_order, metadata, has_members)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
+    ).run(CODEX_ACCOUNT_GROUPS_SCOPE, source, nextPosition, groupId, cleanName.toLowerCase(), nextSortOrder, metadata);
+
+    const nextRevision = (Number.isInteger(state.revision) && state.revision >= 0 ? state.revision : 0) + 1;
+    const nextState = {
+      ...state,
+      revision: nextRevision,
+      complete: true,
+      present: true,
+      source,
+    };
+    db.prepare('INSERT OR REPLACE INTO collections (scope, state) VALUES (?, ?)').run(
+      CODEX_ACCOUNT_GROUPS_SCOPE,
+      JSON.stringify(nextState),
+    );
+
+    db.exec('COMMIT;');
+    inTx = false;
+    return { ok: true, created: true, groupId, revision: nextRevision };
+  } catch (err) {
+    if (inTx && db) {
+      try { db.exec('ROLLBACK;'); } catch { /* ignore rollback error */ }
+      inTx = false;
+    }
+    return { ok: false, reason: err?.message || 'sqlite_error' };
+  } finally {
+    if (db) {
+      try { db.close(); } catch { /* ignore close error */ }
+    }
+  }
+}
+
 function sanitizeRoutingRule(rule) {
   if (!rule || typeof rule !== 'object') return null;
   const accountId = typeof rule.accountId === 'string' ? rule.accountId.trim() : '';

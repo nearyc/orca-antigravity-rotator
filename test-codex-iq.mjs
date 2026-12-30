@@ -11,6 +11,7 @@ import {
   createCodexIqMonitor,
   createWorker,
   detectCockpitManagedMode,
+  ensureCockpitSilentGroup,
   readCockpitLocalAccess,
   resolveCockpitCliPath,
 } from './src/worker.mjs';
@@ -466,6 +467,8 @@ test('createWorker registers all Codex IQ & q1 IPC handlers cleanly', async (t) 
     'codex.iqReviveNow',
     'codex.iqConfigSet',
     'codex.iqClearLogs',
+    'codex.iqEnsureSilentGroup',
+    'codex.iqRetestAllDegraded',
     'codex.q1TestNow',
     'codex.q1SetBlocked',
     'codex.q1ConfigSet',
@@ -680,4 +683,232 @@ test('R2 [P1-4]: retesting/reviving skip valid <5% quota, maxRetestAttempts quar
   assert.ok(cockpitCalls > callsBefore, 'expected onPoolChanged to refresh Cockpit account tags');
   const after = await ctrl.read();
   assert.ok(after.accounts.find((a) => a.id === 'codex_t1').tags.includes('弱智'));
+});
+
+test('ensureCockpitSilentGroup creates disabled-refresh group transactionally, stays idempotent, and rejects non-v1 schemas', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = mkdtempSync(join(tmpdir(), 'cockpit-groups-sqlite-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // Missing DB returns unavailable cleanly without throwing.
+  const missingRes = await ensureCockpitSilentGroup({ dbPath: join(dir, 'nope.sqlite') });
+  assert.deepEqual(missingRes, { ok: false, reason: 'unavailable' });
+
+  // Build realistic Cockpit v1 schema with one pre-existing group.
+  const dbPath = join(dir, 'account_groups.sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    PRAGMA user_version = 1;
+    CREATE TABLE collections (scope TEXT PRIMARY KEY, state TEXT NOT NULL);
+    CREATE TABLE account_groups (
+      scope TEXT NOT NULL, source INTEGER NOT NULL, position INTEGER NOT NULL,
+      group_id TEXT, name_key TEXT, sort_order INTEGER, metadata TEXT NOT NULL, has_members INTEGER NOT NULL,
+      PRIMARY KEY(scope, source, position)
+    );
+    CREATE TABLE group_members (
+      scope TEXT NOT NULL, source INTEGER NOT NULL, position INTEGER NOT NULL,
+      member_position INTEGER NOT NULL, account_key TEXT, payload TEXT NOT NULL,
+      PRIMARY KEY(scope, source, position, member_position),
+      FOREIGN KEY(scope, source, position)
+        REFERENCES account_groups(scope, source, position) ON DELETE CASCADE
+    );
+  `);
+  db.prepare('INSERT INTO collections (scope, state) VALUES (?, ?)').run(
+    'codex_account_groups.json',
+    JSON.stringify({ revision: 7, complete: false, present: false, source: 0, stamp: null, offset: 0, position: 0 }),
+  );
+  db.prepare(
+    'INSERT INTO account_groups (scope, source, position, group_id, name_key, sort_order, metadata, has_members) VALUES (?, ?, ?, ?, ?, ?, ?, 1)',
+  ).run('codex_account_groups.json', 0, 0, 'grp_existing', '默认组', 1, JSON.stringify({ id: 'grp_existing', name: '默认组', sortOrder: 1 }));
+  db.close();
+
+  const created = await ensureCockpitSilentGroup({ groupName: '降智隔离', dbPath, now: () => 1_800_000_001_000 });
+  assert.equal(created.ok, true);
+  assert.equal(created.created, true);
+  assert.equal(created.groupId, 'grp_1800000001000_iq');
+  assert.equal(created.revision, 8);
+
+  const checkDb = new DatabaseSync(dbPath, { readOnly: true });
+  const row = checkDb.prepare('SELECT position, sort_order, has_members, name_key, metadata FROM account_groups WHERE group_id = ?').get(created.groupId);
+  assert.equal(row.position, 1);
+  assert.equal(row.sort_order, 2);
+  assert.equal(row.has_members, 1);
+  assert.equal(row.name_key, '降智隔离');
+  const meta = JSON.parse(row.metadata);
+  assert.equal(meta.quotaAutoRefreshMinutes, -1);
+  assert.equal(meta.name, '降智隔离');
+  assert.equal(meta.sortOrder, 2);
+  assert.equal(meta.createdAt, 1_800_000_001_000);
+  const colAfter = JSON.parse(checkDb.prepare('SELECT state FROM collections WHERE scope = ?').get('codex_account_groups.json').state);
+  assert.equal(colAfter.revision, 8);
+  assert.equal(colAfter.complete, true);
+  assert.equal(colAfter.present, true);
+  checkDb.close();
+
+  // Second call is idempotent.
+  const second = await ensureCockpitSilentGroup({ groupName: ' 降智隔离 ', dbPath, now: () => 1_800_000_002_000 });
+  assert.deepEqual(second, { ok: true, created: false, groupId: 'grp_1800000001000_iq' });
+
+  // Non-v1 schema must abort safely without altering data.
+  const badPath = join(dir, 'bad_schema.sqlite');
+  const badDb = new DatabaseSync(badPath);
+  badDb.exec('PRAGMA user_version = 2; CREATE TABLE collections (scope TEXT PRIMARY KEY, state TEXT NOT NULL);');
+  badDb.close();
+  const badRes = await ensureCockpitSilentGroup({ groupName: '降智隔离', dbPath: badPath });
+  assert.deepEqual(badRes, { ok: false, reason: 'unsupported_schema' });
+});
+
+test('IQ monitor auto-ensures silent group on boot & quarantine, reconciles external quarantine tags idempotently, and retests only non-quarantined degraded accounts', async (t) => {
+  let clock = NOW;
+  const logs = [];
+  const ops = [];
+  const storage = makeMemoryStorage();
+  let groupExists = false;
+  let ensureCalls = 0;
+
+  const accountRows = [
+    { id: 'extQ', label: 'extQ', inApiPool: false, isApiKeyAccount: false, tags: ['弱智', '隔离3天'], fiveHour: { valid: true, remaining: 80 } },
+    { id: 'degOut', label: 'degOut', inApiPool: false, isApiKeyAccount: false, tags: ['弱智'], fiveHour: { valid: true, remaining: 80 } },
+    { id: 'degIn', label: 'degIn', inApiPool: true, isApiKeyAccount: false, tags: ['弱智'], fiveHour: { valid: true, remaining: 80 } },
+    { id: 'apiKeyDeg', label: 'apiKeyDeg', inApiPool: false, isApiKeyAccount: true, tags: ['弱智', '隔离3天'], fiveHour: null },
+  ];
+
+  const cli = {
+    isAvailable: () => true,
+    pelicanActive: async () => null,
+    pelicanStartFingerprint: async (id) => {
+      ops.push(`start:${id}`);
+      return { id: `b-${ops.length}`, finishedAt: clock, items: [scoredItem(id)] };
+    },
+    pelicanGet: async () => null,
+    apiServiceRemove: async () => {},
+    apiServiceAdd: async () => {},
+    accountTagsUpdate: async () => {},
+    accountGroupsList: async () => ({
+      supported: true,
+      groups: groupExists ? [{ name: '降智隔离' }] : [],
+    }),
+    accountGroupAdd: async (g, ids) => {
+      ops.push(`gadd:${g}:${ids.join(',')}:${groupExists}`);
+      return { ok: groupExists };
+    },
+    accountGroupRemove: async () => ({ ok: true }),
+  };
+
+  const iq = createCodexIqMonitor({
+    storage,
+    cli,
+    now: () => clock,
+    random: () => 0,
+    pollBatchMs: 0,
+    getAccounts: () => accountRows,
+    isManaged: () => true,
+    ensureSilentGroup: async ({ groupName }) => {
+      ensureCalls += 1;
+      ops.push(`ensure:${groupName}`);
+      groupExists = true;
+      return { ok: true, created: true, groupId: 'grp_mock_iq', revision: 2 };
+    },
+    onLog: (e) => logs.push(e),
+  });
+  t.after(() => iq.dispose());
+
+  // 1. scheduleLoop auto-creates silent group on initial false detection.
+  iq.start();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(ensureCalls, 1);
+  assert.equal(iq.snapshot().quarantineGroupStatus.exists, true);
+
+  // 2. reconcileExternalState adopts only non-API out-of-pool accounts with 隔离3天, and stays idempotent.
+  const rec1 = await iq.reconcileExternalState(clock);
+  assert.deepEqual(rec1, { adoptedCount: 1, adoptedIds: ['extQ'] });
+  assert.equal(iq.snapshot().accounts.extQ.status, 'quarantined');
+  assert.equal(iq.snapshot().accounts.extQ.quarantineUntil, clock + 3 * DAY);
+  const rec2 = await iq.reconcileExternalState(clock + 1000);
+  assert.deepEqual(rec2, { adoptedCount: 0, adoptedIds: [] });
+  assert.equal(logs.filter((l) => l.message.includes('自动纳管存量隔离账号')).length, 1);
+
+  // 3. retestAllDegraded skips quarantined extQ & API key by default, queues degOut & degIn serially.
+  const retest = await iq.retestAllDegraded();
+  assert.equal(retest.success, true);
+  assert.equal(retest.queuedCount, 2);
+  assert.deepEqual(retest.queuedIds, ['degOut', 'degIn']);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.ok(ops.includes('start:degOut'));
+  assert.equal(ops.includes('start:extQ'), false);
+  // Second queued item remains in priorityQueue until next tick (concurrency = 1).
+  assert.deepEqual(iq.snapshot().queuedIds, ['degIn']);
+
+  // 4. includeQuarantined: true explicitly queues extQ too.
+  const retestAll = await iq.retestAllDegraded({ includeQuarantined: true });
+  assert.equal(retestAll.queuedCount, 3);
+  assert.ok(retestAll.queuedIds.includes('extQ'));
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  // 5. No non-quarantined degraded accounts -> clear hint message.
+  accountRows[1].tags = [];
+  accountRows[2].tags = [];
+  const emptyRetest = await iq.retestAllDegraded();
+  assert.equal(emptyRetest.success, true);
+  assert.equal(emptyRetest.queuedCount, 0);
+  assert.match(emptyRetest.message, /满 3 天后自动复测/);
+
+  // 6. When group disappears before enterQuarantine, monitor auto-ensures before calling accountGroupAdd.
+  groupExists = false;
+  await iq.setConfig({ quarantineGroup: '降智隔离', confirmDegradedStreak: 1 });
+  const qTarget = { id: 'degFresh', label: 'degFresh', inApiPool: true, isApiKeyAccount: false, tags: [], fiveHour: { valid: true, remaining: 80 } };
+  accountRows.push(qTarget);
+  const verdicts = [
+    scoredItem('degFresh', { verdict: 'same_family', modelId: 'gpt-5.6-luna' }),
+    scoredItem('degFresh', { verdict: 'same_family', modelId: 'gpt-5.6-luna' }),
+  ];
+  cli.pelicanStartFingerprint = async (id) => ({ id: `bf-${id}`, finishedAt: clock, items: [verdicts.shift()] });
+  await iq.testAccountNow('degFresh');
+  await iq.testAccountNow('degFresh');
+  assert.equal(iq.snapshot().accounts.degFresh.status, 'quarantined');
+  assert.equal(ensureCalls >= 2, true);
+  assert.ok(ops.includes('gadd:降智隔离:degFresh:true'));
+
+  // 7. Controller forwards tags into iqMonitor so reconcileExternalState works end-to-end.
+  const dir = mkdtempSync(join(tmpdir(), 'codex-iq-tags-reconcile-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cfgPath = join(dir, 'config.toml');
+  const laPath = join(dir, 'codex_local_access.json');
+  writeFileSync(cfgPath, 'model_provider = "codex_local_access"\n', 'utf8');
+  writeFileSync(laPath, JSON.stringify({ enabled: true, port: 2945, accountIds: [] }), 'utf8');
+  const ctrlMock = makeOrcaMock(makeMemoryStorage({ 'codex-panel-preferences': { source: 'cockpit' } }));
+  const ctrl = createCodexController(ctrlMock.orca, {
+    codexConfigPath: cfgPath,
+    localAccessPath: laPath,
+    enableIqMonitor: true,
+    now: () => clock,
+    ensureSilentGroup: async () => ({ ok: true, created: true, groupId: 'grp_ctrl_iq', revision: 1 }),
+    cockpitCli: {
+      isAvailable: () => true,
+      pelicanActive: async () => null,
+      pelicanStartFingerprint: async (id) => ({ id: 'b-ctrl', finishedAt: clock, items: [scoredItem(id)] }),
+      pelicanGet: async () => null,
+      apiServiceRemove: async () => {},
+      apiServiceAdd: async () => {},
+      accountTagsUpdate: async () => {},
+      accountGroupAdd: async () => ({ ok: true }),
+      accountGroupRemove: async () => ({ ok: true }),
+    },
+    run: async () => ({ codex: { accounts: [], activeAccountId: null, systemDefault: { hasAuth: false, authKind: 'none' } }, rateLimits: {} }),
+    readCockpit: async () => ({
+      activeAccountId: null,
+      accounts: [{
+        id: 'codex_ext_q', email: 'extq@example.test', planType: 'plus', tags: ['弱智', '隔离3天'],
+        usage: { status: 'ok', updatedAt: clock, session: { usedPercent: 10, resetsAt: clock + DAY }, weekly: { usedPercent: 10, resetsAt: clock + DAY } },
+      }],
+    }),
+  });
+  t.after(() => ctrl.dispose());
+  await ctrl.refresh(false, false);
+  const retestCtrl = await ctrl.iqRetestAllDegraded();
+  assert.equal(retestCtrl.queuedCount, 0);
+  const afterCtrl = await ctrl.read();
+  assert.equal(afterCtrl.iq.accounts.codex_ext_q.status, 'quarantined');
+  const ensureCtrl = await ctrl.iqEnsureSilentGroup();
+  assert.equal(ensureCtrl.success, true);
 });

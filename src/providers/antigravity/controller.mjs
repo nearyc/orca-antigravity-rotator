@@ -6,6 +6,7 @@ import {
   CIRCUIT_MAX,
   CIRCUIT_WINDOW,
   clampThreshold,
+  clampUpgradeMinutes,
   config,
   COOLDOWN,
   FIVE_HOUR_THRESHOLD,
@@ -63,6 +64,7 @@ export function createAntigravityController(orca, {
     fiveHourLow: FIVE_HOUR_THRESHOLD,
     weeklyLow: WEEKLY_THRESHOLD,
     switchStrategy: DEFAULT_SWITCH_STRATEGY,
+    upgradeMinutes: UPGRADE_MINUTES,
     autoContinue: false,
     excludedKeys: [],
     proxyOverrides: sanitizeProxyOverrides(config.agy_proxy_overrides),
@@ -198,6 +200,7 @@ export function createAntigravityController(orca, {
       fiveHourLow: clampThreshold(saved?.fiveHourLow, FIVE_HOUR_THRESHOLD),
       weeklyLow: clampThreshold(saved?.weeklyLow, WEEKLY_THRESHOLD),
       switchStrategy: saved?.switchStrategy === 'periodic-upgrade' ? 'periodic-upgrade' : DEFAULT_SWITCH_STRATEGY,
+      upgradeMinutes: clampUpgradeMinutes(saved?.upgradeMinutes, UPGRADE_MINUTES),
       autoContinue: saved?.autoContinue === true,
       apiFallbackStats: normalizeApiStats(saved?.apiFallbackStats, providerState.mode === 'api', now()),
       excludedKeys: sanitizeExcluded(saved?.excludedKeys),
@@ -249,7 +252,7 @@ export function createAntigravityController(orca, {
   }
 
   function autoTargetOptions() {
-    return { strategy: prefs.switchStrategy, upgradeMinutes: UPGRADE_MINUTES };
+    return { strategy: prefs.switchStrategy, upgradeMinutes: prefs.upgradeMinutes };
   }
 
   function describeAutoReason(ranked, target) {
@@ -267,8 +270,8 @@ export function createAntigravityController(orca, {
       return scores ? `临期抢占（${leftText}，${scores}）` : `临期抢占（${leftText}）`;
     }
     return scores
-      ? `用满 ${UPGRADE_MINUTES} 分钟均衡轮换（${scores}）`
-      : `用满 ${UPGRADE_MINUTES} 分钟均衡轮换`;
+      ? `用满 ${prefs.upgradeMinutes} 分钟均衡轮换（${scores}）`
+      : `用满 ${prefs.upgradeMinutes} 分钟均衡轮换`;
   }
 
   function toStorablePrefs(value) {
@@ -373,7 +376,7 @@ export function createAntigravityController(orca, {
         : '当前额度低，暂无可切换且额度充足的备用账号';
     } else if (chooseAutomaticTarget({ current, alternative }, activeSince, at, autoTargetOptions())) policy = '已找到符合轮换条件的账号，等待下一次自动检查';
     else if (prefs.switchStrategy === 'low-and-expiry') policy = `监控中：5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}% 切换，24h 临期号出现可提前抢占`;
-    else policy = `监控中：5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}% 提前切换，满 ${UPGRADE_MINUTES} 分钟有更高分才切换`;
+    else policy = `监控中：5h < ${prefs.fiveHourLow}% 或周 < ${prefs.weeklyLow}% 提前切换，满 ${prefs.upgradeMinutes} 分钟有更高分才切换`;
     const recommendedId = !error && !limit && !raw?.identityUnavailable && best && !best.active ? best.id : null;
     const recommendation = error ? '账号读取失败，无法推荐。'
       : !raw ? '正在读取账号。'
@@ -404,7 +407,7 @@ export function createAntigravityController(orca, {
       intervalSeconds: POLL_SECONDS, lowQuota: prefs.fiveHourLow,
       fiveHourLow: prefs.fiveHourLow, weeklyLow: prefs.weeklyLow,
       switchStrategy: prefs.switchStrategy,
-      upgradeMinutes: UPGRADE_MINUTES,
+      upgradeMinutes: prefs.upgradeMinutes,
       policy, model: null, recommendedId, recommendation,
       nextId: !error && !raw?.identityUnavailable && current ? alternative?.id ?? null : null,
       accounts: accounts.map(({ id, email, index, active, updatedAt, fiveHour, weekly, valid, low, score, scoreBreakdown, switchable, excluded, proxyUnhealthy }) => {
@@ -1014,6 +1017,11 @@ export function createAntigravityController(orca, {
     const strategyChanged = (input?.switchStrategy === 'low-and-expiry' || input?.switchStrategy === 'periodic-upgrade') &&
       input.switchStrategy !== prefs.switchStrategy;
     if (strategyChanged) next.switchStrategy = input.switchStrategy;
+    const upgradeMinutesChanged = input?.upgradeMinutes !== undefined &&
+      clampUpgradeMinutes(input.upgradeMinutes, prefs.upgradeMinutes) !== prefs.upgradeMinutes;
+    if (input?.upgradeMinutes !== undefined) {
+      next.upgradeMinutes = clampUpgradeMinutes(input.upgradeMinutes, next.upgradeMinutes);
+    }
     if (input?.resetApiStats === true) {
       next.apiFallbackStats = {
         totalMs: 0,
@@ -1048,7 +1056,7 @@ export function createAntigravityController(orca, {
       return refusal('无法保存面板偏好。');
     } finally { saving = false; }
     if (changeSource && !disposed) await refresh(false, false);
-    else if ((shouldResume || ((thresholdChanged || strategyChanged) && next.auto)) && !disposed) await refresh(true, false);
+    else if ((shouldResume || ((thresholdChanged || strategyChanged || upgradeMinutesChanged) && next.auto)) && !disposed) await refresh(true, false);
     return { success: true };
   }
 

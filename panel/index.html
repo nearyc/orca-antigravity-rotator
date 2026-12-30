@@ -416,6 +416,7 @@
             <button id="agy-strategy-expiry" type="button" aria-pressed="true" title="平时稳用当前号直到低额阈值；出现 24h 临期高分号时满 15m 防抖提前抢占" disabled>低额+临期</button>
             <button id="agy-strategy-periodic" type="button" aria-pressed="false" title="低额立即切，或用满 60 分钟且有更高分候选时择优切换" disabled>定时择优</button>
           </div>
+          <label id="agy-upgrade-minutes-wrap" class="threshold-item" for="agy-upgrade-minutes" hidden><span>定时择优间隔</span><input id="agy-upgrade-minutes" type="number" min="5" max="1440" step="1" value="60" style="flex:0 0 84px;" disabled><span>分钟</span></label>
         </div>
         <div class="divider"></div>
         <div class="field">
@@ -558,6 +559,7 @@
         <div class="badges">
           <strong style="font-size:12px;">q1 保底与透明熔断</strong>
           <span id="codex-q1-status-badge" class="badge">待命</span>
+          <span id="codex-q1-link-badge" class="badge warn">未接入代理</span>
           <span id="codex-q1-hit-badge" class="badge number" hidden>—</span>
         </div>
         <span id="codex-q1-checked" class="quiet number">—</span>
@@ -574,6 +576,7 @@
         <button id="codex-q1-toggle-block" class="compact" type="button" disabled>手动熔断</button>
         <span id="codex-q1-meta" class="quiet"></span>
       </div>
+      <p id="codex-q1-guide" class="quiet" hidden>在 Cockpit → 模型供应商 → q1 中将 Base URL 改为上方地址（保留原有 API Key 与优先级）即可自动生效</p>
     </section>
 
     <details id="codex-settings" class="card">
@@ -610,6 +613,7 @@
             <button id="codex-strategy-expiry" type="button" aria-pressed="true" title="平时稳用当前号直到低额阈值；出现 24h 临期高分号时满 15m 防抖提前抢占" disabled>低额+临期</button>
             <button id="codex-strategy-periodic" type="button" aria-pressed="false" title="低额立即切，或用满 60 分钟且有更高分候选时择优切换" disabled>定时择优</button>
           </div>
+          <label id="codex-upgrade-minutes-wrap" class="threshold-item" for="codex-upgrade-minutes" hidden><span>定时择优间隔</span><input id="codex-upgrade-minutes" type="number" min="5" max="1440" step="1" value="60" style="flex:0 0 84px;" disabled><span>分钟</span></label>
         </div>
 
         <div class="divider"></div>
@@ -746,6 +750,7 @@
           <button id="codex-filter-in" class="filter-pill" type="button" aria-pressed="false">池内 (0)</button>
           <button id="codex-filter-out" class="filter-pill" type="button" aria-pressed="false">池外 (0)</button>
           <button id="codex-filter-quarantined" class="filter-pill" type="button" aria-pressed="false">弱智隔离 (0)</button>
+          <button id="codex-iq-retest-degraded" class="compact" type="button" style="margin-left:auto;" title="当前没有待复测的弱智标签账号（隔离静置号将在满 3 天后自动复测）" disabled>复测弱智号</button>
         </div>
         <ul id="codex-accounts" class="list"></ul>
         <p id="codex-empty" class="quiet">正在读取…</p>
@@ -788,7 +793,7 @@
       </summary>
       <div class="details-body">
         <ul class="rules">
-          <li>5h &lt; <span id="codex-five-hour-floor"></span>% 或周 &lt; <span id="codex-weekly-floor"></span>% 切换；默认「低额+临期」仅在出现 24h 临期高分号时满 15 分钟提前抢占，亦可切为「定时择优」（满 <span id="codex-upgrade-minutes"></span> 分钟有更高分才切）。</li>
+          <li>5h &lt; <span id="codex-five-hour-floor"></span>% 或周 &lt; <span id="codex-weekly-floor"></span>% 切换；默认「低额+临期」仅在出现 24h 临期高分号时满 15 分钟提前抢占，亦可切为「定时择优」（满 <span id="codex-upgrade-minutes-rule"></span> 分钟有更高分才切）。</li>
           <li>System Default 同号自动去重，WSL 账号自动隔离；重置券支持手动二次确认兑换，或开启「到期前 10m 用券」在非 100% 满额时自动防浪费。</li>
           <li>API 网关保底保持 <code>model_provider = "openai"</code>，临时写入 <code>openai_base_url</code> 并原子切换 <code>auth.json</code>（备份原 OAuth），新老会话与回血还原全双向无缝。</li>
         </ul>
@@ -1566,6 +1571,7 @@
     $('recommend').textContent = state?.switching || agyPending === 'accounts.rotateNow' ? '切换中…' : '切换推荐';
     $('auto').disabled = $('mask').disabled = $('api-fallback').disabled = $('agy-auto-continue').disabled = blocked || !state;
     $('agy-five-hour-low').disabled = $('agy-weekly-low').disabled = blocked || !state;
+    $('agy-upgrade-minutes').disabled = blocked || !state;
     $('agy-src-orca').disabled = $('agy-src-cockpit').disabled = blocked || !state;
     $('agy-strategy-expiry').disabled = $('agy-strategy-periodic').disabled = blocked || !state;
     $('toggle-provider').disabled = blocked || !state || !!state?.providerError;
@@ -1581,12 +1587,16 @@
       $('mask').checked = state.masked;
       if (document.activeElement !== $('agy-five-hour-low')) $('agy-five-hour-low').value = String(fiveHourLow);
       if (document.activeElement !== $('agy-weekly-low')) $('agy-weekly-low').value = String(weeklyLow);
+      if (document.activeElement !== $('agy-upgrade-minutes')) $('agy-upgrade-minutes').value = String(state.upgradeMinutes ?? 60);
     }
     const agyIsPeriodic = state.switchStrategy === 'periodic-upgrade';
+    const agyUpgradeMins = state.upgradeMinutes ?? 60;
     $('agy-src-orca').setAttribute('aria-pressed', String(!cockpit));
     $('agy-src-cockpit').setAttribute('aria-pressed', String(cockpit));
     $('agy-strategy-expiry').setAttribute('aria-pressed', String(!agyIsPeriodic));
     $('agy-strategy-periodic').setAttribute('aria-pressed', String(agyIsPeriodic));
+    $('agy-strategy-periodic').title = `低额立即切，或用满 ${agyUpgradeMins} 分钟且有更高分候选时择优切换`;
+    $('agy-upgrade-minutes-wrap').hidden = !agyIsPeriodic;
 
     const modeBadge = $('agy-mode-badge');
     if (inApiMode) {
@@ -1618,7 +1628,7 @@
     $('provider-mode').textContent = state.providerError ? '读取失败'
       : inApiMode ? (state.autoFallbackActive ? 'API 保底中' : '手动 API') : '账号模式';
     $('toggle-provider').textContent = inApiMode ? '切回账号' : '切至 API';
-    $('agy-settings-summary').textContent = `${cockpit ? 'Cockpit' : 'Orca'} · ${agyIsPeriodic ? '定时' : '临期'} · ${inApiMode ? 'API' : '账号'}`;
+    $('agy-settings-summary').textContent = `${cockpit ? 'Cockpit' : 'Orca'} · ${agyIsPeriodic ? `定时 ${agyUpgradeMins}m` : '临期'} · ${inApiMode ? 'API' : '账号'}`;
 
     const syncEl = $('sync');
     syncEl.textContent = state.switching ? '切换中…' : hasData ? ageText(state.syncedAt, now) : (state.error ? '失败' : '同步中…');
@@ -1895,6 +1905,7 @@
     $('codex-auto-continue').disabled = blocked || !state;
     $('codex-mask').disabled = blocked || !state;
     $('codex-five-hour-low').disabled = $('codex-weekly-low').disabled = blocked || !state;
+    $('codex-upgrade-minutes').disabled = blocked || !state;
     $('codex-reset-api-stats').disabled = blocked || !state || !(state.apiFallbackStats?.totalMs > 0);
     if (!state) return;
 
@@ -1932,6 +1943,7 @@
       $('codex-mask').checked = !!state.masked;
       if (document.activeElement !== $('codex-five-hour-low')) $('codex-five-hour-low').value = String(fiveHourLow);
       if (document.activeElement !== $('codex-weekly-low')) $('codex-weekly-low').value = String(weeklyLow);
+      if (document.activeElement !== $('codex-upgrade-minutes')) $('codex-upgrade-minutes').value = String(state.upgradeMinutes ?? 60);
       if (lastSyncedFallbackProvider !== (state.fallbackProvider || '')) {
         lastSyncedFallbackProvider = state.fallbackProvider || '';
         if (document.activeElement !== $('codex-fallback-provider')) {
@@ -1954,12 +1966,15 @@
     }
 
     const codexIsPeriodic = state.switchStrategy === 'periodic-upgrade';
+    const codexUpgradeMins = state.upgradeMinutes ?? 60;
     $('codex-src-orca').setAttribute('aria-pressed', String(!cockpit));
     $('codex-src-cockpit').setAttribute('aria-pressed', String(cockpit));
     $('codex-mode-plugin').setAttribute('aria-pressed', String(!isNativeMode));
     $('codex-mode-native').setAttribute('aria-pressed', String(isNativeMode));
     $('codex-strategy-expiry').setAttribute('aria-pressed', String(!codexIsPeriodic));
     $('codex-strategy-periodic').setAttribute('aria-pressed', String(codexIsPeriodic));
+    $('codex-strategy-periodic').title = `低额立即切，或用满 ${codexUpgradeMins} 分钟且有更高分候选时择优切换`;
+    $('codex-upgrade-minutes-wrap').hidden = !codexIsPeriodic;
     $('codex-cockpit-refresh-wrap').hidden = !cockpit;
     $('codex-relay-box').hidden = state.fallbackMode !== 'openai-relay';
     $('codex-custom-provider-box').hidden = state.fallbackMode !== 'custom-provider';
@@ -2066,13 +2081,15 @@
 
     const qGroup = state.iq?.quarantineGroupStatus;
     const qGroupEl = $('codex-quarantine-group-alert');
-    if (managed && qGroup?.configured && qGroup.exists === false) {
-      qGroupEl.hidden = false;
-      qGroupEl.textContent = `提示：Cockpit 中尚未创建「${qGroup.groupName}」分组。建议在 Cockpit 桌面端新建该分组并将配额刷新策略设为「关闭刷新」，确认降智隔离后即可 100% 零请求完全静置。`;
-    } else {
-      qGroupEl.hidden = true;
-      qGroupEl.textContent = '';
-    }
+    renderAlertBox(qGroupEl, {
+      visible: Boolean(managed && qGroup?.configured && qGroup.exists === false),
+      tone: 'info',
+      title: `Cockpit 中尚未创建「${qGroup?.groupName || '降智隔离'}」分组`,
+      body: '一键创建并自动关闭配额刷新，确认降智隔离后即可 100% 零请求完全静置。',
+      actionLabel: codexPending === 'codex.iqEnsureSilentGroup' ? '创建中…' : '一键创建分组',
+      disabled: blocked,
+      onAction: () => codexAction('codex.iqEnsureSilentGroup', undefined, `已创建「${qGroup?.groupName || '降智隔离'}」静置分组。`),
+    });
     for (const text of planWorkspaceBadge(activeAccount?.planType, activeAccount?.workspaceLabel)) {
       extraHeroBadges.push(node('span', text, 'badge'));
     }
@@ -2098,7 +2115,7 @@
       : state.fallbackMode === 'openai-relay' ? relayHost
       : state.fallbackMode === 'system-default-api' ? 'System API'
       : state.fallbackProvider || '待选 Provider';
-    $('codex-settings-summary').textContent = `${cockpit ? 'Cockpit' : 'Orca'} · ${codexIsPeriodic ? '定时' : '临期'} · ${fbSummary}`;
+    $('codex-settings-summary').textContent = `${cockpit ? 'Cockpit' : 'Orca'} · ${codexIsPeriodic ? `定时 ${codexUpgradeMins}m` : '临期'} · ${fbSummary}`;
 
     const syncEl = $('codex-sync');
     syncEl.textContent = state.switching ? '切换中…' : hasData ? ageText(state.quotaUpdatedAt ?? state.checkedAt, now) : (state.error ? '失败' : '同步中…');
@@ -2177,7 +2194,7 @@
 
     $('codex-five-hour-floor').textContent = fiveHourLow;
     $('codex-weekly-floor').textContent = weeklyLow;
-    $('codex-upgrade-minutes').textContent = state.upgradeMinutes;
+    $('codex-upgrade-minutes-rule').textContent = state.upgradeMinutes;
     $('codex-count').textContent = hasData
       ? (managed ? `池内 ${inPoolCount} · 总 ${state.accounts.length}` : `${state.accounts.length}`)
       : '';
@@ -2191,6 +2208,19 @@
       $('codex-filter-in').setAttribute('aria-pressed', String(codexPoolFilter === 'in'));
       $('codex-filter-out').setAttribute('aria-pressed', String(codexPoolFilter === 'out'));
       $('codex-filter-quarantined').setAttribute('aria-pressed', String(codexPoolFilter === 'quarantined'));
+      const retestableDegradedCount = state.accounts.filter((a) => (
+        !a.isApiKeyAccount &&
+        Array.isArray(a.tags) &&
+        a.tags.includes(degradedTag) &&
+        a.iq?.status !== 'quarantined' &&
+        !(!a.inApiPool && a.tags.includes(quarantineTag))
+      )).length;
+      const retestBtn = $('codex-iq-retest-degraded');
+      retestBtn.disabled = blocked || !state.iq || retestableDegradedCount === 0;
+      retestBtn.textContent = retestableDegradedCount > 0 ? `复测弱智号 (${retestableDegradedCount})` : '复测弱智号';
+      retestBtn.title = retestableDegradedCount > 0
+        ? `将 ${retestableDegradedCount} 个非隔离的「${degradedTag}」标签账号加入串行复测队列`
+        : '当前没有待复测的弱智标签账号（隔离静置号将在满 3 天后自动复测）';
     }
 
     renderCodexAccounts(blocked, hasData, live, fiveHourLow, weeklyLow, isQuarantinedRow);
@@ -2223,6 +2253,14 @@
       badge.textContent = '正常透传';
       badge.className = 'badge good';
     }
+    const linked = Boolean(q1.routingStatus?.linked);
+    const linkBadge = $('codex-q1-link-badge');
+    linkBadge.textContent = linked ? '已接管熔断' : '未接入代理';
+    linkBadge.className = `badge ${linked ? 'good' : 'warn'}`;
+    linkBadge.title = q1.routingStatus?.currentBaseUrl
+      ? `当前 q1 Base URL：${q1.routingStatus.currentBaseUrl}`
+      : (q1.routingStatus?.found ? '未检测到 q1 Base URL' : '未在 codex_model_providers.json 中找到 q1');
+    $('codex-q1-guide').hidden = linked;
     const hitBadge = $('codex-q1-hit-badge');
     const summary = q1.lastSummary;
     if (summary && Number.isFinite(summary.hitRate)) {
@@ -3602,6 +3640,9 @@
       renderCodex();
     });
   }
+  $('codex-iq-retest-degraded').addEventListener('click', () => {
+    void codexAction('codex.iqRetestAllDegraded', undefined, '已加入弱智号复测队列。');
+  });
   $('codex-q1-copy-proxy').addEventListener('click', async (event) => {
     const url = $('codex-q1-proxy-url').textContent;
     try {
@@ -3679,6 +3720,17 @@
     return clamped;
   }
 
+  function parseUpgradeMinutesInput(el, fallback) {
+    const num = Number(el.value);
+    if (!Number.isFinite(num)) {
+      el.value = String(fallback);
+      return null;
+    }
+    const clamped = Math.max(5, Math.min(1440, Math.round(num)));
+    el.value = String(clamped);
+    return clamped;
+  }
+
   $('agy-five-hour-low').addEventListener('change', (event) => {
     const val = parseThresholdInput(event.target, agyState?.fiveHourLow ?? 10);
     if (val !== null && val !== agyState?.fiveHourLow) {
@@ -3693,6 +3745,13 @@
     }
   });
   $('agy-weekly-low').addEventListener('keydown', (event) => { if (event.key === 'Enter') event.target.blur(); });
+  $('agy-upgrade-minutes').addEventListener('change', (event) => {
+    const val = parseUpgradeMinutesInput(event.target, agyState?.upgradeMinutes ?? 60);
+    if (val !== null && val !== agyState?.upgradeMinutes) {
+      void agyAction('preferences.set', { upgradeMinutes: val }, `定时择优间隔已设为 ${val} 分钟`);
+    }
+  });
+  $('agy-upgrade-minutes').addEventListener('keydown', (event) => { if (event.key === 'Enter') event.target.blur(); });
   $('api-fallback').addEventListener('change', (event) => agyAction('preferences.set', { apiFallback: event.target.checked }));
   $('agy-auto-continue').addEventListener('change', (event) => agyAction('preferences.set', { autoContinue: event.target.checked }));
   $('mask').addEventListener('change', (event) => agyAction('preferences.set', { masked: event.target.checked }));
@@ -3783,6 +3842,13 @@
     }
   });
   $('codex-weekly-low').addEventListener('keydown', (event) => { if (event.key === 'Enter') event.target.blur(); });
+  $('codex-upgrade-minutes').addEventListener('change', (event) => {
+    const val = parseUpgradeMinutesInput(event.target, codexState?.upgradeMinutes ?? 60);
+    if (val !== null && val !== codexState?.upgradeMinutes) {
+      void codexAction('codex.preferencesSet', { upgradeMinutes: val }, `Codex 定时择优间隔已设为 ${val} 分钟`);
+    }
+  });
+  $('codex-upgrade-minutes').addEventListener('keydown', (event) => { if (event.key === 'Enter') event.target.blur(); });
   $('codex-redeem-cancel').addEventListener('click', closeRedeemModal);
   $('codex-redeem-modal').addEventListener('click', (event) => {
     if (event.target === $('codex-redeem-modal')) closeRedeemModal();

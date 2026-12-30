@@ -1791,3 +1791,74 @@ test('Codex default low-and-expiry holds steady past 60m, preempts 24h expiring 
   const afterPeriodic = await h2.handlers.get('codex.read')();
   assert.match(afterPeriodic.switchHistory[0].reason, /用满 60 分钟均衡轮换（评分 /);
 });
+
+test('Codex upgradeMinutes clamps 5..1440, persists across reload, updates policy text, and drives periodic switch timing', async (t) => {
+  let at = NOW;
+  let active = 'norm';
+  const writes = [];
+  const sharedStore = new Map([
+    ['codex-panel-preferences', { auto: true, automationMode: 'plugin', source: 'orca', switchStrategy: 'periodic-upgrade' }],
+  ]);
+  const makeRl = (fiveRem, weekRem, weekResetsAt) => ({
+    ...codexRateLimit(100 - fiveRem, 100 - weekRem, { updatedAt: at }),
+    session: { usedPercent: 100 - fiveRem, windowMinutes: 300, resetsAt: at + 5 * HOUR },
+    weekly: { usedPercent: 100 - weekRem, windowMinutes: 10080, resetsAt: weekResetsAt },
+  });
+  const runCodex = async (args) => {
+    if (args[1] === 'select') {
+      active = args[5];
+      writes.push(active);
+      return {
+        accounts: [codexAccountRow('norm', 'n@example.test'), codexAccountRow('high', 'h@example.test')],
+        activeAccountId: active,
+        activeAccountIdsByRuntime: { host: active, wsl: {} },
+      };
+    }
+    const rls = {
+      norm: makeRl(50, 60, at + 140 * HOUR),
+      high: makeRl(100, 95, at + 140 * HOUR),
+    };
+    return {
+      codex: {
+        accounts: [codexAccountRow('norm', 'n@example.test'), codexAccountRow('high', 'h@example.test')],
+        activeAccountId: active,
+        activeAccountIdsByRuntime: { host: active, wsl: {} },
+        systemDefault: { hasAuth: false, authKind: 'none' },
+      },
+      rateLimits: {
+        codex: rls[active],
+        inactiveCodexAccounts: Object.entries(rls)
+          .filter(([id]) => id !== active)
+          .map(([accountId, rateLimits]) => ({ accountId, rateLimits })),
+      },
+    };
+  };
+
+  const h1 = codexHarness(t, { now: () => at, runCodex, store: sharedStore });
+  const init = await h1.handlers.get('codex.refresh')();
+  assert.equal(init.upgradeMinutes, 60);
+
+  await h1.handlers.get('codex.preferencesSet')({ upgradeMinutes: 1 });
+  assert.equal((await h1.handlers.get('codex.read')()).upgradeMinutes, 5);
+  await h1.handlers.get('codex.preferencesSet')({ upgradeMinutes: 9999 });
+  assert.equal((await h1.handlers.get('codex.read')()).upgradeMinutes, 1440);
+  await h1.handlers.get('codex.preferencesSet')({ upgradeMinutes: 25 });
+  assert.equal(sharedStore.get('codex-panel-preferences').upgradeMinutes, 25);
+
+  const h2 = codexHarness(t, { now: () => at, runCodex, store: sharedStore });
+  const reloaded = await h2.handlers.get('codex.refresh')();
+  assert.equal(reloaded.upgradeMinutes, 25);
+  assert.match(reloaded.policy, /满 25 分钟有更高分才切换/);
+
+  at += 20 * 60_000;
+  await h2.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(writes, []);
+
+  at += 6 * 60_000;
+  await h2.tick();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(writes, ['high']);
+  const after = await h2.handlers.get('codex.read')();
+  assert.match(after.switchHistory[0].reason, /用满 25 分钟均衡轮换（评分 /);
+});

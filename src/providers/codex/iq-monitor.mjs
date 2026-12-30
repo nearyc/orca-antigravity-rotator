@@ -245,6 +245,7 @@ export function createCodexIqMonitor({
   maxPollAttempts = MAX_BATCH_POLL_ATTEMPTS,
   getAccounts = () => [],
   isManaged = () => true,
+  ensureSilentGroup = null,
   onChanged = () => {},
   onLog = () => {},
   onPoolChanged = () => {},
@@ -261,6 +262,7 @@ export function createCodexIqMonitor({
   let loaded = false;
   let quarantineGroupExists = null;
   let quarantineGroupCheckedAt = 0;
+  let autoEnsuredGroupOnBoot = false;
 
   async function refreshQuarantineGroupStatus(force = false) {
     const groupName = config.quarantineGroup;
@@ -340,6 +342,40 @@ export function createCodexIqMonitor({
       at: now(),
       ...meta,
     });
+  }
+
+  async function ensureQuarantineGroup({ force = false } = {}) {
+    const groupName = config.quarantineGroup;
+    if (!groupName) return { success: false, ok: false, reason: '未配置隔离分组名称。' };
+    if (!ensureSilentGroup) {
+      return { success: false, ok: false, reason: '当前环境不支持自动创建 Cockpit 分组。' };
+    }
+    if (!force && quarantineGroupExists === true) {
+      return { success: true, ok: true, created: false, alreadyExists: true, groupName };
+    }
+    let res;
+    try {
+      res = await ensureSilentGroup({ groupName });
+    } catch (err) {
+      res = { ok: false, reason: err?.message || 'ensure_group_error' };
+    }
+    if (res?.ok) {
+      await refreshQuarantineGroupStatus(true);
+      if (quarantineGroupExists === null) quarantineGroupExists = true;
+      if (res.created) {
+        emitLog('info', null, `已自动创建 Cockpit 静置分组「${groupName}」（已关闭配额刷新）`);
+      }
+      onChanged();
+      return { success: true, ...res, groupName };
+    }
+    emitLog('warn', null, `自动创建 Cockpit 分组「${groupName}」失败：${res?.reason || 'unavailable'}`);
+    onChanged();
+    return { success: false, ok: false, reason: res?.reason || 'unavailable', groupName };
+  }
+
+  async function ensureSilentGroupNow() {
+    await ready;
+    return ensureQuarantineGroup({ force: true });
   }
 
   async function safeGroupAdd(accountId) {
@@ -560,6 +596,14 @@ export function createCodexIqMonitor({
     } catch (err) {
       emitLog('warn', accountId, `${label} 添加隔离标签失败：${err?.message || 'ERROR'}`);
     }
+    if (config.quarantineGroup && ensureSilentGroup) {
+      if (cli?.accountGroupsList) {
+        await refreshQuarantineGroupStatus(true);
+      }
+      if (quarantineGroupExists === false || !cli?.accountGroupsList) {
+        await ensureQuarantineGroup();
+      }
+    }
     await safeGroupAdd(accountId);
     rec.status = 'quarantined';
     rec.quarantineUntil = at + config.quarantineDays * DAY;
@@ -674,10 +718,82 @@ export function createCodexIqMonitor({
     return null;
   }
 
+  async function reconcileExternalState(at = now()) {
+    const list = getAccounts();
+    const qTag = config.quarantineTag;
+    if (!qTag) return { adoptedCount: 0, adoptedIds: [] };
+    const adoptedIds = [];
+    for (const acc of list) {
+      if (!acc || acc.isApiKeyAccount || acc.inApiPool) continue;
+      const tags = Array.isArray(acc.tags) ? acc.tags : [];
+      if (!tags.includes(qTag)) continue;
+      const rec = ensureRecord(acc.id);
+      if (rec.status === 'quarantined' || rec.status === 'reviving') continue;
+      rec.status = 'quarantined';
+      rec.quarantineUntil = at + config.quarantineDays * DAY;
+      rec.nextCheckAt = rec.quarantineUntil;
+      rec.passStreak = 0;
+      rec.degradedStreak = 0;
+      rec.retestAttempts = 0;
+      adoptedIds.push(acc.id);
+      const label = acc.label || acc.email || acc.id;
+      emitLog('quarantine', acc.id, `自动纳管存量隔离账号：${label}（标签「${qTag}」，静置 ${config.quarantineDays} 天）`);
+    }
+    if (adoptedIds.length > 0) {
+      await persist();
+      onChanged();
+    }
+    return { adoptedCount: adoptedIds.length, adoptedIds };
+  }
+
+  async function retestAllDegraded({ includeQuarantined = false } = {}) {
+    await ready;
+    if (!cli) return { success: false, queuedCount: 0, queuedIds: [], reason: 'Cockpit CLI 未就绪。' };
+    const at = now();
+    await reconcileExternalState(at);
+    const dTag = config.degradedTag;
+    if (!dTag) return { success: false, queuedCount: 0, queuedIds: [], reason: '未配置降智标签名称。' };
+    const list = getAccounts();
+    const matched = [];
+    for (const acc of list) {
+      if (!acc || acc.isApiKeyAccount) continue;
+      const tags = Array.isArray(acc.tags) ? acc.tags : [];
+      if (!tags.includes(dTag)) continue;
+      const rec = ensureRecord(acc.id);
+      if (!includeQuarantined && rec.status === 'quarantined') continue;
+      matched.push(acc.id);
+    }
+    if (matched.length === 0) {
+      return {
+        success: true,
+        queuedCount: 0,
+        queuedIds: [],
+        message: includeQuarantined
+          ? `当前没有带「${dTag}」标签的账号。`
+          : '当前没有待复测的弱智标签账号（隔离静置号将在满 3 天后自动复测）。',
+      };
+    }
+    for (const id of matched) {
+      if (!priorityQueue.includes(id)) priorityQueue.push(id);
+    }
+    emitLog('manual', null, `已加入批量复测队列（${matched.length} 个「${dTag}」账号）：${matched.join('、')}`);
+    onChanged();
+    if (!inFlight) {
+      void runTick({ forceManual: true });
+    }
+    return {
+      success: true,
+      queuedCount: matched.length,
+      queuedIds: matched,
+      message: `已将 ${matched.length} 个弱智标签账号加入串行复测队列。`,
+    };
+  }
+
   async function runTick({ forceManual = false } = {}) {
     await ready;
     if (disposed || inFlight || !cli) return { ran: false, reason: inFlight ? 'busy' : 'unavailable' };
     const at = now();
+    await reconcileExternalState(at);
     await transitionExpiredQuarantines(at);
 
     if (!forceManual && at < backoffUntil) {
@@ -719,7 +835,14 @@ export function createCodexIqMonitor({
 
   function scheduleLoop() {
     if (disposed || timerId !== null) return;
-    void refreshQuarantineGroupStatus(true).then(() => { if (!disposed) onChanged(); });
+    void refreshQuarantineGroupStatus(true).then(async () => {
+      if (disposed) return;
+      if (!autoEnsuredGroupOnBoot && quarantineGroupExists === false && ensureSilentGroup) {
+        autoEnsuredGroupOnBoot = true;
+        await ensureQuarantineGroup();
+      }
+      if (!disposed) onChanged();
+    });
     timerId = scheduleOnce(async () => {
       timerId = null;
       if (disposed) return;
@@ -838,6 +961,9 @@ export function createCodexIqMonitor({
     ready,
     start: scheduleLoop,
     runTick,
+    reconcileExternalState,
+    retestAllDegraded,
+    ensureSilentGroupNow,
     testAccountNow,
     togglePool,
     reviveNow,

@@ -12,6 +12,15 @@ export const clampThreshold = (value, fallback) => {
   return Number.isFinite(num) ? Math.max(1, Math.min(99, Math.round(num))) : fallback;
 };
 
+export const UPGRADE_MINUTES_MIN = 5;
+export const UPGRADE_MINUTES_MAX = 1440;
+export const clampUpgradeMinutes = (value, fallback) => {
+  const num = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+  return Number.isFinite(num)
+    ? Math.max(UPGRADE_MINUTES_MIN, Math.min(UPGRADE_MINUTES_MAX, Math.round(num)))
+    : fallback;
+};
+
 export const config = loadConfig();
 export const POLL_SECONDS = Math.max(60, Math.min(3600, positive(config.native_refresh_seconds, 60)));
 export const FIVE_HOUR_THRESHOLD = clampThreshold(config.five_hour_low_quota, FIVE_HOUR_LOW);

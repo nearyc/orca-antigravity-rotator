@@ -1173,18 +1173,80 @@ test('panel/index.html inline script parses cleanly and exposes strategy control
   for (const requiredId of [
     'agy-strategy-expiry',
     'agy-strategy-periodic',
+    'agy-upgrade-minutes-wrap',
+    'agy-upgrade-minutes',
     'codex-strategy-expiry',
     'codex-strategy-periodic',
+    'codex-upgrade-minutes-wrap',
+    'codex-upgrade-minutes',
     'auto-five-hour',
     'auto-weekly',
     'upgrade-minutes',
     'codex-five-hour-floor',
     'codex-weekly-floor',
-    'codex-upgrade-minutes',
+    'codex-upgrade-minutes-rule',
+    'codex-iq-retest-degraded',
+    'codex-q1-link-badge',
+    'codex-q1-guide',
   ]) {
     assert.ok(ids.has(requiredId), `missing required DOM id: ${requiredId}`);
   }
   const missingRefs = [...new Set([...scriptMatch[1].matchAll(/\$\('([^']+)'\)/g)].map((m) => m[1]))]
     .filter((id) => !ids.has(id));
   assert.deepEqual(missingRefs, []);
+});
+
+test('Antigravity upgradeMinutes clamps 5..1440, persists across reload, updates policy text, and drives periodic switch timing', async (t) => {
+  let at = NOW;
+  let active = 'norm';
+  const writes = [];
+  const makeAccount = (id, five, week) => ({
+    id, email: `${id}@example.test`, usage: {
+      status: 'ok', updatedAt: at,
+      buckets: [
+        bucket(GEMINI_GROUP, 300, five, at + 5 * HOUR),
+        bucket(GEMINI_GROUP, 10080, week, at + 140 * HOUR),
+      ],
+    },
+  });
+  const run = async (args) => {
+    if (args[1] === 'select') {
+      active = args[5];
+      writes.push(active);
+    }
+    return {
+      accounts: [makeAccount('norm', 50, 60), makeAccount('high', 100, 95)],
+      activeAccountId: active,
+      chatUsesAgy: true,
+      currentAccount: { identityKnown: true, email: `${active}@example.test` },
+    };
+  };
+
+  const h1 = harness(t, { prefs: { pool: 'gemini', auto: true, switchStrategy: 'periodic-upgrade' }, now: () => at, run });
+  const init = await h1.handlers.get('accounts.refresh')();
+  assert.equal(init.upgradeMinutes, 60);
+
+  await h1.handlers.get('preferences.set')({ upgradeMinutes: 2 });
+  assert.equal((await h1.handlers.get('accounts.read')()).upgradeMinutes, 5);
+  await h1.handlers.get('preferences.set')({ upgradeMinutes: 2000 });
+  assert.equal((await h1.handlers.get('accounts.read')()).upgradeMinutes, 1440);
+  await h1.handlers.get('preferences.set')({ upgradeMinutes: 'not-a-number' });
+  assert.equal((await h1.handlers.get('accounts.read')()).upgradeMinutes, 1440);
+  await h1.handlers.get('preferences.set')({ upgradeMinutes: 30 });
+  const persisted = h1.store.get('account-panel-preferences');
+  assert.equal(persisted.upgradeMinutes, 30);
+
+  const h2 = harness(t, { prefs: persisted, now: () => at, run });
+  const reloaded = await h2.handlers.get('accounts.refresh')();
+  assert.equal(reloaded.upgradeMinutes, 30);
+  assert.match(reloaded.policy, /满 30 分钟有更高分才切换/);
+
+  at += 20 * 60_000;
+  await h2.tick();
+  assert.deepEqual(writes, []);
+
+  at += 11 * 60_000;
+  const after = await h2.tick();
+  assert.deepEqual(writes, ['high']);
+  assert.match(after.switchHistory[0].reason, /用满 30 分钟均衡轮换（评分 /);
 });

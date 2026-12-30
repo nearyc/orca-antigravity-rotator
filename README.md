@@ -1,3 +1,95 @@
+# Orca ADE 多平台账号轮换与测智熔断插件
+
+> [!NOTE]
+> **2 分钟快速上手指南（中文完整版）**
+> 本插件原生运行在 Orca ADE 内，统一管理 **Antigravity / Codex / DeepSeek (`dsh`) / 代理监控** 四大工作流，支持 24h 临期高加成打分、Codex Cockpit 托管模式、零请求静置 3 天隔离闭环与 `q1` 本地透明熔断代理。
+
+---
+
+## 1. 快速安装与面板总览
+
+### 安装与打开
+```bash
+git clone https://github.com/Syharipf/orca-agy-rotator.git
+cd orca-agy-rotator
+orca plugin validate .
+orca plugin dev load .
+orca plugin open local.antigravity-rotator
+```
+
+### 面板 4 个页签
+| 页签 | 核心功能 |
+|---|---|
+| **Antigravity** | 多账号 5h/周额度监控、24h 临期加权打分与自动切换、API 保底（`modelProvider: gemini`）自动恢复、每号独立代理出口与健康避开 |
+| **Codex** | 双模式：直连轮换（含重置券防浪费与 API 网关 SSE 保底）/ **Cockpit 托管模式**（Pool 三色汇总、Pelican 串行自动测智、3 天零请求静置隔离、`q1` 透明熔断代理） |
+| **DeepSeek** | 统一管理 `~/.dsh` 各 Profile（`web`/`acp`/`desktop`/`dsh-tui`）的模型开关、在线编辑、测活、快捷特性与快照一键回滚 |
+| **代理监控** | 本地 Mihomo 仪表盘联动、自定义出口池管理、Google 定位防送中检测与锁区一键换节点、ProxyBridge 进程级代理与 `agy` 透明代理包装器状态 |
+
+---
+
+## 2. 24h 临期高加成打分与切换策略
+
+### 评分与临期倾斜规则
+所有可用账号在过滤掉已跳过/过期/低额账号后，按综合分排序：
+- **基础分**：`baseScore = (5h% / 100) × (0.45 + 0.55 × 周% / 100) × min(1, 周% / 15)`（避免只剩极少周额度的号虚高）；
+- **24h 临期高加成**（距周重置 `≤ 24h`）：按 `u = 1 - hoursLeft/24` 叠加 **`+50 ~ +100` 分**（乘 `min(1, 5h% / 30)` 防止空壳抢占），卡片自动标 **`临期优先`**；
+- **1~3 天温和倾斜**（`24h < hoursLeft ≤ 72h`）：按临近程度轻微加分（最高 `+8`），优先消化即将过期的额度。
+
+### 两种切换策略（Antigravity 与 Codex 设置均支持）
+- **`低额+临期`（默认）**：平时稳用当前号不乱跳；仅在 `5h < 阈值` / `周 < 阈值` 时立即切换，或在当前号停留满 **15 分钟** 且池内出现 24h 临期更高分号时提前抢占。
+- **`定时择优`（可配间隔 `5~1440` 分钟，默认 `60m`）**：切到「定时择优」后下方自动显示 **`定时择优间隔`** 输入框，变更即自动保存并在策略摘要中实时显示（如 `定时 30m`）。低额会立即切；额度充足时用满设定分钟数且存在更高分候选才择优切换。
+
+---
+
+## 3. Codex Cockpit 托管模式
+
+插件检测到 `~/.codex/config.toml` 指向 Cockpit 本地网关（`model_provider = "codex_local_access"`，或自定义/OpenAI Base URL 指向 `codex_local_access.json` 中的启用本地端口）时，自动进入 **Cockpit 托管模式**：
+- **自动停用双控**：禁用插件侧手动切号、自动轮换与 API 保底切换，避免与 Cockpit 路由器冲突；
+- **有效汇总三色条**：顶部 `有效汇总` 仅统计**池内非 API Key 且有效**的 OAuth 账号剩余 5h/周总额，按平均余量自动显示 **绿（≥30%）/ 黄（10~29%）/ 红（<10%）** 进度条；
+- **筛选胶囊**：账号列表顶部提供 **`全部` / `池内` / `池外` / `弱智隔离`** 快速筛选，右侧附 **`复测弱智号`** 按钮（自动跳过正在静置 3 天的隔离号）。
+
+---
+
+## 4. Codex 自动测智与 3 天零请求静置闭环
+
+启用托管模式后，插件自动调用 Cockpit CLI（并发固定为 **1** 串行，遇到活跃 Pelican 任务自动静默退避）执行降智巡检：
+1. **常规巡检**：仅测池内且 5h 额度 `≥ 15%` 的 OAuth 账号，随机错峰 `30~60` 分钟执行 1 次 Pelican 指纹检测；
+2. **初判降智**：识别为非目标模型 / `luna` 降智 / 低置信度且首字超时（`> 15s`）时，立即移出 API 池并打 **`弱智`** 标签，进入 `2m` 复测（`429/401/unscorable` 视为无定论不误判）；
+3. **连续 2 次降智 → 3 天零请求静置**：自动追加 **`隔离3天`** 标签，并自动通过 `node:sqlite` 事务校验在 Cockpit `account_groups.sqlite` 中创建 **`降智隔离`** 分组（`quotaAutoRefreshMinutes: -1`，关闭自动刷新），将账号移入该分组实现 100% 零请求静置 3 天；若面板顶部提示分组尚未创建，也可点击蓝条上的 **`一键创建分组`** 立即创建；
+4. **自动纳管存量隔离号**：每轮巡检及点击「复测弱智号」前，会自动扫描 Cockpit 中不在池内且带有 `隔离3天` 标签的存量账号，自动纳入 `3 天` 静置倒计时（幂等不重复记日志）；
+5. **满 3 天自动复活**：期满后移出 `隔离3天` 标签与分组，连续 **3 次全真** 通过才摘除 `弱智` 标签并自动回池；近 7 天内再次隔离将标记红框 **`惯犯`**。支持随时点击卡片 **`提前复活`** 或顶部 **`复测弱智号`**。
+
+---
+
+## 5. `q1`（公司 API）独立 `lmfpd` 测智与本地透明熔断代理
+
+针对公司 API 供应商 `q1`，插件内置独立的 `lmfpd` 检测器与本地透明反向代理（默认 **`http://127.0.0.1:28473/v1`**）：
+- **检测与熔断闭环**：常规每 `30~60` 分钟执行 **2×5**（2 轮 × 每轮 5 样本）检测；若前两轮检出降智，立即补测 **第 3 轮**；第 3 轮仍检出降智（含 `not_model`）则立即熔断 `gpt-*`（本地返回 `503 q1_iq_degraded_blocked`，**非 `gpt-*` 模型继续透传**），随后每 `2~3h` 复测，连续 2 轮全真自动解除熔断；
+- **密钥零落盘**：`q1` API Key 仅按 `ANTHROPIC_API_KEY` → `Q1_API_KEY` → `codex_model_providers.json` 顺序读取至内存，严禁写入日志、插件存储或快照返回。
+
+### 3 步接入 Cockpit 熔断代理
+1. 打开 **Codex** 页签，在 `q1 保底与透明熔断` 卡片中点击 **`复制`**，复制上方本地代理地址（默认 `http://127.0.0.1:28473/v1`）；
+2. 打开 **Cockpit Tools → 模型供应商 → `q1`**，将 **Base URL** 粘贴替换为该地址（**保留原有 API Key 与优先级不变**）并保存；
+3. 回到插件面板，顶栏状态徽章会自动从黄标 **`未接入代理`** 切换为绿标 **`已接管熔断`**，底部引导自动收起（全程只读检测 `name / baseUrl / deletedAt`，不接触密钥）。
+
+---
+
+## 6. 常见排错
+
+- **端口被占用（如 `28473`）**：在 Codex → 设置 → **测智与 q1 设置** 中修改「代理端口」并点击 **保存 q1 设置**，插件会自动热重启代理（若新端口仍冲突会自动回退原端口并提示）。记得同步更新 Cockpit 中 `q1` 的 Base URL 端口。
+- **找不到 Cockpit CLI / 自动测智不可用**：确认已安装 Cockpit Tools（默认检测 `%LOCALAPPDATA%\Cockpit Tools\cockpit-cli-bundled.exe`），或在环境变量中指定 `COCKPIT_CLI_PATH`。
+- **自动建 `降智隔离` 分组降级提示**：需 Node.js 支持 `node:sqlite` 且 Cockpit `account_groups.sqlite` 处于 `user_version = 1`；若环境不支持或数据库版本变更，插件会自动安全降级为「仅标签隔离」，不崩溃也不破坏数据库。
+- **`q1` 检测提示 `lmfpd` 预热或失败**：确认本机已安装 `bun` 与 `bunx`。首次执行会自动运行 `bunx lmfpd@latest --help` 预热缓存；如网络受限，可先在终端手动预热一次后再点 **立即测 q1**。
+- **测试命令（Node 插件 + Python 守护进程）**：
+  ```bash
+  node --test test-codex.mjs test-worker.mjs test-deepseek.mjs test-mihomo-nodes.mjs test-codex-iq.mjs test-q1-proxy.mjs
+  python3 test_rotator.py
+  ```
+
+---
+
+## 原项目概览（英文原档）
+
 # Orca ADE Antigravity Auto-Switcher
 
 > [!CAUTION]
@@ -235,6 +327,7 @@ Service parameters are defined in `config.json`:
 The test suite exercises account selection, quota ranking, cooldown constraints, circuit breaker limits, streaming pattern detection, and terminal prioritization:
 
 ```bash
+node --test test-codex.mjs test-worker.mjs test-deepseek.mjs test-mihomo-nodes.mjs test-codex-iq.mjs test-q1-proxy.mjs
 python3 test_rotator.py
 ```
 

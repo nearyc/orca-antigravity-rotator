@@ -13,6 +13,7 @@ import {
   evaluateQ1Round,
   matchesBlockedModel,
   readQ1ApiKey,
+  readQ1ProviderRoutingStatus,
 } from './src/worker.mjs';
 
 const NOW = 1_800_000_000_000;
@@ -358,4 +359,60 @@ test('R2 [P1-3]: q1Monitor.setConfig({ proxyPort }) hot-restarts real loopback p
   assert.equal(proxy.status().port, port2);
   const hRollback = await (await fetch(`http://127.0.0.1:${port2}/health`, { headers: { Connection: 'close' } })).json();
   assert.equal(hRollback.ok, true);
+});
+
+test('readQ1ProviderRoutingStatus detects local proxy link read-only with zero secret leakage', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'q1-routing-status-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const providersPath = join(dir, 'codex_model_providers.json');
+
+  // Missing file -> not found, not linked.
+  assert.deepEqual(
+    readQ1ProviderRoutingStatus(join(dir, 'missing.json'), 'http://127.0.0.1:28473/v1'),
+    { found: false, linked: false, currentBaseUrl: null },
+  );
+
+  // Deleted q1 is ignored; active q1 with trailing slash + localhost matches 127.0.0.1.
+  writeFileSync(providersPath, JSON.stringify([
+    { name: 'q1', deletedAt: 12345, baseUrl: 'https://old.example/v1', apiKey: 'DELETED-SECRET-999' },
+    { name: 'Q1', baseUrl: 'http://localhost:28473/v1/', apiKey: 'TOP-SECRET-KEY-123', apiKeys: [{ apiKey: 'TOP-SECRET-KEY-456' }] },
+  ]), 'utf8');
+  const linked = readQ1ProviderRoutingStatus(providersPath, 'http://127.0.0.1:28473/v1');
+  assert.deepEqual(linked, { found: true, linked: true, currentBaseUrl: 'http://localhost:28473/v1/' });
+  assert.doesNotMatch(JSON.stringify(linked), /SECRET/);
+
+  // Wrong port or missing /v1 -> found: true, linked: false.
+  assert.equal(readQ1ProviderRoutingStatus(providersPath, 'http://127.0.0.1:28474/v1').linked, false);
+  writeFileSync(providersPath, JSON.stringify([
+    { name: 'q1', baseUrl: 'https://chat-test.q1.com/v1', apiKeys: [{ apiKey: 'UPSTREAM-SECRET-789' }] },
+  ]), 'utf8');
+  const unlinked = readQ1ProviderRoutingStatus(providersPath, 'http://127.0.0.1:28473/v1');
+  assert.deepEqual(unlinked, { found: true, linked: false, currentBaseUrl: 'https://chat-test.q1.com/v1' });
+  assert.doesNotMatch(JSON.stringify(unlinked), /SECRET/);
+
+  // q1Monitor.snapshot() exposes routingStatus live without leaking secrets or persisting it.
+  const storage = makeMemoryStorage();
+  const monitor = createQ1Monitor({
+    storage,
+    providersPath,
+    proxy: {
+      setGptBlocked: () => {},
+      setConfig: () => {},
+      status: () => ({ running: true, port: 28473, localBaseUrl: 'http://127.0.0.1:28473/v1', gptBlocked: false, blockedCount: 0, passedCount: 0 }),
+    },
+    resolveApiKey: () => 'unused',
+    runBatch: async () => [],
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+  const snap1 = monitor.snapshot();
+  assert.deepEqual(snap1.routingStatus, { found: true, linked: false, currentBaseUrl: 'https://chat-test.q1.com/v1' });
+  assert.doesNotMatch(JSON.stringify(snap1), /SECRET/);
+
+  writeFileSync(providersPath, JSON.stringify([
+    { name: 'q1', baseUrl: 'http://127.0.0.1:28473/v1', apiKeys: [{ apiKey: 'UPSTREAM-SECRET-789' }] },
+  ]), 'utf8');
+  const snap2 = monitor.snapshot();
+  assert.deepEqual(snap2.routingStatus, { found: true, linked: true, currentBaseUrl: 'http://127.0.0.1:28473/v1' });
+  assert.doesNotMatch(JSON.stringify([...storage.map.entries()]), /routingStatus|SECRET/);
 });

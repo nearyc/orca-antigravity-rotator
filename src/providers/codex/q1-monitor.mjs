@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cleanText } from '../../core/switch-history.mjs';
-import { defaultCockpitProvidersPath } from './cockpit-local-access.mjs';
+import { defaultCockpitProvidersPath, readQ1ProviderRoutingStatus } from './cockpit-local-access.mjs';
 import { DEFAULT_BLOCKED_PATTERNS, DEFAULT_Q1_PROXY_PORT, DEFAULT_Q1_UPSTREAM_URL, normalizeBlockedPatterns } from './q1-proxy.mjs';
 
 const MINUTE = 60_000;
@@ -623,6 +623,8 @@ export function createQ1Monitor({
       passedCount: 0,
       blockedModelPatterns: [...config.blockedModelPatterns],
     };
+    const resolvedProvidersPath = providersPath ?? defaultCockpitProvidersPath({ env });
+    const routingStatus = readQ1ProviderRoutingStatus(resolvedProvidersPath, proxyStatus.localBaseUrl);
     return {
       loaded,
       status,
@@ -633,6 +635,7 @@ export function createQ1Monitor({
       lastCheckedAt,
       lastSummary,
       lastError,
+      routingStatus,
       config: { ...config },
       proxy: proxyStatus,
     };
