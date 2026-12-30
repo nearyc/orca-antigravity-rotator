@@ -43,9 +43,23 @@ export const DEFAULT_RECOMMENDATION = Object.freeze({
 export const HEALTH_LABELS = Object.freeze({
   healthy: '双池正常',
   attention: '有重置信号',
+  q1_near_miss: 'q1 曾触发惊险',
   degraded: '低水位/受限',
   critical: '严重告警',
 });
+
+function isActiveResetSignal(ri, nowMs = null) {
+  if (!ri || typeof ri !== 'object') return false;
+  if (Number.isFinite(nowMs) && Number.isFinite(ri.expiresAt) && ri.expiresAt <= nowMs) {
+    return false;
+  }
+  if (ri.level === 'L3') return ri.signal === 'sprint' || ri.mode === 'sprint';
+  if (ri.level === 'L2') {
+    const sig = ri.signal ?? ri.mode ?? 'none';
+    return sig !== 'none' && sig !== 'cooldown';
+  }
+  return false;
+}
 
 export const DEFAULT_POLICY_CONFIG = Object.freeze({
   enabled: true,
@@ -377,6 +391,7 @@ function compactIntelEntry(entry) {
     summary: cleanRedactedText(entry.summary || '', 180),
     sourceUrl: sanitizeSafeUrl(entry.sourceUrl ?? entry.url ?? null),
     expiresAt: Number.isFinite(entry.expiresAt) ? entry.expiresAt : null,
+    targetResetAt: Number.isFinite(entry.targetResetAt) ? entry.targetResetAt : null,
     judgedBy: entry.judgedBy ?? null,
     localJumpConfirmed: Boolean(entry.source === 'local_jump' && entry.judgedBy === 'local_jump'),
   };
@@ -541,7 +556,9 @@ function buildHighlights(codex, agy) {
       lines.push(`${label} 本机回血实锤（${ri.level || 'L3'}${conf}）`);
     } else if (ri.level === 'L0' || ri.signal === 'cooldown') {
       lines.push(`${label} 近期官方收口（${ri.level || 'L0'}${conf}）`);
-    } else if (ri.level === 'L3' || ri.level === 'L2') {
+    } else if (ri.level === 'L3' && ri.signal === 'sprint') {
+      lines.push(`${label} 即将重置（${ri.level}${conf}）`);
+    } else if (ri.level === 'L2' && ri.signal !== 'none' && ri.signal !== 'cooldown') {
       lines.push(`${label} 命中重置信号（${ri.level}${conf}）`);
     }
   }
@@ -559,7 +576,7 @@ function isPoolExhausted(pool) {
   return fh !== null && fh !== undefined && fh < 10;
 }
 
-function resolveHealth(codex, agy) {
+function resolveHealth(codex, agy, nowMs = null) {
   const codexExhausted = isPoolExhausted(codex);
   const agyExhausted = isPoolExhausted(agy);
   const q1Blocked = Boolean(codex.q1?.gptBlocked);
@@ -582,10 +599,11 @@ function resolveHealth(codex, agy) {
   ) {
     return 'degraded';
   }
-  const hasResetSignal = [codex.resetIntel, agy.resetIntel].some(
-    (ri) => ri && (ri.level === 'L2' || ri.level === 'L3' || ri.localJumpConfirmed),
-  );
-  if (hasResetSignal || codex.q1?.status === 'near_miss') {
+  if (codex.q1?.status === 'near_miss') {
+    return 'q1_near_miss';
+  }
+  const hasResetSignal = [codex.resetIntel, agy.resetIntel].some((ri) => isActiveResetSignal(ri, nowMs));
+  if (hasResetSignal) {
     return 'attention';
   }
   return 'healthy';
@@ -636,7 +654,7 @@ export function evaluatePoolMonitor({
 
   const stalePlatforms = [codex, antigravity].filter((p) => p.stale).map((p) => p.platform);
   const stale = stalePlatforms.length === 2;
-  const health = resolveHealth(codex, antigravity);
+  const health = resolveHealth(codex, antigravity, now);
   const healthLabel = HEALTH_LABELS[health];
   const highlights = buildHighlights(codex, antigravity);
 
@@ -649,6 +667,7 @@ export function evaluatePoolMonitor({
     healthLabel,
     highlights,
     platforms: { codex, antigravity },
+    _q1Status: codex.q1?.status ?? null,
     _intelEventIds: {
       codex: codexIntelRaw?.eventId ?? null,
       antigravity: agyIntelRaw?.eventId ?? null,
@@ -742,8 +761,8 @@ function buildPendingAlerts(observed, delivered, evalResult) {
   const q1Summary = codex.q1?.summary || '未检/样本不足';
   const codexEventId = evalResult._intelEventIds?.codex ?? null;
   const agyEventId = evalResult._intelEventIds?.antigravity ?? null;
-  const codexHasSignal = Boolean(codex.resetIntel && (codex.resetIntel.level === 'L2' || codex.resetIntel.level === 'L3' || codex.resetIntel.localJumpConfirmed));
-  const agyHasSignal = Boolean(agy.resetIntel && (agy.resetIntel.level === 'L2' || agy.resetIntel.level === 'L3' || agy.resetIntel.localJumpConfirmed));
+  const codexHasSignal = isActiveResetSignal(codex.resetIntel);
+  const agyHasSignal = isActiveResetSignal(agy.resetIntel);
   const deliveredMap = delivered.deliveredIntelMap || {};
 
   const alerts = [];
@@ -955,21 +974,27 @@ function projectLiveEvalView(result, at = Date.now(), intelSource = null) {
   };
   const liveCodex = resolvePlatformIntel('codex', prevCodexIntel);
   const liveAgy = resolvePlatformIntel('antigravity', prevAgyIntel);
-  const changed = JSON.stringify(liveCodex.compact) !== JSON.stringify(prevCodexIntel)
-    || JSON.stringify(liveAgy.compact) !== JSON.stringify(prevAgyIntel);
-  if (!changed) return scrubbed;
   const nextCodex = { ...scrubbed.platforms.codex, resetIntel: liveCodex.compact };
   const nextAgy = { ...scrubbed.platforms.antigravity, resetIntel: liveAgy.compact };
-  const health = resolveHealth(nextCodex, nextAgy);
+  const health = resolveHealth(nextCodex, nextAgy, at);
+  const healthLabel = HEALTH_LABELS[health];
+  const curQ1Status = nextCodex.q1?.status ?? null;
+  const changed = JSON.stringify(liveCodex.compact) !== JSON.stringify(prevCodexIntel)
+    || JSON.stringify(liveAgy.compact) !== JSON.stringify(prevAgyIntel)
+    || curQ1Status !== (scrubbed._q1Status ?? null)
+    || scrubbed.health !== health
+    || scrubbed.healthLabel !== healthLabel;
+  if (!changed) return scrubbed;
   return {
     ...scrubbed,
     health,
-    healthLabel: HEALTH_LABELS[health],
+    healthLabel,
     highlights: buildHighlights(nextCodex, nextAgy),
     platforms: {
       codex: nextCodex,
       antigravity: nextAgy,
     },
+    _q1Status: curQ1Status,
     _intelEventIds: {
       codex: liveCodex.raw?.eventId ?? (liveCodex.compact ? (scrubbed._intelEventIds?.codex ?? null) : null),
       antigravity: liveAgy.raw?.eventId ?? (liveAgy.compact ? (scrubbed._intelEventIds?.antigravity ?? null) : null),
@@ -1279,8 +1304,8 @@ export function createPoolMonitor({
     if (!deliveredFlags) {
       // First dispatch-capable baseline: capture state without boot spam.
       const deliveredIntelMap = {};
-      const codexHasSignal = Boolean(codexPool.resetIntel && (codexPool.resetIntel.level === 'L2' || codexPool.resetIntel.level === 'L3' || codexPool.resetIntel.localJumpConfirmed));
-      const agyHasSignal = Boolean(agyPool.resetIntel && (agyPool.resetIntel.level === 'L2' || agyPool.resetIntel.level === 'L3' || agyPool.resetIntel.localJumpConfirmed));
+      const codexHasSignal = isActiveResetSignal(codexPool.resetIntel, evalAt);
+      const agyHasSignal = isActiveResetSignal(agyPool.resetIntel, evalAt);
       if (codexHasSignal && nextEval._intelEventIds?.codex) deliveredIntelMap[nextEval._intelEventIds.codex] = evalAt;
       if (agyHasSignal && nextEval._intelEventIds?.antigravity) deliveredIntelMap[nextEval._intelEventIds.antigravity] = evalAt;
       deliveredFlags = {

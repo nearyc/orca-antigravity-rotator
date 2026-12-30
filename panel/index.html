@@ -2092,10 +2092,45 @@
     switch (health) {
       case 'healthy': return { pill: '正常', label: fallbackLabel || '双池正常', tone: 'good' };
       case 'attention': return { pill: '信号', label: fallbackLabel || '有重置信号', tone: 'info' };
+      case 'q1_near_miss': return { pill: '惊险', label: fallbackLabel || 'q1 曾触发惊险', tone: 'warn' };
       case 'degraded': return { pill: '低水位', label: fallbackLabel || '低水位/受限', tone: 'warn' };
       case 'critical': return { pill: '告警', label: fallbackLabel || '严重告警', tone: 'danger' };
       default: return { pill: '—', label: fallbackLabel || '读取中', tone: '' };
     }
+  }
+
+  function isActiveClientResetSignal(ri, now) {
+    if (!ri || typeof ri !== 'object') return false;
+    if (Number.isFinite(ri.expiresAt) && ri.expiresAt <= now) return false;
+    if (ri.level === 'L3') return ri.signal === 'sprint' || ri.mode === 'sprint';
+    if (ri.level === 'L2') {
+      const sig = ri.signal ?? ri.mode ?? 'none';
+      return sig !== 'none' && sig !== 'cooldown';
+    }
+    return false;
+  }
+
+  function effectivePolicyHealthMeta(state, now = Date.now()) {
+    if (state?.health === 'attention') {
+      const codexRi = state.platforms?.codex?.resetIntel;
+      const agyRi = state.platforms?.antigravity?.resetIntel;
+      if (!isActiveClientResetSignal(codexRi, now) && !isActiveClientResetSignal(agyRi, now)) {
+        return policyHealthMeta('healthy', '双池正常');
+      }
+    }
+    return policyHealthMeta(state?.health, state?.healthLabel);
+  }
+
+  function formatExpiryClock(ts, now) {
+    if (!Number.isFinite(ts)) return '';
+    const d = new Date(ts);
+    const n = new Date(now);
+    const pad2 = (v) => String(v).padStart(2, '0');
+    const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    if (d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate()) {
+      return hhmm;
+    }
+    return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${hhmm}`;
   }
 
   function policyIntelKindLabel(kind) {
@@ -2168,7 +2203,7 @@
   function receivePolicy(next) {
     if (!next || typeof next !== 'object' || !('platforms' in next || 'health' in next)) return;
     policyState = next;
-    const meta = policyHealthMeta(next.health, next.healthLabel);
+    const meta = effectivePolicyHealthMeta(next, Date.now());
     const pill = $('policy-tab-pill');
     pill.textContent = meta.pill;
     pill.className = `tab-pill${meta.tone ? ` ${meta.tone}` : ''}`;
@@ -2195,7 +2230,8 @@
   }
 
   function renderMonitorIntelStrip(el, intel, now, platform = null) {
-    const hasIntel = intel && typeof intel === 'object' && (
+    const isExpired = Boolean(intel && Number.isFinite(intel.expiresAt) && intel.expiresAt <= now);
+    const hasIntel = intel && typeof intel === 'object' && !isExpired && (
       intel.summary || intel.level || intel.localJumpConfirmed || (intel.signal && intel.signal !== 'none')
     );
     el.hidden = !hasIntel;
@@ -2206,14 +2242,32 @@
     }
     const lvl = intel.level ? String(intel.level).toUpperCase() : '';
     const conf = Number.isFinite(intel.confidence) && intel.confidence > 0 ? ` ${Math.round(intel.confidence)}分` : '';
+    const isUpcomingSprint = lvl === 'L3'
+      && !intel.localJumpConfirmed
+      && (intel.signal === 'sprint' || intel.mode === 'sprint')
+      && Number.isFinite(intel.expiresAt)
+      && intel.expiresAt > now;
     let badgeText = '';
     let badgeTone = '';
+    let summaryText = intel.summary || (intel.localJumpConfirmed ? '本机号池已确认异常回血' : '有重置相关信号');
     if (lvl === 'L0') {
       badgeText = `L0 收口${conf}`;
-      badgeTone = 'danger';
+      badgeTone = 'warn';
+      if (Number.isFinite(intel.expiresAt) && intel.expiresAt > now) {
+        summaryText = `${summaryText}（至 ${formatExpiryClock(intel.expiresAt, now)} 失效）`;
+      }
     } else if (lvl === 'L3') {
-      badgeText = `${intel.localJumpConfirmed ? 'L3 实锤' : 'L3 预告'}${conf}`;
-      badgeTone = intel.signal === 'cooldown' ? 'warn' : 'good';
+      if (intel.localJumpConfirmed) {
+        badgeText = `L3 实锤${conf}`;
+        badgeTone = 'good';
+      } else if (isUpcomingSprint) {
+        badgeText = `L3 即将重置${conf}`;
+        badgeTone = 'good';
+        summaryText = `即将重置 · 剩 ${resetCountdown(intel.expiresAt, now)}，建议放量狂蹬`;
+      } else {
+        badgeText = `L3 预告${conf}`;
+        badgeTone = intel.signal === 'cooldown' ? 'warn' : 'good';
+      }
     } else if (lvl === 'L2') {
       badgeText = `L2 风声${conf}`;
       badgeTone = 'warn';
@@ -2226,11 +2280,13 @@
       badgeText = policyIntelModeLabel(intel.signal) || '情报';
       badgeTone = intel.signal === 'cooldown' ? 'warn' : 'info';
     }
-    const summaryText = intel.summary || (intel.localJumpConfirmed ? '本机号池已确认异常回血' : '有重置相关信号');
-    const tipParts = [summaryText];
+    const rawSummary = intel.summary || summaryText;
+    const tipParts = [rawSummary];
     const byText = policyJudgedByLabel(intel.judgedBy);
     if (byText) tipParts.push(byText);
-    if (Number.isFinite(intel.expiresAt) && intel.expiresAt > now) tipParts.push(`剩 ${resetCountdown(intel.expiresAt, now)}`);
+    if (Number.isFinite(intel.expiresAt) && intel.expiresAt > now) {
+      tipParts.push(lvl === 'L0' ? `至 ${formatExpiryClock(intel.expiresAt, now)} 失效` : `剩 ${resetCountdown(intel.expiresAt, now)}`);
+    }
     const tip = tipParts.join(' · ');
     el.title = tip;
 
@@ -2917,7 +2973,7 @@
     renderPolicySessionsStatus();
     if (!state) return;
 
-    const meta = policyHealthMeta(state.health, state.healthLabel);
+    const meta = effectivePolicyHealthMeta(state, now);
     const healthBadge = $('policy-health-badge');
     healthBadge.textContent = meta.label;
     healthBadge.className = `badge${meta.tone ? ` ${meta.tone}` : ''}`;
@@ -3022,17 +3078,26 @@
         const badges = node('div', null, 'badges');
         const lvl = ev.level || 'L1';
         const conf = Number.isFinite(ev.confidence) ? `${Math.round(ev.confidence)}分` : '';
-        const lvlTone = lvl === 'L3' ? 'good' : lvl === 'L2' ? 'warn' : lvl === 'L0' ? 'danger' : '';
-        const lvlText = lvl === 'L0' ? `L0 收口${conf ? ` ${conf}` : ''}`
-          : lvl === 'L1' ? `L1 静默${conf ? ` ${conf}` : ''}`
-          : `${lvl}${conf ? ` ${conf}` : ''}`;
+        const isExpiredEv = Number.isFinite(ev.expiresAt) && ev.expiresAt <= now;
+        const effectiveLvl = isExpiredEv && (lvl === 'L0' || lvl === 'L2' || lvl === 'L3') ? 'L1' : lvl;
+        const lvlTone = effectiveLvl === 'L3' ? 'good' : (effectiveLvl === 'L2' || effectiveLvl === 'L0') ? 'warn' : '';
+        let lvlText;
+        if (effectiveLvl === 'L0') {
+          lvlText = `L0 收口${conf ? ` ${conf}` : ''}${Number.isFinite(ev.expiresAt) ? ` · 至 ${formatExpiryClock(ev.expiresAt, now)}` : ''}`;
+        } else if (effectiveLvl === 'L3' && ev.source !== 'local_jump' && Number.isFinite(ev.expiresAt) && ev.expiresAt > now) {
+          lvlText = `L3 即将重置${conf ? ` ${conf}` : ''} · 剩 ${resetCountdown(ev.expiresAt, now)}`;
+        } else if (effectiveLvl === 'L1') {
+          lvlText = `L1 静默${isExpiredEv ? ' 50分' : (conf ? ` ${conf}` : '')}`;
+        } else {
+          lvlText = `${effectiveLvl}${conf ? ` ${conf}` : ''}`;
+        }
         badges.append(node('span', lvlText, `badge${lvlTone ? ` ${lvlTone}` : ''}`));
         if (ev.provider) {
           badges.append(node('span', ev.provider === 'antigravity' ? 'AGY' : ev.provider === 'codex' ? 'Codex' : ev.provider, 'badge outline'));
         }
         const kindLabel = policyIntelKindLabel(ev.kind);
         if (kindLabel) badges.append(node('span', kindLabel, 'badge'));
-        const modeLabel = policyIntelModeLabel(ev.mode);
+        const modeLabel = isExpiredEv ? '' : policyIntelModeLabel(ev.mode);
         if (modeLabel) {
           const mTone = ev.mode === 'cooldown' ? 'warn' : ev.mode === 'sprint' ? 'good' : 'info';
           badges.append(node('span', modeLabel, `badge ${mTone}`));
