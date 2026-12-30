@@ -265,7 +265,7 @@ function readCodexLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, 
 
     const rows = db.prepare(`
       SELECT
-        CASE WHEN account_id LIKE 'codex_apikey_%' THEN 'api_key' ELSE 'oauth' END AS kind,
+        CASE WHEN account_id LIKE 'codex\\_apikey\\_%' ESCAPE '\\' OR account_id LIKE 'api-key-%' THEN 'api_key' ELSE 'oauth' END AS kind,
         COALESCE(SUM(CASE WHEN timestamp >= ? THEN total_tokens ELSE 0 END), 0) AS today_total_tokens,
         COALESCE(SUM(CASE WHEN timestamp >= ? THEN cached_tokens ELSE 0 END), 0) AS today_cached_tokens,
         COALESCE(SUM(CASE WHEN timestamp >= ? THEN request_count ELSE 0 END), 0) AS today_request_count,
@@ -380,7 +380,7 @@ function collectScanCacheFiles(cockpitDir, usageDir, start7dMs) {
  * [5]=msg_hash_hi/exact_turns, [6]=msg_hash_lo/est_turns,
  * [7]=input, [8]=output, [9]=thinking, [10]=cache_read, [11]=cache_write.
  */
-function parseScanCachePayload(obj, dedupMap, convId = '') {
+function parseScanCachePayload(obj, dedupMap, convId = '', { start7dMs = -Infinity, at = Infinity } = {}) {
   if (!obj || typeof obj !== 'object') return false;
   const strings = Array.isArray(obj.strings) ? obj.strings : [];
   const container = obj.entry && typeof obj.entry === 'object' ? obj.entry : obj;
@@ -397,6 +397,8 @@ function parseScanCachePayload(obj, dedupMap, convId = '') {
     if (!Array.isArray(row) || row.length < (useT ? 12 : 14)) continue;
     const tsMs = normalizeEpochMs(row[0]);
     if (tsMs === null) continue;
+    // Filter time window BEFORE inserting into dedupMap.
+    if (tsMs < start7dMs || tsMs > at) continue;
     const modelName = resolveScanString(strings, row[3])
       || resolveScanString(strings, row[1])
       || resolveScanString(strings, row[2])
@@ -406,15 +408,16 @@ function parseScanCachePayload(obj, dedupMap, convId = '') {
       + safeNonNeg(row[9])
       + safeNonNeg(row[10])
       + safeNonNeg(row[11]);
-    // Cross-replica stable key: NEVER include filePath so main/cli_cache/orca_cache copies dedupe cleanly.
+    // Cross-replica stable key: no filePath and no volatile row index i.
+    const bucket = classifyScanModel(modelName);
     const key = useT
       ? `t:${row[5]}:${row[6]}`
       : (stableConvId
-          ? `g:${stableConvId}:${tsMs}:${row[5]}:${row[6]}:${i}`
-          : `g:${tsMs}:${row[5]}:${row[6]}:${classifyScanModel(modelName)}`);
+          ? `g:${stableConvId}:${tsMs}:${row[5]}:${row[6]}:${bucket}`
+          : `g:${tsMs}:${row[5]}:${row[6]}:${bucket}`);
     const prev = dedupMap.get(key);
     if (!prev || tokens > prev.tokens) {
-      dedupMap.set(key, { tsMs, bucket: classifyScanModel(modelName), tokens });
+      dedupMap.set(key, { tsMs, bucket, tokens });
     }
     parsedAny = true;
   }
@@ -429,7 +432,7 @@ function decodePayloadText(val) {
   return null;
 }
 
-function readScanCacheSqlite(DatabaseSync, filePath, dedupMap) {
+function readScanCacheSqlite(DatabaseSync, filePath, dedupMap, windowBounds) {
   let db = null;
   let sawAny = false;
   let failed = false;
@@ -450,7 +453,7 @@ function readScanCacheSqlite(DatabaseSync, filePath, dedupMap) {
           try {
             const parsed = JSON.parse(text);
             const convId = rows[i]?.id !== undefined && rows[i]?.id !== null ? String(rows[i].id) : '';
-            if (parseScanCachePayload(parsed, dedupMap, convId)) sawAny = true;
+            if (parseScanCachePayload(parsed, dedupMap, convId, windowBounds)) sawAny = true;
           } catch { failed = true; }
         }
         return { sawAny, failed };
@@ -481,7 +484,7 @@ function readScanCacheSqlite(DatabaseSync, filePath, dedupMap) {
           try {
             const parsed = JSON.parse(trimmed);
             const convId = row?.id !== undefined && row?.id !== null ? String(row.id) : '';
-            if (parseScanCachePayload(parsed, dedupMap, convId)) sawAny = true;
+            if (parseScanCachePayload(parsed, dedupMap, convId, windowBounds)) sawAny = true;
           } catch { failed = true; }
         }
       }
@@ -515,8 +518,9 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at
   const scanFiles = DatabaseSync ? collectScanCacheFiles(cockpitDir, usageDir, start7dMs) : [];
   const dedupMap = new Map();
   let scanParsedAny = false;
+  const windowBounds = { start7dMs, at };
   for (const file of scanFiles) {
-    const res = readScanCacheSqlite(DatabaseSync, file, dedupMap);
+    const res = readScanCacheSqlite(DatabaseSync, file, dedupMap, windowBounds);
     if (res.sawAny) scanParsedAny = true;
     if (res.failed) partial = true;
   }
@@ -585,8 +589,10 @@ export async function readLocalTokenUsage({ cockpitDir = null, now = Date.now } 
 
   const DatabaseSync = await loadSqliteDatabaseSync();
   const at = typeof now === 'function' ? now() : (Number.isFinite(now) ? now : Date.now());
+  const dNow = new Date(at);
   const startTodayMs = localStartOfDayMs(at);
-  const start7dMs = startTodayMs - 6 * DAY_MS;
+  // DST-safe calendar arithmetic: 6 local calendar days before today 00:00.
+  const start7dMs = new Date(dNow.getFullYear(), dNow.getMonth(), dNow.getDate() - 6, 0, 0, 0, 0).getTime();
 
   return {
     codex: readCodexLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at),
@@ -602,12 +608,42 @@ export function createLocalUsageReader({
   workerTimeoutMs = 8_000,
 } = {}) {
   let cachedAt = null;
+  let cachedDayKey = null;
   let cachedResult = null;
   let inFlight = null;
-  let activeWorker = null;
+  let inFlightDayKey = null;
+  let scanSeq = 0;
+  let lastCommittedSeq = 0;
+  const activeWorkers = new Set();
   let disposed = false;
 
-  function markStale(base) {
+  function markStale(base, at = now()) {
+    const currentDayKey = localDateKey(at);
+    // Cross-day rollover: NEVER report yesterday's cached usage as today's data.
+    if (base && cachedDayKey && cachedDayKey !== currentDayKey) {
+      return {
+        codex: {
+          available: false,
+          stale: true,
+          staleReason: 'day_rollover',
+          todayTotalTokens: null,
+          todayOauthTokens: null,
+          todayApiKeyTokens: null,
+          todayCachedTokens: null,
+          todayRequests: null,
+          todayFailures: null,
+        },
+        antigravity: {
+          available: false,
+          stale: true,
+          staleReason: 'day_rollover',
+          todayTotalTokens: null,
+          todayNeonTokens: null,
+          todayHeliumTokens: null,
+          todayOtherTokens: null,
+        },
+      };
+    }
     if (!base) {
       return {
         codex: { available: false, stale: true, partial: true },
@@ -623,7 +659,7 @@ export function createLocalUsageReader({
   function runScanInWorker(dir, at) {
     return new Promise((resolve, reject) => {
       if (disposed) {
-        resolve(markStale(cachedResult));
+        resolve(markStale(cachedResult, at));
         return;
       }
       let settled = false;
@@ -631,8 +667,10 @@ export function createLocalUsageReader({
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        activeWorker = null;
-        void worker?.terminate();
+        if (worker) {
+          activeWorkers.delete(worker);
+          void worker.terminate().catch(() => {});
+        }
         reject(new Error('USAGE_WORKER_TIMEOUT'));
       }, workerTimeoutMs);
       if (typeof timer.unref === 'function') timer.unref();
@@ -641,8 +679,10 @@ export function createLocalUsageReader({
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (activeWorker === worker) activeWorker = null;
-        if (worker) void worker.terminate().catch(() => {});
+        if (worker) {
+          activeWorkers.delete(worker);
+          void worker.terminate().catch(() => {});
+        }
         if (err) reject(err);
         else resolve(val);
       };
@@ -651,14 +691,18 @@ export function createLocalUsageReader({
         worker = new Worker(USAGE_WORKER_URL, {
           workerData: { cockpitDir: dir, at },
         });
-        activeWorker = worker;
+        activeWorkers.add(worker);
         worker.unref?.();
         worker.once('message', (msg) => {
           if (msg?.ok && msg.result) done(null, msg.result);
           else done(new Error(msg?.error || 'USAGE_WORKER_ERROR'));
         });
-        worker.once('error', (err) => done(err));
+        worker.once('error', (err) => {
+          activeWorkers.delete(worker);
+          done(err);
+        });
         worker.once('exit', (code) => {
+          activeWorkers.delete(worker);
           if (!settled) done(new Error(`USAGE_WORKER_EXIT_${code}`));
         });
       } catch (err) {
@@ -668,12 +712,14 @@ export function createLocalUsageReader({
   }
 
   async function read({ force = false } = {}) {
-    if (disposed) return markStale(cachedResult);
     const at = now();
-    if (!force && cachedResult && cachedAt !== null && (at - cachedAt) < cacheTtlMs) {
+    if (disposed) return markStale(cachedResult, at);
+    const currentDayKey = localDateKey(at);
+    const cacheValidSameDay = cachedResult && cachedAt !== null && cachedDayKey === currentDayKey;
+    if (!force && cacheValidSameDay && (at - cachedAt) < cacheTtlMs) {
       return cachedResult;
     }
-    if (inFlight && !force) return inFlight;
+    if (inFlight && !force && inFlightDayKey === currentDayKey) return inFlight;
 
     const empty = { codex: { available: false }, antigravity: { available: false } };
     if (!cockpitDir || typeof cockpitDir !== 'string') return empty;
@@ -683,29 +729,42 @@ export function createLocalUsageReader({
       return empty;
     }
 
+    const mySeq = ++scanSeq;
     const runner = useWorkerThread
       ? runScanInWorker(cockpitDir, at)
       : readLocalTokenUsage({ cockpitDir, now: () => at });
 
     const task = runner
       .then((res) => {
-        cachedAt = at;
-        cachedResult = res;
-        return res;
+        if (disposed) return markStale(cachedResult, at);
+        if (mySeq > lastCommittedSeq) {
+          lastCommittedSeq = mySeq;
+          cachedAt = at;
+          cachedDayKey = currentDayKey;
+          cachedResult = res;
+          return res;
+        }
+        return cachedResult ?? res;
       })
-      .catch(() => markStale(cachedResult))
+      .catch(() => (mySeq >= lastCommittedSeq ? markStale(cachedResult, at) : (cachedResult ?? markStale(null, at))))
       .finally(() => {
-        if (inFlight === task) inFlight = null;
+        if (inFlight === task) {
+          inFlight = null;
+          inFlightDayKey = null;
+        }
       });
     inFlight = task;
+    inFlightDayKey = currentDayKey;
     return task;
   }
 
   function dispose() {
     disposed = true;
-    const worker = activeWorker;
-    activeWorker = null;
-    if (worker) void worker.terminate().catch(() => {});
+    const pending = [...activeWorkers];
+    activeWorkers.clear();
+    for (const worker of pending) {
+      void worker.terminate().catch(() => {});
+    }
   }
 
   return { read, dispose };

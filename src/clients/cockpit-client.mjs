@@ -344,15 +344,22 @@ export function createCockpitCodexSource({ discover = discoverCockpit, request =
     if (allowActiveRefresh && refresh && (force || now() >= refreshBlockedUntil)) {
       const at = now();
       const { accounts: ranked } = rankAccounts({ accounts, activeAccountId }, at, { extractWindows: extractCodexWindows });
+      const metaById = new Map(accounts.map((a) => [a.id, a]));
+      // Treat weekly-valid no-5h Codex Pro accounts as healthy so they don't starve Plus reserves in refresh rotation.
+      const isRefreshHealthy = (row) => {
+        if (row.valid) return true;
+        const planType = metaById.get(row.id)?.planType;
+        return !resolveCodexPlanSpec(planType).hasFiveHourLimit && Boolean(row.weekly?.valid);
+      };
       const failureBlocked = (id) => !force && lastAttempts.has(id) && at - lastAttempts.get(id) < RETRY_MS;
       const isDue = (row) => !failureBlocked(row.id) &&
         (row.active
-          ? force || !row.valid || at - row.updatedAt >= ACTIVE_REFRESH_MS
-          : !row.valid || at - row.updatedAt >= RESERVE_REFRESH_MS);
+          ? force || !isRefreshHealthy(row) || at - row.updatedAt >= ACTIVE_REFRESH_MS
+          : !isRefreshHealthy(row) || at - row.updatedAt >= RESERVE_REFRESH_MS);
       const activeDue = ranked.find((row) => row.active && isDue(row));
       const reserveDue = ranked
         .filter((row) => !row.active && isDue(row))
-        .sort((a, b) => Number(a.valid) - Number(b.valid) || (a.updatedAt ?? 0) - (b.updatedAt ?? 0))[0];
+        .sort((a, b) => Number(isRefreshHealthy(a)) - Number(isRefreshHealthy(b)) || (a.updatedAt ?? 0) - (b.updatedAt ?? 0))[0];
       const targets = [activeDue, reserveDue].filter(Boolean);
       if (targets.length) {
         refreshBlockedUntil = at + REFRESH_INTERVAL;

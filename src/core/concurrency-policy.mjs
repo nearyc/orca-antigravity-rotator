@@ -373,8 +373,19 @@ function compactIntelEntry(entry) {
     sourceUrl: sanitizeSafeUrl(entry.sourceUrl ?? entry.url ?? null),
     expiresAt: Number.isFinite(entry.expiresAt) ? entry.expiresAt : null,
     judgedBy: entry.judgedBy ?? null,
-    localJumpConfirmed: Boolean(entry.localJumpConfirmed || entry.judgedBy === 'local_jump' || entry.source === 'local_jump'),
+    localJumpConfirmed: Boolean(entry.source === 'local_jump' && entry.judgedBy === 'local_jump'),
   };
+}
+
+function computeAccountEffectivePct(platform, acc) {
+  const fhValid = acc.fiveHour && acc.fiveHour.valid !== false && Number.isFinite(acc.fiveHour.remaining);
+  const wkValid = acc.weekly && acc.weekly.valid !== false && Number.isFinite(acc.weekly.remaining);
+  const hasFiveHour = platform === 'codex' ? resolveCodexPlanSpec(acc.planType).hasFiveHourLimit : true;
+  const fhPct = fhValid ? Math.max(0, Math.min(100, acc.fiveHour.remaining)) : null;
+  const wkPct = wkValid ? Math.max(0, Math.min(100, acc.weekly.remaining)) : null;
+  if (!hasFiveHour) return wkPct;
+  if (fhPct !== null && wkPct !== null) return Math.min(fhPct, wkPct);
+  return fhPct ?? wkPct;
 }
 
 function computeNextRecoveryAt(platform, schedulableAccounts, at) {
@@ -383,15 +394,23 @@ function computeNextRecoveryAt(platform, schedulableAccounts, at) {
     const fhValid = acc.fiveHour && acc.fiveHour.valid !== false && Number.isFinite(acc.fiveHour.remaining);
     const wkValid = acc.weekly && acc.weekly.valid !== false && Number.isFinite(acc.weekly.remaining);
     const hasFiveHour = platform === 'codex' ? resolveCodexPlanSpec(acc.planType).hasFiveHourLimit : true;
+    const wkReset = Number(acc.weekly?.resetsAt);
+    const fhReset = Number(acc.fiveHour?.resetsAt);
+    const wkFuture = Number.isFinite(wkReset) && wkReset > at ? wkReset : null;
+    const fhFuture = Number.isFinite(fhReset) && fhReset > at ? fhReset : null;
+    const wkBlocked = wkValid && acc.weekly.remaining <= 0;
+    const fhBlocked = hasFiveHour && fhValid && acc.fiveHour.remaining <= 0;
+    const fhLow = hasFiveHour && fhValid && acc.fiveHour.remaining < 10;
 
     let blockingReset = null;
-    if (wkValid && acc.weekly.remaining <= 0) {
-      // Blocked by weekly limit: wait for weekly reset, NOT 5h reset.
-      const wkReset = Number(acc.weekly.resetsAt);
-      if (Number.isFinite(wkReset) && wkReset > at) blockingReset = wkReset;
-    } else if (hasFiveHour && fhValid && acc.fiveHour.remaining < 10) {
-      const fhReset = Number(acc.fiveHour.resetsAt);
-      if (Number.isFinite(fhReset) && fhReset > at) blockingReset = fhReset;
+    if (wkBlocked && fhBlocked) {
+      // Both windows depleted on the SAME account: usable only after the LATER reset unlocks!
+      if (wkFuture !== null && fhFuture !== null) blockingReset = Math.max(wkFuture, fhFuture);
+      else blockingReset = wkFuture ?? fhFuture;
+    } else if (wkBlocked) {
+      blockingReset = wkFuture;
+    } else if (fhBlocked || fhLow) {
+      blockingReset = fhFuture;
     }
 
     if (blockingReset !== null && (earliest === null || blockingReset < earliest)) {
@@ -407,23 +426,33 @@ export function summarizePlatformPool(platform, state, at = Date.now(), staleMs 
     managedMode,
     eligibleCount,
     quarantinedCount,
-    usableCount,
-    usableAccounts,
+    usableAccounts: rawUsableAccounts,
     schedulableAccounts,
   } = selectMonitorEligibleAccounts(platform, state);
 
+  // Enforce per-account effective constraint: account is usable only if effectiveRemainingPct > 0.
+  const usableAccounts = [];
+  const effectiveValues = [];
   const fiveHourValues = [];
   const weeklyValues = [];
-  for (const acc of usableAccounts) {
+  for (const acc of rawUsableAccounts) {
+    const eff = computeAccountEffectivePct(platform, acc);
+    if (eff !== null && eff <= 0) continue;
+    usableAccounts.push(acc);
+    if (eff !== null) effectiveValues.push(eff);
     const fhValid = acc.fiveHour && acc.fiveHour.valid !== false && Number.isFinite(acc.fiveHour.remaining);
     const wkValid = acc.weekly && acc.weekly.valid !== false && Number.isFinite(acc.weekly.remaining);
     if (fhValid) fiveHourValues.push(acc.fiveHour.remaining);
     if (wkValid) weeklyValues.push(acc.weekly.remaining);
   }
+  const usableCount = usableAccounts.length;
 
   const avg = (arr) => (arr.length ? Math.round(arr.reduce((s, v) => s + v, 0) / arr.length) : null);
   const avgFiveHour = avg(fiveHourValues);
   const avgWeekly = avg(weeklyValues);
+  const avgEffectiveRemaining = avg(effectiveValues);
+  const maxEffectiveRemaining = effectiveValues.length ? Math.max(...effectiveValues) : null;
+  const hasHealthyUsableAccount = effectiveValues.some((v) => v >= 10);
   const nextRecoveryAt = computeNextRecoveryAt(platform, schedulableAccounts, at);
 
   const snapshotAt = resolveSnapshotAt(state);
@@ -451,6 +480,9 @@ export function summarizePlatformPool(platform, state, at = Date.now(), staleMs 
     quarantinedCount,
     avgFiveHour,
     avgWeekly,
+    avgEffectiveRemaining,
+    maxEffectiveRemaining,
+    hasHealthyUsableAccount,
     nextRecoveryAt,
     stale,
     snapshotAt,
@@ -501,20 +533,31 @@ function buildHighlights(codex, agy) {
   return lines;
 }
 
+function isPoolExhausted(pool) {
+  if (pool.usableCount === 0) return true;
+  if (pool.hasHealthyUsableAccount === true) return false;
+  if (pool.avgEffectiveRemaining !== null && pool.avgEffectiveRemaining !== undefined) {
+    return pool.avgEffectiveRemaining < 10;
+  }
+  return pool.avgFiveHour !== null && pool.avgFiveHour < 10;
+}
+
 function resolveHealth(codex, agy) {
-  const codexExhausted = codex.usableCount === 0 || (codex.avgFiveHour !== null && codex.avgFiveHour < 10);
-  const agyExhausted = agy.usableCount === 0 || (agy.avgFiveHour !== null && agy.avgFiveHour < 10);
+  const codexExhausted = isPoolExhausted(codex);
+  const agyExhausted = isPoolExhausted(agy);
   const q1Blocked = Boolean(codex.q1?.gptBlocked);
 
   if ((codex.usableCount === 0 && agy.usableCount === 0) || (q1Blocked && codexExhausted) || (codexExhausted && agyExhausted)) {
     return 'critical';
   }
+  const codexEff = codex.avgEffectiveRemaining ?? codex.avgFiveHour;
+  const agyEff = agy.avgEffectiveRemaining ?? agy.avgFiveHour;
   if (
     q1Blocked ||
     codexExhausted ||
     agyExhausted ||
-    (codex.avgFiveHour !== null && codex.avgFiveHour < 20) ||
-    (agy.avgFiveHour !== null && agy.avgFiveHour < 20) ||
+    (codexEff !== null && codexEff < 20) ||
+    (agyEff !== null && agyEff < 20) ||
     (codex.avgWeekly !== null && codex.avgWeekly < 20) ||
     (agy.avgWeekly !== null && agy.avgWeekly < 20)
   ) {
@@ -588,11 +631,11 @@ export function evaluatePoolMonitor({
 }
 
 function nextExhaustedHysteresis(wasExhausted, pool) {
-  const enteredExhausted = pool.usableCount === 0 || (pool.avgFiveHour !== null && pool.avgFiveHour < 10);
-  const reachedRecovery = pool.usableCount > 0 && (
-    (pool.avgFiveHour !== null && pool.avgFiveHour >= 25) ||
-    (pool.avgFiveHour === null && pool.avgWeekly !== null && pool.avgWeekly >= 25)
-  );
+  const enteredExhausted = isPoolExhausted(pool);
+  const recoveryMetric = pool.avgEffectiveRemaining !== null && pool.avgEffectiveRemaining !== undefined
+    ? pool.avgEffectiveRemaining
+    : (pool.avgFiveHour !== null ? pool.avgFiveHour : pool.avgWeekly);
+  const reachedRecovery = pool.usableCount > 0 && recoveryMetric !== null && recoveryMetric >= 25;
   if (wasExhausted) {
     // Strict hysteresis deadband: MUST stay exhausted throughout 10..24% until >= 25%!
     return !reachedRecovery;
@@ -694,7 +737,10 @@ export function writePolicySnapshotAtomic(snapshotPath, payload) {
   return true;
 }
 
-function buildDiskFingerprint(result, recommendation, recommendationVersion) {
+function buildDiskFingerprint(result, recommendation, recommendationVersion, recommendationHistory = []) {
+  const latestRec = Array.isArray(recommendationHistory) && recommendationHistory.length > 0
+    ? recommendationHistory[0]
+    : null;
   return JSON.stringify({
     health: result.health,
     stale: result.stale,
@@ -702,12 +748,14 @@ function buildDiskFingerprint(result, recommendation, recommendationVersion) {
     highlights: result.highlights,
     codexUsable: result.platforms.codex.usableCount,
     codex5h: result.platforms.codex.avgFiveHour,
+    codexEff: result.platforms.codex.avgEffectiveRemaining,
     codexRemW: result.platforms.codex.capacity?.remainingWeeklyTokens,
     codexNextRec: result.platforms.codex.nextRecoveryAt,
     codexUsageToday: result.platforms.codex.usage?.todayTotalTokens,
     codexUsageWeek: result.platforms.codex.usage?.weekTotalTokens,
     agyUsable: result.platforms.antigravity.usableCount,
     agy5h: result.platforms.antigravity.avgFiveHour,
+    agyEff: result.platforms.antigravity.avgEffectiveRemaining,
     agyRemNeon: result.platforms.antigravity.capacity?.remainingWeeklyNeonTokens,
     agyNextRec: result.platforms.antigravity.nextRecoveryAt,
     agyUsageToday: result.platforms.antigravity.usage?.todayTotalTokens,
@@ -717,6 +765,9 @@ function buildDiskFingerprint(result, recommendation, recommendationVersion) {
     agyIntel: result.platforms.antigravity.resetIntel,
     recommendationVersion,
     recommendation,
+    latestRecHistoryId: latestRec?.id ?? null,
+    latestRecPushStatus: latestRec?.pushStatus ?? null,
+    latestRecPushError: latestRec?.pushError ?? null,
   });
 }
 
@@ -772,6 +823,8 @@ export function createPoolMonitor({
   let lastDiskFingerprint = null;
   let nextCheckAt = null;
   let recSeq = 0;
+  let evalSeq = 0;
+  let lastCommittedEvalSeq = 0;
   let disposed = false;
   let recWriteQueue = Promise.resolve();
   let lastEval = evaluatePoolMonitor({
@@ -833,17 +886,15 @@ export function createPoolMonitor({
       .catch(() => {});
   }
 
-  function persistConfig() {
-    return Promise.resolve()
-      .then(() => storage?.set?.(POLICY_CONFIG_STORAGE_KEY, config))
-      .catch(() => {});
+  async function persistConfigStrict(nextConfig) {
+    await storage?.set?.(POLICY_CONFIG_STORAGE_KEY, nextConfig);
   }
 
-  async function persistRecommendationStrict() {
+  async function persistRecommendationPayloadStrict(nextVersion, nextRec, nextHistory) {
     await storage?.set?.(POLICY_RECOMMENDATION_STORAGE_KEY, {
-      recommendationVersion,
-      recommendation: cloneRecommendation(recommendation, recommendationVersion),
-      recommendationHistory: recommendationHistory.slice(0, RECOMMENDATION_HISTORY_LIMIT).map(cloneHistoryEntry),
+      recommendationVersion: nextVersion,
+      recommendation: cloneRecommendation(nextRec, nextVersion),
+      recommendationHistory: nextHistory.slice(0, RECOMMENDATION_HISTORY_LIMIT).map(cloneHistoryEntry),
     });
   }
 
@@ -925,7 +976,7 @@ export function createPoolMonitor({
 
   function maybePersistSnapshot(result) {
     if (!snapshotPath) return;
-    const fp = buildDiskFingerprint(result, recommendation, recommendationVersion);
+    const fp = buildDiskFingerprint(result, recommendation, recommendationVersion, recommendationHistory);
     if (fp === lastDiskFingerprint) return;
     try {
       writePolicySnapshotAtomic(snapshotPath, toCompactMonitor(result, recommendation, recommendationVersion, recommendationHistory));
@@ -938,6 +989,7 @@ export function createPoolMonitor({
   async function evaluate({ allowDispatch = true, forceUsage = false } = {}) {
     await ready;
     if (disposed) return lastEval;
+    const myEvalSeq = ++evalSeq;
     const at = now();
     const shouldScanUsage = Boolean(usageReader?.read && (config.enabled || forceUsage));
     const [codexState, antigravityState, usageSnap] = await Promise.all([
@@ -945,7 +997,7 @@ export function createPoolMonitor({
       antigravity?.read ? antigravity.read().catch(() => null) : null,
       shouldScanUsage ? usageReader.read({ force: forceUsage }).catch(() => null) : null,
     ]);
-    if (disposed) return lastEval;
+    if (disposed || myEvalSeq < lastCommittedEvalSeq) return lastEval;
 
     if (intel && config.enabled) {
       if (Array.isArray(codexState?.accounts)) {
@@ -970,6 +1022,8 @@ export function createPoolMonitor({
       config,
       now: at,
     });
+    if (disposed || myEvalSeq < lastCommittedEvalSeq) return lastEval;
+    lastCommittedEvalSeq = myEvalSeq;
     lastEval = nextEval;
     maybePersistSnapshot(nextEval);
 
@@ -1043,7 +1097,7 @@ export function createPoolMonitor({
         ? intel.getRecentBaselineEvents(3)
         : [];
       const pendingAux = intel.getUnreviewedAuxEvents(at);
-      if (pendingAux.length > 0 && config.auxAutoWake) {
+      if (pendingAux.length > 0 && config.auxAutoWake && cleanText(config.auxBotName) && cleanText(config.auxChatId)) {
         const wakeRes = await dispatcher.wakeAuxSession({
           events: pendingAux,
           baselineEvents,
@@ -1105,9 +1159,15 @@ export function createPoolMonitor({
     };
   }
 
+  function isEvalStale(at = now()) {
+    if (lastEval.updatedAt === null || lastEval.stale) return true;
+    const staleMs = Math.max(1, Number(config.staleMinutes) || 10) * MINUTE_MS;
+    return (at - lastEval.updatedAt) > staleMs;
+  }
+
   async function read() {
     await ready;
-    if (lastEval.updatedAt === null || lastEval.stale) {
+    if (isEvalStale()) {
       await evaluate({ allowDispatch: false });
     }
     return snapshot();
@@ -1115,7 +1175,7 @@ export function createPoolMonitor({
 
   async function getCompactMonitor(platform = null) {
     await ready;
-    if (lastEval.updatedAt === null || lastEval.stale) {
+    if (isEvalStale()) {
       await evaluate({ allowDispatch: false });
     }
     return toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory, platform);
@@ -1159,11 +1219,17 @@ export function createPoolMonitor({
       const label = labels[i];
       if (outcome.status === 'rejected') {
         errors.push(`${label}: ${cleanRedactedText(outcome.reason?.message || 'REFRESH_FAILED', 120)}`);
-      } else if (outcome.value && typeof outcome.value === 'object' && outcome.value.success === false) {
-        if (Array.isArray(outcome.value.errors) && outcome.value.errors.length) {
+      } else if (outcome.value && typeof outcome.value === 'object') {
+        if (outcome.value.success === false) {
+          if (Array.isArray(outcome.value.errors) && outcome.value.errors.length) {
+            for (const e of outcome.value.errors) errors.push(`${label}: ${cleanRedactedText(e, 120)}`);
+          } else {
+            errors.push(`${label}: ${cleanRedactedText(outcome.value.error || outcome.value.reason || '刷新失败', 120)}`);
+          }
+        } else if (typeof outcome.value.error === 'string' && outcome.value.error.trim()) {
+          errors.push(`${label}: ${cleanRedactedText(outcome.value.error, 120)}`);
+        } else if (Array.isArray(outcome.value.errors) && outcome.value.errors.length > 0 && label === 'intel') {
           for (const e of outcome.value.errors) errors.push(`${label}: ${cleanRedactedText(e, 120)}`);
-        } else {
-          errors.push(`${label}: ${cleanRedactedText(outcome.value.error || outcome.value.reason || '刷新失败', 120)}`);
         }
       } else if (outcome.value === false) {
         errors.push(`${label}: 刷新失败`);
@@ -1172,7 +1238,7 @@ export function createPoolMonitor({
     if (!disposed) {
       await evaluate({ allowDispatch: true, forceUsage: true });
     }
-    const partialFailure = errors.length > 0 && errors.length < tasks.length;
+    const partialFailure = errors.length > 0;
     return {
       success: errors.length === 0,
       partialFailure,
@@ -1183,11 +1249,23 @@ export function createPoolMonitor({
 
   async function setConfig(patch) {
     await ready;
-    if (!patch || typeof patch !== 'object') {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
       return { success: false, reason: '无效的配置参数', snapshot: snapshot() };
     }
-    config = sanitizePolicyConfig(patch, config);
-    await persistConfig();
+    const nextConfig = sanitizePolicyConfig(patch, config);
+    try {
+      await persistConfigStrict(nextConfig);
+    } catch {
+      appendLog('error', '保存监控配置失败，内存配置保持不变');
+      return {
+        success: false,
+        code: 'storage_error',
+        error: '保存配置失败',
+        reason: '保存配置失败',
+        snapshot: snapshot(),
+      };
+    }
+    config = nextConfig;
     appendLog('config', '已更新监控台与配额校准配置');
     await evaluate({ allowDispatch: false });
     return { success: true, snapshot: snapshot() };
@@ -1309,18 +1387,13 @@ export function createPoolMonitor({
       pushError: null,
     });
 
-    recommendation = nextRecommendation;
-    recommendationVersion = nextVersion;
-    recommendationHistory = [pendingEntry, ...prevHistory].slice(0, RECOMMENDATION_HISTORY_LIMIT);
+    const nextHistory = [pendingEntry, ...prevHistory].slice(0, RECOMMENDATION_HISTORY_LIMIT);
 
-    // Persist FIRST before notifying main session; on storage error roll back and NEVER push.
+    // Persist local copies FIRST without mutating module state; uncommitted versions are NEVER visible!
     try {
-      await persistRecommendationStrict();
+      await persistRecommendationPayloadStrict(nextVersion, nextRecommendation, nextHistory);
     } catch {
-      recommendation = prevRecommendation;
-      recommendationVersion = prevVersion;
-      recommendationHistory = prevHistory;
-      appendLog('error', '保存并发推荐失败，已回滚且未通知主会话');
+      appendLog('error', '保存并发推荐失败，未修改内存且未通知主会话');
       return {
         success: false,
         code: 'storage_error',
@@ -1332,6 +1405,12 @@ export function createPoolMonitor({
         snapshot: snapshot(),
       };
     }
+
+    // Commit atomically only after persistence succeeded.
+    recommendation = nextRecommendation;
+    recommendationVersion = nextVersion;
+    recommendationHistory = nextHistory;
+    maybePersistSnapshot(lastEval);
 
     let pushedToMain = false;
     let pushError = null;
@@ -1358,13 +1437,14 @@ export function createPoolMonitor({
         }
       }
 
-      recommendationHistory = recommendationHistory.map((item) => (
+      const updatedHistory = recommendationHistory.map((item) => (
         item.id === entryId
           ? { ...item, pushStatus, pushedToMain, pushError }
           : item
       ));
+      recommendationHistory = updatedHistory;
       try {
-        await persistRecommendationStrict();
+        await persistRecommendationPayloadStrict(recommendationVersion, recommendation, updatedHistory);
       } catch (err) {
         appendLog('error', `回写推荐推送回执失败：${cleanRedactedText(err?.message || 'IO_ERR', 120)}`);
       }
@@ -1425,7 +1505,14 @@ export function createPoolMonitor({
       return { success: false, reason: '情报模块未启用', snapshot: snapshot() };
     }
     const res = await intel.clearAuxReport(platform);
-    if (!res?.success) return { success: false, reason: res?.reason || '清除失败', snapshot: snapshot() };
+    if (!res?.success) {
+      return {
+        success: false,
+        ...(res?.code ? { code: res.code } : {}),
+        reason: res?.reason || '清除失败',
+        snapshot: snapshot(),
+      };
+    }
     if (!disposed) await evaluate({ allowDispatch: false });
     return {
       success: true,
@@ -1462,7 +1549,16 @@ export function createPoolMonitor({
     }
     return {
       success: Boolean(res.sent),
-      ...(res.sent ? { message: `已派发辅会话研判（${res.subject}）` } : { error: cleanRedactedText(res.error || (res.skipped === 'no_aux_bot' ? '未配置辅会话 Bot' : '未发送'), 160) }),
+      ...(res.sent
+        ? { message: `已派发辅会话研判（${res.subject}）` }
+        : {
+            error: cleanRedactedText(
+              res.error || (res.skipped === 'no_aux_chat'
+                ? '未绑定辅会话目标会话，已停发'
+                : (res.skipped === 'no_aux_bot' ? '未配置辅会话 Bot' : '未发送')),
+              160,
+            ),
+          }),
       snapshot: snapshot(),
     };
   }

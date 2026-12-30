@@ -498,7 +498,7 @@ export function createWorker(orca, {
     orca.panels.handle('policy.setConfig', async (input) => {
       if (!policyEngine) return { success: false, reason: '监控引擎未启用', snapshot: disabledPolicySnapshot() };
       const res = await policyEngine.setConfig(input);
-      rescheduleIntelTimer();
+      if (res?.success) rescheduleIntelTimer();
       return res;
     }),
     orca.panels.handle('policy.setRecommendation', (input) => {
@@ -537,9 +537,13 @@ export function createWorker(orca, {
     orca.panels.handle('policy.wakeAuxNow', () => (
       policyEngine ? policyEngine.wakeAuxNow() : { success: false, error: '监控引擎未启用', snapshot: disabledPolicySnapshot() }
     )),
-    orca.panels.handle('policy.clearAuxIntel', (input) => (
-      policyEngine ? policyEngine.clearAuxIntel(input?.platform ?? input?.provider ?? 'all') : { success: false, reason: '监控引擎未启用', snapshot: disabledPolicySnapshot() }
-    )),
+    orca.panels.handle('policy.clearAuxIntel', (input) => {
+      if (!policyEngine) return { success: false, reason: '监控引擎未启用', snapshot: disabledPolicySnapshot() };
+      const target = input && typeof input === 'object' && !Array.isArray(input)
+        ? (Object.hasOwn(input, 'platform') ? input.platform : (Object.hasOwn(input, 'provider') ? input.provider : 'all'))
+        : input;
+      return policyEngine.clearAuxIntel(target);
+    }),
     orca.panels.handle('policy.testMainPush', () => (
       policyEngine ? policyEngine.testMainPush() : { success: false, error: '监控引擎未启用', snapshot: disabledPolicySnapshot() }
     )),

@@ -7,7 +7,11 @@ const SK_TOKEN_RE = /\bsk-(?:proj-)?[A-Za-z0-9._-]{8,}/g;
 const GOOGLE_KEY_RE = /\bAIza[0-9A-Za-z_-]{16,}/g;
 const GITHUB_TOKEN_RE = /\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{16,})/g;
 const SLACK_TOKEN_RE = /\bxox[baprs]-[A-Za-z0-9-]{8,}/g;
-const KV_SECRET_RE = /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|token|secret|password|passwd|authorization)\b(\s*[:=]\s*)(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s,;'"<>\]})]+)/gi;
+const SENSITIVE_KEY_NAME_RE = /^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|session[_-]?token|auth[_-]?token|cookie|token|secret|password|passwd|authorization)$/i;
+const KV_SECRET_RE = /(?<![A-Za-z0-9_])("?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|session[_-]?token|auth[_-]?token|cookie|token|secret|password|passwd|authorization)"?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;<>\]})]+)/gi;
+const SENSITIVE_PATH_RE = /\/(?:token|tokens|secret|secrets|apikey|api[_-]?key|auth|oauth|credentials?|password|passwd|session|cookie)(?:\/|$)/i;
+const LONG_TOKEN_SEG_RE = /(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9._~-]{24,}/;
+const STATUS_ID_PATH_RE = /\/status\/\d+(?:\/|$)/;
 
 export function sanitizeSafeUrl(value) {
   if (typeof value !== 'string') return null;
@@ -20,7 +24,25 @@ export function sanitizeSafeUrl(value) {
     parsed.password = '';
     parsed.search = '';
     parsed.hash = '';
-    return `${parsed.origin}${parsed.pathname}`;
+    const pathname = parsed.pathname || '/';
+    if (SENSITIVE_PATH_RE.test(pathname)) return null;
+    const segments = pathname.split('/').filter(Boolean);
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i];
+      if (SK_TOKEN_RE.test(seg) || GOOGLE_KEY_RE.test(seg) || GITHUB_TOKEN_RE.test(seg) || SLACK_TOKEN_RE.test(seg)) {
+        SK_TOKEN_RE.lastIndex = 0;
+        GOOGLE_KEY_RE.lastIndex = 0;
+        GITHUB_TOKEN_RE.lastIndex = 0;
+        SLACK_TOKEN_RE.lastIndex = 0;
+        return null;
+      }
+      SK_TOKEN_RE.lastIndex = 0;
+      GOOGLE_KEY_RE.lastIndex = 0;
+      GITHUB_TOKEN_RE.lastIndex = 0;
+      SLACK_TOKEN_RE.lastIndex = 0;
+      if (LONG_TOKEN_SEG_RE.test(seg) && !STATUS_ID_PATH_RE.test(pathname)) return null;
+    }
+    return `${parsed.origin}${pathname}`;
   } catch {
     return null;
   }
@@ -31,7 +53,7 @@ export function redactSensitiveText(value) {
   let text = String(value).replace(CTRL_MULTILINE_RE, '');
   if (!text) return '';
 
-  // Strip query strings and fragments (and embedded credentials) from inline URLs.
+  // Strip query strings, fragments, credentials, and reject sensitive paths in inline URLs.
   text = text.replace(URL_IN_TEXT_RE, (rawUrl) => {
     const stripped = rawUrl.replace(/[.,;:!?)]+$/, '');
     const suffix = rawUrl.slice(stripped.length);
@@ -45,9 +67,25 @@ export function redactSensitiveText(value) {
     .replace(GITHUB_TOKEN_RE, '[REDACTED]')
     .replace(SLACK_TOKEN_RE, '[REDACTED]')
     .replace(BEARER_RE, '$1 [REDACTED]')
-    .replace(KV_SECRET_RE, '$1$2[REDACTED]');
+    .replace(KV_SECRET_RE, (_, prefix, rawVal) => {
+      if (rawVal.startsWith('"') && rawVal.endsWith('"')) return `${prefix}"[REDACTED]"`;
+      if (rawVal.startsWith("'") && rawVal.endsWith("'")) return `${prefix}'[REDACTED]'`;
+      return `${prefix}[REDACTED]`;
+    });
 
   return text;
+}
+
+export function redactValue(value, depth = 0) {
+  if (depth > 8) return '[TRUNCATED]';
+  if (typeof value === 'string') return redactSensitiveText(value);
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((item) => redactValue(item, depth + 1));
+  const out = {};
+  for (const [key, val] of Object.entries(value)) {
+    out[key] = SENSITIVE_KEY_NAME_RE.test(key) ? '[REDACTED]' : redactValue(val, depth + 1);
+  }
+  return out;
 }
 
 export function cleanRedactedText(value, maxLen = null) {
@@ -72,16 +110,16 @@ function extractRawErrorMessage(errObj) {
   return '';
 }
 
-export function mapOrcaCliError(errObj, fallback = 'Orca 命令执行失败') {
-  const code = typeof errObj === 'object' && errObj ? String(errObj.code ?? errObj.error?.code ?? '') : '';
+export function mapOrcaCliError(errObj, fallback = 'ORCA_CLI_ERROR') {
+  const rawCode = typeof errObj === 'object' && errObj ? (errObj.code ?? errObj.error?.code) : undefined;
+  const code = rawCode !== undefined ? String(rawCode) : '';
   const raw = extractRawErrorMessage(errObj);
-  const redacted = cleanRedactedText(raw, 160);
-  const lower = `${code} ${redacted}`.toLowerCase();
+  const lower = `${code} ${raw}`.toLowerCase();
 
   if (errObj?.killed || code === 'ETIMEDOUT' || lower.includes('timed out') || lower.includes('timeout')) {
     return 'Orca 命令超时';
   }
-  if (code === 'ENOENT' || lower.includes('not found') && lower.includes('orca')) {
+  if (code === 'ENOENT' || (lower.includes('not found') && lower.includes('orca'))) {
     return '找不到 Orca 命令行程序';
   }
   if (code === 'EACCES' || code === 'EPERM' || lower.includes('access denied') || lower.includes('permission denied')) {
@@ -99,7 +137,9 @@ export function mapOrcaCliError(errObj, fallback = 'Orca 命令执行失败') {
   if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || lower.includes('maxbuffer')) {
     return 'Orca 返回数据过大';
   }
-  if (!redacted) return fallback;
-  const firstLine = redacted.replace(/^error:\s*/i, '').trim();
-  return firstLine || fallback;
+  // Never echo arbitrary raw unknown CLI stderr/stdout/messages.
+  if (typeof rawCode === 'number' && Number.isInteger(rawCode)) {
+    return `ORCA_CLI_ERROR (exit ${rawCode})`;
+  }
+  return fallback && /^ORCA_/.test(fallback) ? fallback : 'ORCA_CLI_ERROR';
 }

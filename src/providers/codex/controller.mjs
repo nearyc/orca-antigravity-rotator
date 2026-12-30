@@ -166,6 +166,7 @@ export function createCodexController(orca, {
     excludedKeys: [],
   };
   let resetLedger = {};
+  let lastCreditRedeemedByAccount = {};
   let iqLogs = [];
   let lowCapacityNotifiedAt = 0;
   let raw = null;
@@ -399,6 +400,19 @@ export function createCodexController(orca, {
     };
     if (savedLedger && typeof savedLedger === 'object' && !Array.isArray(savedLedger)) {
       resetLedger = { ...savedLedger };
+      for (const entry of Object.values(resetLedger)) {
+        if (
+          entry &&
+          typeof entry === 'object' &&
+          entry.accountId &&
+          entry.status === 'done' &&
+          (entry.outcome === 'reset' || entry.outcome === 'alreadyRedeemed') &&
+          Number.isFinite(entry.at)
+        ) {
+          const prevAt = lastCreditRedeemedByAccount[entry.accountId] ?? 0;
+          if (entry.at > prevAt) lastCreditRedeemedByAccount[entry.accountId] = entry.at;
+        }
+      }
     }
     if (Array.isArray(savedIqLogs)) {
       iqLogs = savedIqLogs.filter((entry) => entry && typeof entry === 'object').slice(0, IQ_LOGS_LIMIT);
@@ -687,12 +701,16 @@ export function createCodexController(orca, {
       const inApiPool = poolIds.has(id);
       const tags = Array.isArray(rawEntry?.tags) ? rawEntry.tags : [];
       const iqState = iqSnap?.accounts?.[id] ?? null;
+      const lastCreditRedeemedAt = Number.isFinite(lastCreditRedeemedByAccount[id]) ? lastCreditRedeemedByAccount[id] : null;
+      const resetCreditRedeemed = lastCreditRedeemedAt !== null && (at - lastCreditRedeemedAt) >= 0 && (at - lastCreditRedeemedAt) <= 2 * 60 * 60_000;
       return {
         id,
         label: formatCodexLabel(rawEntry ?? { id }, index, prefs.masked),
         workspaceLabel: rawEntry?.workspaceLabel ?? null,
         planType: rawEntry?.planType ?? null,
         resetCredits: rawEntry?.resetCredits ?? null,
+        lastCreditRedeemedAt,
+        resetCreditRedeemed,
         isSystemDefault: Boolean(rawEntry?.isSystemDefault),
         activeViaSystemDefault: Boolean(rawEntry?.activeViaSystemDefault),
         active,
@@ -1522,13 +1540,21 @@ export function createCodexController(orca, {
       const codexHomePath = resolveAccountHome(account.orcaAccountArg, { env, codexConfigPath });
       const { outcome } = await redeemResetCredit({ codexHomePath, idempotencyKey, env });
       if (disposed) return refusal('插件已停止。');
+      const redeemAt = now();
       if (ledgerKey) {
         await saveResetLedger({
           ...resetLedger,
-          [ledgerKey]: { idempotencyKey, status: 'done', outcome, attempts: prevAttempts + 1, at: now() },
+          [ledgerKey]: { idempotencyKey, accountId: account.id, status: 'done', outcome, attempts: prevAttempts + 1, at: redeemAt },
         });
       }
       if (outcome === 'reset' || outcome === 'alreadyRedeemed') {
+        lastCreditRedeemedByAccount[account.id] = redeemAt;
+        if (!ledgerKey) {
+          await saveResetLedger({
+            ...resetLedger,
+            [`manual:${account.id}:${redeemAt}`]: { idempotencyKey, accountId: account.id, status: 'done', outcome, attempts: 1, at: redeemAt },
+          });
+        }
         await readAccounts(true, true);
         const verb = outcome === 'reset' ? '消耗 1 张重置券并重置额度' : '确认重置券已兑换';
         const fmt = (name) => `${automatically ? '重置券即将过期，已自动' : '已'}为 ${name} ${verb}。`;

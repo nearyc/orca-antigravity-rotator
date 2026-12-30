@@ -147,6 +147,8 @@ const INTEL_CONFLICT_REASONS = new Set([
   'superseded_by_newer_evidence',
   'stale_after_clear',
   'cross_platform_event_id',
+  'missing_evidence_baseline',
+  'expired_or_invalid_evidence',
 ]);
 
 function pickExternalRecommendation(raw) {
@@ -844,10 +846,19 @@ export function createControlServer({
         return;
       }
       try {
-        const target = validated.value.platform ?? validated.value.provider ?? 'all';
+        const hasPlatform = Object.hasOwn(validated.value, 'platform');
+        const hasProvider = Object.hasOwn(validated.value, 'provider');
+        const target = hasPlatform
+          ? validated.value.platform
+          : (hasProvider ? validated.value.provider : 'all');
+        if (typeof target !== 'string' || !['all', 'codex', 'antigravity'].includes(target.trim().toLowerCase())) {
+          writeJson(res, 400, { success: false, code: 'invalid_platform', error: '无效平台参数（仅支持 all / codex / antigravity）' });
+          return;
+        }
         const cleared = await policyEngine.clearAuxIntel(target);
         if (!cleared?.success) {
-          writeJson(res, 400, { success: false, error: cleanRedactedText(cleared?.reason || 'Invalid provider.', 180) });
+          const statusCode = cleared?.code === 'storage_error' ? 500 : 400;
+          writeJson(res, statusCode, { success: false, code: cleared?.code ?? 'invalid_platform', error: cleanRedactedText(cleared?.reason || 'Invalid provider.', 180) });
           return;
         }
         writeJson(res, 200, { success: true, cleared: cleared.cleared, monitor: cleared.monitor });

@@ -188,6 +188,9 @@ export function createSessionDispatcher({
   let auxDispatchInFlight = false;
   const inFlightAuxEventIds = new Set();
   const inFlightSweepKeys = new Set();
+  const inFlightMainEventKeys = new Set();
+  let inFlightMainPushCount = 0;
+  let inFlightCriticalBypass = false;
 
   function pruneDispatchedEventMap() {
     const entries = Object.entries(state.dispatchedEventMap || {})
@@ -375,9 +378,12 @@ export function createSessionDispatcher({
 
     const normalizedKey = cleanText(eventKey || '') || 'status_alert';
     const isCritical = severity === 'critical';
+    let reservedMain = false;
+    let usedCriticalBypass = false;
 
     if (!manual) {
       if (!cfg.pushEnabled) return { sent: false, skipped: 'push_disabled' };
+      if (inFlightMainEventKeys.has(normalizedKey)) return { sent: false, skipped: 'in_flight' };
 
       const cooldownMs = Math.max(1, Number(cfg.pushCooldownMinutes) || 45) * MINUTE_MS;
       const lastForEvent = state.lastPushByEvent?.[normalizedKey];
@@ -386,38 +392,55 @@ export function createSessionDispatcher({
       }
 
       const maxDaily = Math.max(1, Number(cfg.maxDailyPushes) || 3);
-      const canCriticalBypass = isCritical && !state.criticalBypassUsedToday;
-      if (state.todayPushCount >= maxDaily && !canCriticalBypass) {
+      const effectiveCount = state.todayPushCount + inFlightMainPushCount;
+      const canCriticalBypass = isCritical && !state.criticalBypassUsedToday && !inFlightCriticalBypass;
+      if (effectiveCount >= maxDaily && !canCriticalBypass) {
         return { sent: false, skipped: 'daily_cap' };
       }
-    }
 
-    const body = formatAlertPushBody({
-      headline: manual ? (headline || '手动连通性测试推送') : headline,
-      factsLine,
-    });
-    const subject = `[号池监控] ${singleLine(headline || normalizedKey, 48)}`;
-    if (disposed) return { sent: false, skipped: 'disposed' };
-    const res = await sendToMain({ subject, body });
-    if (!res.sent) {
-      if (res.error) onLog(`推送主会话失败：${res.error}`);
-      return res;
-    }
-
-    if (!manual) {
-      const maxDaily = Math.max(1, Number(cfg.maxDailyPushes) || 3);
-      if (isCritical && !state.criticalBypassUsedToday && state.todayPushCount >= maxDaily) {
-        state.criticalBypassUsedToday = true;
+      // Reserve synchronously before any await so concurrent alerts cannot double-send or exceed daily cap.
+      inFlightMainEventKeys.add(normalizedKey);
+      inFlightMainPushCount += 1;
+      reservedMain = true;
+      if (canCriticalBypass && effectiveCount >= maxDaily) {
+        inFlightCriticalBypass = true;
+        usedCriticalBypass = true;
       }
-      state.todayPushCount += 1;
-      state.lastPushByEvent = { ...state.lastPushByEvent, [normalizedKey]: at };
     }
-    state.lastPushAt = at;
-    state.lastPushEvent = normalizedKey;
-    state.lastPushSummary = body.split('\n')[0];
-    await persist();
-    onLog(`已推送主会话：${res.subject}`);
-    return { sent: true, subject: res.subject, body, eventKey: normalizedKey, manual };
+
+    try {
+      const body = formatAlertPushBody({
+        headline: manual ? (headline || '手动连通性测试推送') : headline,
+        factsLine,
+      });
+      const subject = `[号池监控] ${singleLine(headline || normalizedKey, 48)}`;
+      if (disposed) return { sent: false, skipped: 'disposed' };
+      const res = await sendToMain({ subject, body });
+      if (!res.sent) {
+        if (res.error) onLog(`推送主会话失败：${res.error}`);
+        return res;
+      }
+
+      if (!manual) {
+        if (usedCriticalBypass) {
+          state.criticalBypassUsedToday = true;
+        }
+        state.todayPushCount += 1;
+        state.lastPushByEvent = { ...state.lastPushByEvent, [normalizedKey]: at };
+      }
+      state.lastPushAt = at;
+      state.lastPushEvent = normalizedKey;
+      state.lastPushSummary = body.split('\n')[0];
+      await persist();
+      onLog(`已推送主会话：${res.subject}`);
+      return { sent: true, subject: res.subject, body, eventKey: normalizedKey, manual };
+    } finally {
+      if (reservedMain) {
+        inFlightMainEventKeys.delete(normalizedKey);
+        inFlightMainPushCount = Math.max(0, inFlightMainPushCount - 1);
+        if (usedCriticalBypass) inFlightCriticalBypass = false;
+      }
+    }
   }
 
   async function pushManualOverrideToMainSession({ prev, next, reason, updatedBy } = {}) {
@@ -448,10 +471,12 @@ export function createSessionDispatcher({
     ensureToday(at);
     const cfg = { ...DEFAULT_DISPATCH_CONFIG, ...(getConfig() || {}) };
     const auxBotName = cleanText(cfg.auxBotName);
-    const auxChatId = cleanText(cfg.auxChatId) || 'new';
+    // Distinguish '' (unbound -> refuse) from 'new' (explicit new session) and specific chatId.
+    const auxChatId = cleanText(cfg.auxChatId);
     const dailyCap = Math.max(1, Math.min(20, Math.floor(Number(cfg.maxDailyAutoAuxWakes ?? maxDailyAutoAuxWakes) || DEFAULT_MAX_DAILY_AUTO_AUX_WAKES)));
 
     if (!auxBotName) return { sent: false, skipped: 'no_aux_bot' };
+    if (!auxChatId) return { sent: false, skipped: 'no_aux_chat' };
     if (!manual && !cfg.auxAutoWake) return { sent: false, skipped: 'aux_auto_wake_disabled' };
     if (!manual && state.todayAutoAuxWakeCount >= dailyCap) return { sent: false, skipped: 'aux_daily_cap' };
     if (!manual && auxDispatchInFlight) return { sent: false, skipped: 'aux_in_flight' };
@@ -517,7 +542,7 @@ export function createSessionDispatcher({
     ensureToday(at);
     const cfg = { ...DEFAULT_DISPATCH_CONFIG, ...(getConfig() || {}) };
     const sweepCount = Math.max(0, Math.min(2, Math.floor(Number(cfg.auxDailySweepCount) || 0)));
-    if (!cfg.auxAutoWake || !cleanText(cfg.auxBotName) || sweepCount === 0) {
+    if (!cfg.auxAutoWake || !cleanText(cfg.auxBotName) || !cleanText(cfg.auxChatId) || sweepCount === 0) {
       return { sent: false, skipped: 'sweep_disabled' };
     }
     const hour = new Date(at).getHours();

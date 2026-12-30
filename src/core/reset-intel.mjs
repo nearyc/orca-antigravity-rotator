@@ -8,7 +8,9 @@ const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_FUTURE_SKEW_MS = 2 * HOUR_MS;
 const LOCAL_JUMP_SAMPLE_MAX_AGE_MS = 2 * HOUR_MS;
 const AUX_REDISPATCH_BACKOFF_MS = 60 * MINUTE_MS;
-const CROSS_CHECK_WINDOW_MS = 6 * HOUR_MS;
+const CROSS_CHECK_WINDOW_MS = 2 * HOUR_MS;
+const MAX_ROWS_PER_SOURCE = 100;
+const INTEL_RULES_VERSION = 2;
 const INTEL_EVENTS_LIMIT = 25;
 const LOCAL_JUMPS_LIMIT = 10;
 const REVIEWED_IDS_LIMIT = 120;
@@ -17,6 +19,27 @@ const CODEX_SUMMARY_MAX_LEN = 160;
 const SITE_NOTE_RE = /【本站注】[\s\S]*$/;
 const QUARANTINED_IQ_STATUSES = new Set(['degraded', 'retesting', 'quarantined', 'reviving']);
 const DEFAULT_BAD_TAGS = ['隔离3天', '弱智'];
+const EXTERNAL_ALLOWED_KINDS = new Set(['reset', 'announcement', 'promise', 'note', 'pending_reset', 'rumor', 'cooldown']);
+const CROSS_CHECK_ELIGIBLE_KINDS = new Set(['reset', 'announcement', 'promise']);
+const MIN_VALID_EPOCH_MS = Date.UTC(2020, 0, 1);
+const MAX_VALID_EPOCH_MS = Date.UTC(2100, 0, 1);
+
+function sanitizeExternalKind(rawKind, fallback) {
+  const cleaned = cleanText(rawKind).toLowerCase();
+  if (!cleaned || cleaned === 'local_jump' || !EXTERNAL_ALLOWED_KINDS.has(cleaned)) return fallback;
+  return cleaned;
+}
+
+function isReasonableTimestamp(ts) {
+  return Number.isFinite(ts) && ts >= MIN_VALID_EPOCH_MS && ts <= MAX_VALID_EPOCH_MS;
+}
+
+function parseClearPlatformArg(value) {
+  if (typeof value !== 'string') return null;
+  const lower = value.trim().toLowerCase();
+  if (lower === 'all' || lower === 'codex' || lower === 'antigravity') return lower;
+  return null;
+}
 
 export const INTEL_STORAGE_KEY = 'rotator-policy-intel-state';
 
@@ -254,7 +277,7 @@ export function classifyIntelEvent(event, context = {}) {
     ? effectiveAt
     : at;
 
-  if (kind === 'local_jump' && isWithinHours(at, now, 12)) {
+  if (kind === 'local_jump' && source === 'local_jump' && isWithinHours(at, now, 12)) {
     const ttlHours = 12;
     return {
       level: 'L3',
@@ -376,18 +399,20 @@ export function parseCodexResetRecords(payload, { strict = false } = {}) {
     if (strict) throw new Error('codex-reset-cn 返回数据结构异常');
     return [];
   }
+  const boundedRows = rows.slice(0, MAX_ROWS_PER_SOURCE);
   const events = [];
-  for (const row of rows) {
-    if (!row || typeof row !== 'object') continue;
-    const kind = cleanText(row.type || row.kind || 'note').toLowerCase();
+  for (const row of boundedRows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+    const kind = sanitizeExternalKind(row.type || row.kind || 'note', 'note');
     const postTexts = Array.isArray(row.posts)
       ? row.posts.map((p) => stripSiteNote(p?.textZh || p?.text || '')).filter(Boolean)
       : [];
     const rowNote = cleanText(row.note || '');
     const publishedAt = parseTimestamp(row.publishedAt ?? row.createdAt ?? row.date ?? row.timestamp ?? row.iso);
+    if (!isReasonableTimestamp(publishedAt)) continue;
     const effectiveAt = parseTimestamp(row.effectiveAt);
     const windowEndAt = parseTimestamp(row.windowEndAt ?? row.expiresAt);
-    const id = cleanText(String(row.id ?? '')) || `${kind}:${publishedAt ?? 'na'}:${cleanText(row.title).slice(0, 24)}`;
+    const id = cleanText(String(row.id ?? '')) || `${kind}:${publishedAt}:${cleanText(row.title).slice(0, 24)}`;
     const title = truncateText(stripSiteNote(row.title) || postTexts[0] || `Codex ${kind}`, 120);
     const dedupedParts = dedupeTextParts([rowNote, ...postTexts]);
     const note = truncateText(dedupedParts.join(' · '), CODEX_SUMMARY_MAX_LEN);
@@ -401,14 +426,17 @@ export function parseCodexResetRecords(payload, { strict = false } = {}) {
       kind,
       at: publishedAt,
       publishedAt,
-      effectiveAt,
-      windowEndAt,
+      effectiveAt: isReasonableTimestamp(effectiveAt) ? effectiveAt : null,
+      windowEndAt: isReasonableTimestamp(windowEndAt) ? windowEndAt : null,
       title,
       note,
       summary,
       url,
       crossChecked: false,
     });
+  }
+  if (strict && boundedRows.length > 0 && events.length === 0) {
+    throw new Error('codex-reset-cn 全部记录结构或时间无效');
   }
   return events;
 }
@@ -425,11 +453,13 @@ export function parseGeminiResetEvents(payload, { strict = false } = {}) {
     if (strict) throw new Error('geminireset 返回数据结构异常');
     return [];
   }
+  const boundedRows = rows.slice(0, MAX_ROWS_PER_SOURCE);
   const events = [];
-  for (const row of rows) {
-    if (!row || typeof row !== 'object') continue;
-    const kind = cleanText(row.kind || row.type || 'reset').toLowerCase();
+  for (const row of boundedRows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+    const kind = sanitizeExternalKind(row.kind || row.type || 'reset', 'reset');
     const publishedAt = parseTimestamp(row.publishedAt ?? row.iso ?? row.announced_at ?? row.date ?? row.createdAt ?? row.timestamp);
+    if (!isReasonableTimestamp(publishedAt)) continue;
     const effectiveAt = parseTimestamp(row.effectiveAt);
     const windowEndAt = parseTimestamp(row.windowEndAt ?? row.usable_until ?? row.expiresAt);
     const rawAuthor = typeof row.source === 'object' && row.source ? row.source.author : row.author;
@@ -439,7 +469,7 @@ export function parseGeminiResetEvents(payload, { strict = false } = {}) {
     const quoteParts = [row.scope, rawAuthor, rawBody].map((v) => cleanText(v)).filter(Boolean);
     const quote = truncateText(quoteParts.join(' · '), SUMMARY_MAX_LEN);
     const url = sanitizeSafeUrl(rawUrl);
-    const rawId = cleanText(String(row.id ?? '')) || `${kind}:${publishedAt ?? 'na'}:${title.slice(0, 24)}`;
+    const rawId = cleanText(String(row.id ?? '')) || `${kind}:${publishedAt}:${title.slice(0, 24)}`;
     events.push({
       eventId: `geminireset:${rawId}`,
       id: rawId,
@@ -448,8 +478,8 @@ export function parseGeminiResetEvents(payload, { strict = false } = {}) {
       kind,
       at: publishedAt,
       publishedAt,
-      effectiveAt,
-      windowEndAt,
+      effectiveAt: isReasonableTimestamp(effectiveAt) ? effectiveAt : null,
+      windowEndAt: isReasonableTimestamp(windowEndAt) ? windowEndAt : null,
       title,
       quote,
       note: quote,
@@ -457,6 +487,9 @@ export function parseGeminiResetEvents(payload, { strict = false } = {}) {
       url,
       crossChecked: false,
     });
+  }
+  if (strict && boundedRows.length > 0 && events.length === 0) {
+    throw new Error('geminireset 全部记录结构或时间无效');
   }
   return events;
 }
@@ -475,45 +508,68 @@ export function parseSiResetSummary(payload, { strict = false } = {}) {
   ];
   const events = [];
   const averages = {};
+  let sawCandidate = false;
   for (const [provider, info] of mapping) {
-    if (!info || typeof info !== 'object') continue;
+    if (!info || typeof info !== 'object' || Array.isArray(info)) continue;
     if (Number.isFinite(Number(info.avgIntervalDays)) && Number(info.avgIntervalDays) > 0) {
       averages[provider] = Math.round(Number(info.avgIntervalDays) * 10) / 10;
     }
-    const publishedAt = parseTimestamp(info.lastResetAt);
-    const resetType = cleanText(info.lastResetType || 'reset').toLowerCase();
-    const kind = 'reset';
+    const rawAt = info.lastResetAt;
     const note = truncateText(info.lastResetNote || '', SUMMARY_MAX_LEN);
     const url = sanitizeSafeUrl(info.lastResetUrl);
-    if (publishedAt !== null || note || url) {
-      const label = provider === 'codex' ? 'Codex' : 'Gemini';
-      const avgNote = averages[provider] ? `（平均间隔 ${averages[provider]} 天）` : '';
-      events.push({
-        eventId: `si-reset:${provider}:${publishedAt ?? resetType}`,
-        id: `${provider}:${publishedAt ?? resetType}`,
-        source: 'si-reset',
-        provider,
-        kind,
-        resetType,
-        at: publishedAt,
-        publishedAt,
-        effectiveAt: null,
-        windowEndAt: null,
-        title: `${label} 汇总记录：${resetType || 'reset'}${avgNote}`,
-        note,
-        summary: note || `${label} 最近重置记录${avgNote}`,
-        url,
-        avgIntervalDays: averages[provider] ?? null,
-        // Single si-reset entry MUST NOT self-mark crossChecked; multi-source merge computes it.
-        crossChecked: false,
-      });
-    }
+    if (rawAt !== undefined && rawAt !== null || note || url) sawCandidate = true;
+    const publishedAt = parseTimestamp(rawAt);
+    if (!isReasonableTimestamp(publishedAt)) continue;
+    const resetType = sanitizeExternalKind(info.lastResetType || 'reset', 'reset');
+    const kind = 'reset';
+    const label = provider === 'codex' ? 'Codex' : 'Gemini';
+    const avgNote = averages[provider] ? `（平均间隔 ${averages[provider]} 天）` : '';
+    events.push({
+      eventId: `si-reset:${provider}:${publishedAt}`,
+      id: `${provider}:${publishedAt}`,
+      source: 'si-reset',
+      provider,
+      kind,
+      resetType,
+      at: publishedAt,
+      publishedAt,
+      effectiveAt: null,
+      windowEndAt: null,
+      title: `${label} 汇总记录：${resetType || 'reset'}${avgNote}`,
+      note,
+      summary: note || `${label} 最近重置记录${avgNote}`,
+      url,
+      avgIntervalDays: averages[provider] ?? null,
+      crossChecked: false,
+    });
+  }
+  if (strict && sawCandidate && events.length === 0) {
+    throw new Error('si-reset 全部记录结构或时间无效');
   }
   return { events, averages };
 }
 
+function isCrossCheckEligible(ev, now) {
+  if (!ev || typeof ev !== 'object') return false;
+  if (!CROSS_CHECK_ELIGIBLE_KINDS.has(cleanText(ev.kind).toLowerCase())) return false;
+  const pubAt = parseTimestamp(ev.publishedAt ?? ev.at);
+  if (!isReasonableTimestamp(pubAt) || pubAt > now + MAX_FUTURE_SKEW_MS) return false;
+  const winEnd = parseTimestamp(ev.windowEndAt);
+  if (Number.isFinite(winEnd) && winEnd <= now) return false;
+  const text = [ev.title, ev.note, ev.quote, ev.summary].filter(Boolean).join(' ');
+  if (COOLDOWN_KEYWORD_RE.test(text)) return false;
+  return true;
+}
+
 function mergeAndClassifyEvents(rawEvents, { now }) {
-  const validRaw = rawEvents.filter((ev) => ev && typeof ev === 'object');
+  // Bound pairwise work before cross-checking.
+  const validRaw = rawEvents
+    .filter((ev) => ev && typeof ev === 'object')
+    .slice(0, MAX_ROWS_PER_SOURCE * INTEL_SOURCES.length)
+    .map((ev) => ({
+      ...ev,
+      kind: ev.source === 'local_jump' ? 'local_jump' : sanitizeExternalKind(ev.kind, ev.source === 'codex-reset-cn' ? 'note' : 'reset'),
+    }));
   const primaryUrls = new Set();
   for (const ev of validRaw) {
     if (ev.url && ev.source && ev.source !== 'si-reset') {
@@ -521,17 +577,23 @@ function mergeAndClassifyEvents(rawEvents, { now }) {
     }
   }
 
-  // Compute crossChecked strictly across >= 2 distinct sources matching same provider URL or ±6h window.
+  // Strict cross-source verification: >= 2 distinct sources, same provider, both unexpired eligible
+  // reset/announcement/promise (never cooldown or chatter note), same normalized URL OR same window + <=2h.
   const isCrossCheckedEvent = (candidate) => {
-    const matchedSources = new Set();
-    if (candidate.source) matchedSources.add(candidate.source);
+    if (!isCrossCheckEligible(candidate, now)) return false;
+    const matchedSources = new Set([candidate.source]);
+    const candAt = parseTimestamp(candidate.publishedAt ?? candidate.at);
+    const candWin = parseTimestamp(candidate.windowEndAt);
     for (const other of validRaw) {
       if (other === candidate || other.provider !== candidate.provider || !other.source) continue;
       if (other.source === candidate.source) continue;
+      if (!isCrossCheckEligible(other, now)) continue;
       const sameUrl = Boolean(candidate.url && other.url && candidate.url === other.url);
-      const candAt = parseTimestamp(candidate.publishedAt ?? candidate.at);
       const otherAt = parseTimestamp(other.publishedAt ?? other.at);
-      const nearTime = Number.isFinite(candAt) && Number.isFinite(otherAt)
+      const otherWin = parseTimestamp(other.windowEndAt);
+      const windowConsistent = !Number.isFinite(candWin) || !Number.isFinite(otherWin)
+        || Math.abs(candWin - otherWin) <= CROSS_CHECK_WINDOW_MS;
+      const nearTime = windowConsistent && Number.isFinite(candAt) && Number.isFinite(otherAt)
         && Math.abs(candAt - otherAt) <= CROSS_CHECK_WINDOW_MS;
       if (sameUrl || nearTime) matchedSources.add(other.source);
     }
@@ -540,7 +602,6 @@ function mergeAndClassifyEvents(rawEvents, { now }) {
 
   const deduped = new Map();
   for (const ev of validRaw) {
-    // Drop duplicate si-reset summary row when a primary source already has the same URL.
     if (ev.source === 'si-reset' && ev.url && primaryUrls.has(`${ev.provider}:${ev.url}`)) continue;
     const key = ev.eventId || `${ev.source}:${ev.provider}:${ev.kind}:${ev.at ?? 0}:${ev.title}`;
     const prev = deduped.get(key);
@@ -572,7 +633,6 @@ function mergeAndClassifyEvents(rawEvents, { now }) {
     }
   }
 
-  // Raw events are strictly immutable; NEVER inject aux overrides into events[].
   const classified = list.map((ev) => {
     const providerKey = ev.provider === 'antigravity' ? 'antigravity' : 'codex';
     const pubAt = parseTimestamp(ev.publishedAt ?? ev.at);
@@ -587,6 +647,7 @@ function mergeAndClassifyEvents(rawEvents, { now }) {
     const cls = classifyIntelEvent(ev, { now, newerResetAt, hasLaterCooldown });
     return {
       ...ev,
+      rulesVersion: INTEL_RULES_VERSION,
       level: cls.level,
       mode: cls.mode,
       confidence: cls.confidence,
@@ -689,6 +750,7 @@ export function createResetIntel({
   let localJumps = [];
   let activeReports = { codex: null, antigravity: null };
   let clearedAt = { codex: null, antigravity: null };
+  let clearGeneration = { codex: 0, antigravity: 0 };
   let lastSeenAccounts = { codex: {}, antigravity: {} };
   let reviewedEventIds = [];
   let dispatchedAuxEvents = {}; // { [eventId]: dispatchedAtMs }
@@ -712,14 +774,16 @@ export function createResetIntel({
     dispatchedAuxEvents = Object.fromEntries(entries);
   }
 
-  function persist() {
+  function buildStoragePayload({ nextActiveReports = activeReports, nextClearedAt = clearedAt, nextClearGeneration = clearGeneration } = {}) {
     pruneDispatchedMap();
-    const payload = {
+    return {
+      rulesVersion: INTEL_RULES_VERSION,
       lastFetchedAt,
       events: events.slice(0, INTEL_EVENTS_LIMIT),
       localJumps: localJumps.slice(0, LOCAL_JUMPS_LIMIT),
-      activeReports,
-      clearedAt,
+      activeReports: nextActiveReports,
+      clearedAt: nextClearedAt,
+      clearGeneration: nextClearGeneration,
       lastSeenAccounts,
       reviewedEventIds: reviewedEventIds.slice(-REVIEWED_IDS_LIMIT),
       dispatchedAuxEvents,
@@ -727,6 +791,10 @@ export function createResetIntel({
       averages,
       sources,
     };
+  }
+
+  function persist() {
+    const payload = buildStoragePayload();
     return Promise.resolve()
       .then(() => storage?.set?.(INTEL_STORAGE_KEY, payload))
       .catch(() => {});
@@ -736,12 +804,23 @@ export function createResetIntel({
     if (!saved || typeof saved !== 'object') return;
     if (Number.isFinite(saved.lastFetchedAt)) lastFetchedAt = saved.lastFetchedAt;
     if (Array.isArray(saved.events)) {
-      // Drop any legacy aux-mutated judgedBy markers so raw baseline remains untainted.
-      events = saved.events.slice(0, INTEL_EVENTS_LIMIT).map((ev) => (
-        ev && typeof ev === 'object' && ev.judgedBy === 'aux'
-          ? { ...ev, judgedBy: 'rule', needsAuxReview: false }
-          : ev
-      ));
+      const needsReclassify = saved.rulesVersion !== INTEL_RULES_VERSION
+        || saved.events.some((ev) => ev && typeof ev === 'object' && (ev.judgedBy === 'aux' || ev.rulesVersion !== INTEL_RULES_VERSION));
+      if (needsReclassify) {
+        const sanitizedRaw = saved.events
+          .slice(0, INTEL_EVENTS_LIMIT)
+          .filter((ev) => ev && typeof ev === 'object')
+          .map((ev) => {
+            const { level, mode, confidence, ttlHours, expiresAt, needsAuxReview, judgedBy, reason, rulesVersion, ...rest } = ev;
+            return {
+              ...rest,
+              kind: rest.source === 'local_jump' ? 'local_jump' : sanitizeExternalKind(rest.kind, rest.source === 'codex-reset-cn' ? 'note' : 'reset'),
+            };
+          });
+        events = mergeAndClassifyEvents(sanitizedRaw, { now: now() });
+      } else {
+        events = saved.events.slice(0, INTEL_EVENTS_LIMIT);
+      }
     }
     if (Array.isArray(saved.localJumps)) localJumps = saved.localJumps.slice(0, LOCAL_JUMPS_LIMIT);
     if (saved.activeReports && typeof saved.activeReports === 'object') {
@@ -754,6 +833,12 @@ export function createResetIntel({
       clearedAt = {
         codex: Number.isFinite(saved.clearedAt.codex) ? saved.clearedAt.codex : null,
         antigravity: Number.isFinite(saved.clearedAt.antigravity) ? saved.clearedAt.antigravity : null,
+      };
+    }
+    if (saved.clearGeneration && typeof saved.clearGeneration === 'object') {
+      clearGeneration = {
+        codex: Number.isInteger(saved.clearGeneration.codex) && saved.clearGeneration.codex >= 0 ? saved.clearGeneration.codex : 0,
+        antigravity: Number.isInteger(saved.clearGeneration.antigravity) && saved.clearGeneration.antigravity >= 0 ? saved.clearGeneration.antigravity : 0,
       };
     }
     if (saved.lastSeenAccounts && typeof saved.lastSeenAccounts === 'object') {
@@ -923,21 +1008,28 @@ export function createResetIntel({
       const resetsAt = parseTimestamp(weekly?.resetsAt);
       if (weekly?.valid === false || !Number.isFinite(rem)) continue;
 
+      const sampleAt = parseTimestamp(acc.updatedAt ?? acc.quotaUpdatedAt ?? acc.fetchedAt);
+      if (!Number.isFinite(sampleAt)) continue;
+      if ((at - sampleAt) < 0 || (at - sampleAt) > LOCAL_JUMP_SAMPLE_MAX_AGE_MS) continue;
+
       const curCredits = readResetCreditCount(acc);
-      const prev = prevMap[acc.id];
-      const prevIsFresh = Boolean(
-        prev &&
-        Number.isFinite(prev.seenAt) &&
-        (at - prev.seenAt) >= 0 &&
-        (at - prev.seenAt) <= LOCAL_JUMP_SAMPLE_MAX_AGE_MS,
+      const key = `${p}:${acc.id}`;
+      const prev = prevMap[key] ?? prevMap[acc.id];
+      const prevUpdatedAt = prev ? parseTimestamp(prev.updatedAt) : null;
+      const isNewerSample = Boolean(
+        Number.isFinite(prevUpdatedAt) &&
+        sampleAt > prevUpdatedAt &&
+        (sampleAt - prevUpdatedAt) <= LOCAL_JUMP_SAMPLE_MAX_AGE_MS,
       );
+      const lastCreditRedeemedAt = parseTimestamp(acc.lastCreditRedeemedAt);
       const creditRedeemed = Boolean(
         acc.resetCreditRedeemed === true ||
+        (Number.isFinite(lastCreditRedeemedAt) && (at - lastCreditRedeemedAt) >= 0 && (at - lastCreditRedeemedAt) <= LOCAL_JUMP_SAMPLE_MAX_AGE_MS) ||
         (prev && Number.isFinite(prev.resetCreditsAvailable) && Number.isFinite(curCredits) && curCredits < prev.resetCreditsAvailable),
       );
 
       if (
-        prevIsFresh &&
+        isNewerSample &&
         !creditRedeemed &&
         Number.isFinite(prev.weeklyRemaining) &&
         Number.isFinite(prev.weeklyResetsAt) &&
@@ -954,11 +1046,11 @@ export function createResetIntel({
         }
       }
 
-      nextMap[acc.id] = {
+      nextMap[key] = {
         weeklyRemaining: rem,
         weeklyResetsAt: resetsAt,
         resetCreditsAvailable: curCredits,
-        seenAt: at,
+        updatedAt: Number.isFinite(prevUpdatedAt) && prevUpdatedAt > sampleAt ? prevUpdatedAt : sampleAt,
       };
     }
 
@@ -1052,6 +1144,17 @@ export function createResetIntel({
         onLog(`辅会话研判被拒（跨平台 eventId）：${provider} != ${anyMatch.provider}`);
         return { success: false, accepted: false, applied: false, reason: 'cross_platform_event_id' };
       }
+      if (anyMatch) {
+        const matchedPubAt = parseTimestamp(anyMatch.publishedAt ?? anyMatch.at);
+        const matchedWinEnd = parseTimestamp(anyMatch.windowEndAt);
+        if (
+          (Number.isFinite(matchedWinEnd) && matchedWinEnd <= at) ||
+          (Number.isFinite(matchedPubAt) && matchedPubAt > at + MAX_FUTURE_SKEW_MS)
+        ) {
+          onLog(`辅会话研判被拒（原事件已过窗或远期越界）：${provider}`);
+          return { success: false, accepted: false, applied: false, reason: 'expired_or_invalid_evidence' };
+        }
+      }
       matchedEvent = anyMatch;
     }
 
@@ -1071,11 +1174,11 @@ export function createResetIntel({
       ? explicitBasedOn
       : (Number.isFinite(matchedAt) ? matchedAt : null);
 
-    // Reject late arrivals predating or matching clearAuxReport timestamp.
+    // Reject late or ungrounded replies after clearAuxReport even when events[] is empty.
     const providerClearedAt = clearedAt[provider];
     if (Number.isFinite(providerClearedAt)) {
-      if (at <= providerClearedAt || (Number.isFinite(evidenceAt) && evidenceAt <= providerClearedAt)) {
-        onLog(`辅会话研判被拒（晚于清除基线）：${provider}`);
+      if (at <= providerClearedAt || evidenceAt === null || evidenceAt <= providerClearedAt) {
+        onLog(`辅会话研判被拒（晚于清除基线或缺少清除后依据时间）：${provider}`);
         return { success: false, accepted: false, applied: false, reason: 'stale_after_clear' };
       }
     }
@@ -1145,37 +1248,52 @@ export function createResetIntel({
 
   async function clearAuxReport(provider = 'all') {
     await ready;
-    const at = now();
-    const raw = cleanText(provider || 'all').toLowerCase();
-    if (!raw || raw === 'all') {
-      activeReports.codex = null;
-      activeReports.antigravity = null;
-      clearedAt.codex = at;
-      clearedAt.antigravity = at;
-      await persist();
-      onLog('已清除全部辅会话研判覆盖，恢复三源判定');
-      onChanged();
-      return { success: true, cleared: ['codex', 'antigravity'] };
+    const parsedTarget = parseClearPlatformArg(provider);
+    if (!parsedTarget) {
+      return { success: false, code: 'invalid_platform', reason: '无效平台参数（仅支持 all / codex / antigravity）' };
     }
-    const p = normalizeProvider(raw);
-    if (!p) return { success: false, reason: 'provider 必须为 all / codex / antigravity' };
-    activeReports[p] = null;
-    clearedAt[p] = at;
-    await persist();
-    onLog(`已清除 ${p} 辅会话研判覆盖，恢复三源判定`);
+    const at = now();
+    const targets = parsedTarget === 'all' ? ['codex', 'antigravity'] : [parsedTarget];
+    const nextActiveReports = { ...activeReports };
+    const nextClearedAt = { ...clearedAt };
+    const nextClearGeneration = { ...clearGeneration };
+    for (const p of targets) {
+      nextActiveReports[p] = null;
+      nextClearedAt[p] = at;
+      nextClearGeneration[p] = (Number.isInteger(nextClearGeneration[p]) ? nextClearGeneration[p] : 0) + 1;
+    }
+
+    // Persist FIRST before mutating memory or notifying.
+    try {
+      await storage?.set?.(INTEL_STORAGE_KEY, buildStoragePayload({
+        nextActiveReports,
+        nextClearedAt,
+        nextClearGeneration,
+      }));
+    } catch {
+      onLog(`清除辅会话研判失败（写盘异常）：${parsedTarget}`);
+      return { success: false, code: 'storage_error', reason: '清除状态持久化失败' };
+    }
+
+    activeReports = nextActiveReports;
+    clearedAt = nextClearedAt;
+    clearGeneration = nextClearGeneration;
+    onLog(parsedTarget === 'all' ? '已清除全部辅会话研判覆盖，恢复三源判定' : `已清除 ${parsedTarget} 辅会话研判覆盖，恢复三源判定`);
     onChanged();
-    return { success: true, cleared: [p] };
+    return { success: true, cleared: targets, clearGeneration: { ...clearGeneration } };
   }
 
   /**
    * Resolve effective intel for a platform:
-   * unexpired aux report in activeReports wins unless superseded by a strictly newer
-   * raw primary event / local_jump, cleared by clearAuxReport, or an ungrounded L1 note.
+   * unexpired aux report in activeReports wins unless superseded by ANY strictly newer
+   * raw primary event (including ordinary L1 completed-reset posts) or active local_jump.
    */
   function getEffectiveIntelForPlatform(provider, at = now()) {
     const p = normalizeProvider(provider);
     if (!p) return null;
     pruneExpired(at);
+
+    const latestRawBaselineAt = latestPlatformBaselineAt(p, at);
 
     const candidates = [];
     for (const jump of localJumps) {
@@ -1210,20 +1328,21 @@ export function createResetIntel({
     const auxStillValid = Boolean(
       auxReport &&
       (!Number.isFinite(auxReport.expiresAt) || auxReport.expiresAt > at) &&
-      (!Number.isFinite(providerClearedAt) || !Number.isFinite(auxReport.reportedAt) || auxReport.reportedAt > providerClearedAt),
+      (!Number.isFinite(providerClearedAt) || (Number.isFinite(auxReport.reportedAt) && auxReport.reportedAt > providerClearedAt)),
     );
+    let auxSupersededByNewerRaw = false;
     if (auxStillValid) {
-      const primaryAt = Number.isFinite(best?.at) ? best.at : null;
-      const supersededByNewerPrimary = primaryAt !== null && (
-        (Number.isFinite(auxReport.reportedAt) && primaryAt > auxReport.reportedAt) ||
-        (Number.isFinite(auxReport.basedOnEventAt) && primaryAt > auxReport.basedOnEventAt)
+      auxSupersededByNewerRaw = latestRawBaselineAt !== null && (
+        (Number.isFinite(auxReport.basedOnEventAt) && latestRawBaselineAt > auxReport.basedOnEventAt) ||
+        (!Number.isFinite(auxReport.basedOnEventAt) && Number.isFinite(auxReport.reportedAt) && latestRawBaselineAt > auxReport.reportedAt) ||
+        (Number.isFinite(auxReport.reportedAt) && latestRawBaselineAt > auxReport.reportedAt)
       );
       const isValidL1Override = auxReport.level !== 'L1' || (
         Number.isFinite(auxReport.expiresAt) &&
         auxReport.expiresAt > at &&
-        (primaryAt === null || (Number.isFinite(auxReport.basedOnEventAt) && auxReport.basedOnEventAt >= primaryAt))
+        (latestRawBaselineAt === null || (Number.isFinite(auxReport.basedOnEventAt) && auxReport.basedOnEventAt >= latestRawBaselineAt))
       );
-      if (!supersededByNewerPrimary && isValidL1Override) {
+      if (!auxSupersededByNewerRaw && isValidL1Override) {
         return {
           source: 'aux',
           eventId: auxReport.eventId,
@@ -1242,6 +1361,10 @@ export function createResetIntel({
     }
 
     if (!best) return null;
+    // If a newer raw L1 post superseded the aux verdict, do not resurrect an older sprint candidate.
+    if (auxSupersededByNewerRaw && Number.isFinite(latestRawBaselineAt) && Number.isFinite(best.at) && best.at < latestRawBaselineAt && best.level !== 'L0') {
+      return null;
+    }
 
     let displaySummary = best.summary || best.title;
     if (best.level === 'L0' && best.mode === 'cooldown' && Number.isFinite(best.at) && (at - best.at) >= 2 * HOUR_MS) {
@@ -1289,6 +1412,9 @@ export function createResetIntel({
       if (ev?.needsAuxReview !== true) return false;
       if (Number.isFinite(ev.expiresAt) && ev.expiresAt <= at) return false;
       if (reviewedEventIds.includes(ev.eventId)) return false;
+      const evAt = parseTimestamp(ev.publishedAt ?? ev.at);
+      const latestAt = latestPlatformBaselineAt(ev.provider, at);
+      if (Number.isFinite(evAt) && Number.isFinite(latestAt) && evAt < latestAt) return false;
       const dispatchedAt = dispatchedAuxEvents[ev.eventId];
       if (Number.isFinite(dispatchedAt) && (at - dispatchedAt) < AUX_REDISPATCH_BACKOFF_MS) return false;
       return true;
@@ -1337,6 +1463,7 @@ export function createResetIntel({
         antigravity: activeReports.antigravity ? { ...activeReports.antigravity, sourceUrl: sanitizeSafeUrl(activeReports.antigravity.sourceUrl), summary: redactSensitiveText(activeReports.antigravity.summary) } : null,
       },
       clearedAt: { ...clearedAt },
+      clearGeneration: { ...clearGeneration },
       averages: { ...averages },
     };
   }
