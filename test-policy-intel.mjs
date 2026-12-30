@@ -2981,6 +2981,15 @@ test('R8 P1-1 + P2-3 + P2-4: fail-closed O(N) KV redactor (Cookie, unquoted base
   assert.equal(longOut.includes('SECRET_'), false);
   assert.ok(elapsedMs < 1000, `O(N) redactor took too long: ${elapsedMs.toFixed(1)}ms`);
 
+  // 2000 real quoted sensitive KV pairs on one line (verifies cached lineEnd stays strictly O(N))
+  const longLine2000 = Array.from({ length: 2000 }, (_, i) => `access_token="SECRET_${i}"`).join(' ');
+  const tStart2000 = performance.now();
+  const longOut2000 = redactSensitiveText(longLine2000);
+  const elapsedMs2000 = performance.now() - tStart2000;
+  assert.equal((longOut2000.match(/access_token="\[REDACTED\]"/g) || []).length, 2000);
+  assert.equal(longOut2000.includes('SECRET_'), false);
+  assert.ok(elapsedMs2000 < 1000, `2000-pair O(N) redactor took too long: ${elapsedMs2000.toFixed(1)}ms`);
+
   // Multi-exit end-to-end check: main override stdin, history, HTTP /monitor, HTTP /recommendation, MCP rotator_set_recommendation, repeated cleanRedactedText
   const r8Sends = [];
   const r8Store = makeMemoryStorage();
@@ -3252,7 +3261,18 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
     { name: 'esc_nl_arr_in_quote', input: 'note="token=\n  [\\"DEMO_A\\"]" S_ESC_NL_ARR_OK', leaks: ['DEMO_A'], mustKeep: ['S_ESC_NL_ARR_OK'] },
     { name: 'cookie_space_nl_in_quote', input: 'note="Cookie: \nS_CK_SP_NL_OK', leaks: [], mustKeep: ['S_CK_SP_NL_OK'] },
     { name: 'bs3_arr_escape', input: 'ctx {"access_token": ["a\\\\\\"b]", "DEMO_B"], "safe": "S_BS3_OK"}', leaks: ['DEMO_B'], mustKeep: ['S_BS3_OK'] },
+    { name: 'nl_esc_indented', input: 'note="token=\n  \\"DEMO_A\\"" S_NL_ESC1_OK', leaks: ['DEMO_A'], mustKeep: ['S_NL_ESC1_OK'] },
+    { name: 'nl_esc_equal_indent', input: 'note="token=\n\\"DEMO_A\\"" S_NL_ESC2_OK', leaks: ['DEMO_A'], mustKeep: ['S_NL_ESC2_OK'] },
+    { name: 'ser_multiline_json', input: 'msg="{\\"access_token\\":\\n  \\"DEMO_A\\",\\"safe\\":\\"S_SER_NL_OK\\"}"', leaks: ['DEMO_A'], mustKeep: ['S_SER_NL_OK'] },
+    { name: 'ser_multiline_trunc', input: 'T_SER_TR msg="{\\"access_token\\":\\n  \\"DEMO_A', leaks: ['DEMO_A'], mustKeep: ['T_SER_TR'] },
+    { name: 'bs5_arr_2l', input: 'payload=' + JSON.stringify(JSON.stringify({ access_token: ['dir\\', 'x]', 'DEMO_B'], safe: 'S_BS5_ARR_OK' })), leaks: ['DEMO_B'], mustKeep: ['S_BS5_ARR_OK'] },
+    { name: 'bs5_obj_2l', input: 'payload=' + JSON.stringify(JSON.stringify({ access_token: { a: 'dir\\', b: 'x}', c: 'DEMO_B' }, safe: 'S_BS5_OBJ_OK' })), leaks: ['DEMO_B'], mustKeep: ['S_BS5_OBJ_OK'] },
+    { name: 'bs7_3l_nested', input: 'payload=' + JSON.stringify(JSON.stringify(JSON.stringify({ access_token: ['dir\\', 'x]', 'DEMO_B'], safe: 'S_BS7_3L_OK' }))), leaks: ['DEMO_B'], mustKeep: ['S_BS7_3L_OK'] },
+    { name: 'bs5_arr_trunc', input: ('T_BS5_TR payload=' + JSON.stringify(JSON.stringify({ access_token: ['dir\\', 'x]', 'DEMO_B'], safe: 'DROP' }))).slice(0, -14), leaks: ['DEMO_B'], mustKeep: ['T_BS5_TR'] },
+    { name: 'cookie_container_semi_same_line', input: '"Cookie": [MASKED]; sid=DEMO_B\nS_CK_CSEM_OK', leaks: ['DEMO_B', 'sid='], mustKeep: ['S_CK_CSEM_OK'] },
+    { name: 'cookie_container_semi_cross_line', input: '"Cookie":\n  [MASKED]; sid=DEMO_B\nS_CK_XSEM_OK', leaks: ['DEMO_B', 'sid='], mustKeep: ['S_CK_XSEM_OK'] },
   ];
+  assert.equal(redactSensitiveText('"Cookie": [MASKED]; sid=DEMO_B').includes('DEMO_B'), false);
   // Exact R13 regression output assertions
   assert.equal(cleanRedactedText('note="Cookie: token=[MASKED]; sid=DEMO_B"'), 'note="Cookie: [REDACTED]"');
   assert.equal(cleanRedactedText('note="Cookie: sid=DEMO_A;\n  session=DEMO_B" S_CK_QNL_OK'), 'note="Cookie: [REDACTED]" S_CK_QNL_OK');
@@ -3327,22 +3347,27 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
   const r10Base = `http://127.0.0.1:${r10Started.port}`;
   const REC_KEY = 'rotator-policy-recommendation-state';
 
-  const assertVersionedRecWrites = (writes, expectedVersion, mustKeep, leaks, ctx) => {
-    const recWrites = writes.filter((w) => w.key === REC_KEY && w.value?.recommendationVersion === expectedVersion);
-    assert.ok(recWrites.length >= 1, `${ctx} missing storage.set for version ${expectedVersion}`);
-    for (const w of recWrites) {
-      assert.strictEqual(w.value.recommendationVersion, expectedVersion, `${ctx} recommendationVersion mismatch`);
+  const assertVersionedRecWrites = (writes, expectedVersion, mustKeep, leaks, ctx, { expectedWriteCount, expectedPushStatuses = null } = {}) => {
+    const recWrites = writes.filter((w) => w.key === REC_KEY);
+    assert.strictEqual(recWrites.length, expectedWriteCount, `${ctx} expected ${expectedWriteCount} storage.set calls, got ${recWrites.length}`);
+    for (let idx = 0; idx < recWrites.length; idx += 1) {
+      const w = recWrites[idx];
+      assert.strictEqual(w.value.recommendationVersion, expectedVersion, `${ctx}[${idx}] recommendationVersion mismatch`);
+      assert.strictEqual(w.value.recommendation?.version, expectedVersion, `${ctx}[${idx}] recommendation.version mismatch`);
       const recReason = w.value.recommendation?.reason ?? '';
       const hist = (w.value.recommendationHistory || []).find((h) => h.version === expectedVersion);
-      assert.ok(hist, `${ctx} missing history entry for version ${expectedVersion}`);
+      assert.ok(hist, `${ctx}[${idx}] missing history entry for version ${expectedVersion}`);
+      if (expectedPushStatuses) {
+        assert.strictEqual(hist.pushStatus, expectedPushStatuses[idx], `${ctx}[${idx}] pushStatus mismatch`);
+      }
       for (const keep of mustKeep) {
-        assert.equal(recReason.includes(keep), true, `${ctx} v${expectedVersion} recommendation.reason missing ${keep}`);
-        assert.equal(hist.reason.includes(keep), true, `${ctx} v${expectedVersion} history.reason missing ${keep}`);
+        assert.equal(recReason.includes(keep), true, `${ctx}[${idx}] v${expectedVersion} recommendation.reason missing ${keep}`);
+        assert.equal(hist.reason.includes(keep), true, `${ctx}[${idx}] v${expectedVersion} history.reason missing ${keep}`);
       }
       for (const needle of leaks) {
-        assert.equal(recReason.includes(needle), false, `${ctx} v${expectedVersion} recommendation.reason leaked ${needle}`);
-        assert.equal(hist.reason.includes(needle), false, `${ctx} v${expectedVersion} history.reason leaked ${needle}`);
-        assert.equal(w.json.includes(needle), false, `${ctx} v${expectedVersion} raw write leaked ${needle}`);
+        assert.equal(recReason.includes(needle), false, `${ctx}[${idx}] v${expectedVersion} recommendation.reason leaked ${needle}`);
+        assert.equal(hist.reason.includes(needle), false, `${ctx}[${idx}] v${expectedVersion} history.reason leaked ${needle}`);
+        assert.equal(w.json.includes(needle), false, `${ctx}[${idx}] v${expectedVersion} raw write leaked ${needle}`);
       }
     }
   };
@@ -3387,9 +3412,9 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
     const batchWrites = storageWrites.slice(writesBefore);
     const batchSends = r10Sends.slice(sendsBefore);
 
-    assertVersionedRecWrites(mainWrites, mainRes.recommendation.version, [mainTag, ...batchLabels], cookieLeaks, `batch${bIdx}-main`);
-    assertVersionedRecWrites(httpWrites, httpRec.recommendation.version, [httpTag, ...batchLabels], cookieLeaks, `batch${bIdx}-http`);
-    assertVersionedRecWrites(mcpWrites, mcpParsed.recommendation.version, [mcpTag, ...batchLabels], cookieLeaks, `batch${bIdx}-mcp`);
+    assertVersionedRecWrites(mainWrites, mainRes.recommendation.version, [mainTag, ...batchLabels], cookieLeaks, `batch${bIdx}-main`, { expectedWriteCount: 2, expectedPushStatuses: ['pending', 'sent'] });
+    assertVersionedRecWrites(httpWrites, httpRec.recommendation.version, [httpTag, ...batchLabels], cookieLeaks, `batch${bIdx}-http`, { expectedWriteCount: 1 });
+    assertVersionedRecWrites(mcpWrites, mcpParsed.recommendation.version, [mcpTag, ...batchLabels], cookieLeaks, `batch${bIdx}-mcp`, { expectedWriteCount: 1 });
 
     assert.strictEqual(cleanRedactedText(recleaned), recleaned);
     assert.equal(recleaned.includes(']]'), false);
@@ -3442,9 +3467,9 @@ test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer 
     const caseWrites = storageWrites.slice(writesBefore);
     const caseSends = r10Sends.slice(sendsBefore);
 
-    assertVersionedRecWrites(httpWrites, httpRec.recommendation.version, mc.mustKeep, mc.leaks, `${mc.name}-http`);
-    assertVersionedRecWrites(mcpWrites, mcpParsed.recommendation.version, mc.mustKeep, mc.leaks, `${mc.name}-mcp`);
-    assertVersionedRecWrites(mainWrites, mainRes.recommendation.version, mc.mustKeep, mc.leaks, `${mc.name}-main`);
+    assertVersionedRecWrites(httpWrites, httpRec.recommendation.version, mc.mustKeep, mc.leaks, `${mc.name}-http`, { expectedWriteCount: 1 });
+    assertVersionedRecWrites(mcpWrites, mcpParsed.recommendation.version, mc.mustKeep, mc.leaks, `${mc.name}-mcp`, { expectedWriteCount: 1 });
+    assertVersionedRecWrites(mainWrites, mainRes.recommendation.version, mc.mustKeep, mc.leaks, `${mc.name}-main`, { expectedWriteCount: 2, expectedPushStatuses: ['pending', 'sent'] });
     assert.strictEqual(cleanRedactedText(recleaned), recleaned, `${mc.name} MCP reclean not idempotent`);
     for (const keep of mc.mustKeep) {
       assert.equal(caseSends.some((s) => s.to === 'bot:leader' && s.stdin.includes(keep)), true, `${mc.name} stdin missing ${keep}`);
