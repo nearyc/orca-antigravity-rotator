@@ -324,6 +324,11 @@
   .monitor-pool-meta { font-size: 11px; color: var(--quiet); overflow-wrap: anywhere; }
   .monitor-kpi-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; min-width: 0; }
   .monitor-kpi { display: grid; gap: 2px; align-content: start; padding: 8px 9px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); min-width: 0; }
+  .monitor-kpi-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+  .monitor-kpi-head > .monitor-kpi-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .monitor-kpi-pill { font-size: 9.5px; font-weight: 600; line-height: 1.25; padding: 1px 6px; border-radius: 999px; white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums; background: var(--muted); color: var(--quiet); }
+  .monitor-kpi-pill.good { background: color-mix(in srgb, var(--healthy) 14%, transparent); color: var(--healthy); }
+  .monitor-kpi-pill.warn { background: color-mix(in srgb, var(--warning) 16%, transparent); color: var(--warning); }
   .monitor-kpi-label { font-size: 10.5px; color: var(--quiet); white-space: nowrap; }
   .monitor-kpi-val { font-size: 17px; font-weight: 700; line-height: 1.25; font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, monospace); font-variant-numeric: tabular-nums; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .monitor-kpi-unit { font-size: 11px; font-weight: 550; color: var(--quiet); margin-left: 3px; font-family: var(--orca-font-sans, "Geist", system-ui, sans-serif); }
@@ -1145,7 +1150,10 @@
         </div>
         <div class="monitor-kpi-grid">
           <div class="monitor-kpi">
-            <span class="monitor-kpi-label">今日已用（总 Token）</span>
+            <div class="monitor-kpi-head">
+              <span class="monitor-kpi-label">今日已用（总 Token）</span>
+              <span id="policy-codex-cache-hit" class="monitor-kpi-pill" hidden></span>
+            </div>
             <span id="policy-codex-used-main" class="monitor-kpi-val">—</span>
             <span id="policy-codex-used-sub" class="monitor-kpi-sub">—</span>
           </div>
@@ -1179,7 +1187,10 @@
         </div>
         <div class="monitor-kpi-grid">
           <div class="monitor-kpi">
-            <span class="monitor-kpi-label">今日已用（总 Token）</span>
+            <div class="monitor-kpi-head">
+              <span class="monitor-kpi-label">今日已用（总 Token）</span>
+              <span id="policy-agy-cache-hit" class="monitor-kpi-pill" hidden></span>
+            </div>
             <span id="policy-agy-used-main" class="monitor-kpi-val">—</span>
             <span id="policy-agy-used-sub" class="monitor-kpi-sub">—</span>
           </div>
@@ -2258,6 +2269,27 @@
     el.replaceChildren(...kids);
   }
 
+  function renderCacheHitPill(el, hitRate, cachedTokens, inputTokens) {
+    if (!Number.isFinite(hitRate)) {
+      el.hidden = true;
+      el.textContent = '';
+      el.title = '';
+      el.className = 'monitor-kpi-pill';
+      return '';
+    }
+    const pctNum = hitRate * 100;
+    const pctText = `${pctNum.toFixed(1)}%`;
+    const tone = pctNum >= 85 ? ' good' : pctNum < 60 ? ' warn' : '';
+    const tip = Number.isFinite(cachedTokens) && Number.isFinite(inputTokens)
+      ? `今日缓存命中 ${pctText}（${formatTokensCn(cachedTokens)} / ${formatTokensCn(inputTokens)} 输入）`
+      : `今日缓存命中 ${pctText}`;
+    el.hidden = false;
+    el.textContent = `缓存 ${pctText}`;
+    el.className = `monitor-kpi-pill${tone}`;
+    el.title = tip;
+    return tip;
+  }
+
   function renderCodexMonitorCard(pool, now) {
     const badgesEl = $('policy-codex-badges');
     const metaEl = $('policy-codex-meta');
@@ -2265,6 +2297,7 @@
     const remSub = $('policy-codex-rem-sub');
     const usedMain = $('policy-codex-used-main');
     const usedSub = $('policy-codex-used-sub');
+    const cacheHitEl = $('policy-codex-cache-hit');
     const intelEl = $('policy-codex-intel');
     if (!pool || typeof pool !== 'object') {
       badgesEl.replaceChildren();
@@ -2273,6 +2306,7 @@
       setPolicyAvgBar('policy-codex-weekly', 'policy-codex-weekly-fill', 'policy-codex-weekly-wrap', null);
       remMain.textContent = usedMain.textContent = '—';
       remSub.textContent = usedSub.textContent = '—';
+      renderCacheHitPill(cacheHitEl, null);
       renderMonitorIntelStrip(intelEl, null, now);
       return;
     }
@@ -2334,12 +2368,7 @@
     remSub.textContent = [`5h 可用 ${rem5}`, daysText].filter(Boolean).join(' · ');
 
     if (usage.available === true) {
-      const cacheHitPct = Number.isFinite(usage.todayCacheHitRate) ? `${(usage.todayCacheHitRate * 100).toFixed(1)}%` : '';
-      const cacheHitTip = cacheHitPct
-        ? (Number.isFinite(usage.todayCachedTokens) && Number.isFinite(usage.todayInputTokens)
-            ? `今日缓存命中 ${cacheHitPct}（${formatTokensCn(usage.todayCachedTokens)} / ${formatTokensCn(usage.todayInputTokens)}输入）`
-            : `今日缓存命中 ${cacheHitPct}`)
-        : '';
+      const cacheHitTip = renderCacheHitPill(cacheHitEl, usage.todayCacheHitRate, usage.todayCachedTokens, usage.todayInputTokens);
       usedMain.textContent = formatTokensCn(usage.todayTotalTokens);
       usedMain.title = [
         usage.stale === true
@@ -2353,7 +2382,6 @@
       const parts = [];
       if (Number.isFinite(usage.todayOauthTokens)) parts.push(`池 ${formatTokensCn(usage.todayOauthTokens)}`);
       if (Number.isFinite(usage.todayApiKeyTokens)) parts.push(`API ${formatTokensCn(usage.todayApiKeyTokens)}`);
-      if (cacheHitPct) parts.push(`缓存 ${cacheHitPct}`);
       if (Number.isFinite(usage.weekTotalTokens)) parts.push(`7日 ${formatTokensCn(usage.weekTotalTokens)}`);
       const subParts = [parts.join(' · ') || 'Cockpit 只读统计'];
       if (usage.partial === true) subParts.push('部分缓存未读');
@@ -2363,6 +2391,7 @@
         ? (usage.staleReason ? `旧缓存回退（${usage.staleReason}，非最新实时读数）` : '旧缓存回退（非最新实时读数）')
         : '';
     } else {
+      renderCacheHitPill(cacheHitEl, null);
       usedMain.textContent = '—';
       if (usage.stale === true) {
         if (usage.staleReason === 'day_rollover') {
@@ -2395,6 +2424,7 @@
     const remSub = $('policy-agy-rem-sub');
     const usedMain = $('policy-agy-used-main');
     const usedSub = $('policy-agy-used-sub');
+    const cacheHitEl = $('policy-agy-cache-hit');
     const intelEl = $('policy-agy-intel');
     if (!pool || typeof pool !== 'object') {
       badgesEl.replaceChildren();
@@ -2404,6 +2434,7 @@
       remMain.replaceChildren('—');
       usedMain.textContent = '—';
       remSub.textContent = usedSub.textContent = '—';
+      renderCacheHitPill(cacheHitEl, null);
       renderMonitorIntelStrip(intelEl, null, now);
       return;
     }
@@ -2475,12 +2506,7 @@
       } else {
         usedMain.textContent = formatTokensCn(usage.todayTotalTokens);
       }
-      const cacheHitPct = Number.isFinite(usage.todayCacheHitRate) ? `${(usage.todayCacheHitRate * 100).toFixed(1)}%` : '';
-      const cacheHitTip = cacheHitPct
-        ? (Number.isFinite(usage.todayCacheReadTokens) && Number.isFinite(usage.todayInputTokens)
-            ? `今日缓存命中 ${cacheHitPct}（${formatTokensCn(usage.todayCacheReadTokens)} / ${formatTokensCn(usage.todayInputTokens)}输入）`
-            : `今日缓存命中 ${cacheHitPct}`)
-        : '';
+      const cacheHitTip = renderCacheHitPill(cacheHitEl, usage.todayCacheHitRate, usage.todayCacheReadTokens, usage.todayInputTokens);
       usedMain.title = [
         usage.stale === true
           ? (usage.staleReason ? `旧缓存回退（${usage.staleReason}，非最新实时读数）` : '旧缓存回退（非最新实时读数）')
@@ -2494,7 +2520,6 @@
       const parts = [];
       if (Number.isFinite(usage.todayNeonTokens)) parts.push(`Neon ${formatTokensCn(usage.todayNeonTokens)}`);
       if (Number.isFinite(usage.todayHeliumTokens)) parts.push(`Helium ${formatTokensCn(usage.todayHeliumTokens)}`);
-      if (cacheHitPct) parts.push(`缓存 ${cacheHitPct}`);
       if (Number.isFinite(usage.weekTotalTokens)) {
         const weekSuffix = Number.isFinite(weekNeonEq) && weekNeonEq > 0 ? `（≈${formatTokensCn(weekNeonEq)} Neon）` : '';
         parts.push(`7日 ${formatTokensCn(usage.weekTotalTokens)}${weekSuffix}`);
@@ -2507,6 +2532,7 @@
         ? (usage.staleReason ? `旧缓存回退（${usage.staleReason}，非最新实时读数）` : '旧缓存回退（非最新实时读数）')
         : '';
     } else {
+      renderCacheHitPill(cacheHitEl, null);
       usedMain.replaceChildren('—');
       if (usage.stale === true) {
         if (usage.staleReason === 'day_rollover') {
