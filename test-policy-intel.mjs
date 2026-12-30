@@ -481,6 +481,39 @@ test('R3 P1-2 + P1-3 + P2-2: expired matchedEvent rejected, newer L1 invalidates
   const unanchored = await emptyIntel.reportIntel({ provider: 'codex', level: 'L3', summary: 'Late unanchored' });
   assert.equal(unanchored.accepted, false);
   assert.equal(unanchored.reason, 'stale_after_clear');
+
+  // 4) Reject borrowing 48h+ old L1 event without windowEndAt, reject spoofed basedOnEventAt > matchedAt + 60s, and rollback reportIntel on storage error
+  const oldL1At = t10 - 5 * DAY;
+  let failReportSet = false;
+  const guardStorage = makeMemoryStorage({}, {
+    onSet: async (k) => { if (failReportSet && k === 'rotator-policy-intel-state') throw new Error('IO_ERR'); },
+  });
+  const guardIntel = createResetIntel({
+    storage: guardStorage,
+    now: () => t10,
+    fetchFn: async (url) => {
+      if (!url.includes('codex-reset.com.cn')) return { ok: true, json: async () => ({ events: [], providers: {} }) };
+      return {
+        ok: true,
+        json: async () => [
+          { id: 'old-l1', type: 'announcement', createdAt: new Date(oldL1At).toISOString(), title: 'Ancient notice' },
+          { id: 'fresh-l2', type: 'note', createdAt: new Date(t10 - 30 * MINUTE).toISOString(), title: 'Fresh clue' },
+        ],
+      };
+    },
+  });
+  await guardIntel.refresh();
+  const borrowOldL1 = await guardIntel.reportIntel({ provider: 'codex', eventId: 'codex-reset-cn:old-l1', level: 'L3', summary: 'Revive 5d old L1' });
+  assert.equal(borrowOldL1.accepted, false);
+  assert.equal(borrowOldL1.reason, 'expired_or_invalid_evidence');
+  const spoofTime = await guardIntel.reportIntel({ provider: 'codex', eventId: 'codex-reset-cn:fresh-l2', basedOnEventAt: new Date(t10).toISOString(), level: 'L3', summary: 'Spoof newer timestamp' });
+  assert.equal(spoofTime.accepted, false);
+  assert.equal(spoofTime.reason, 'expired_or_invalid_evidence');
+  failReportSet = true;
+  const failedRep = await guardIntel.reportIntel({ provider: 'codex', eventId: 'codex-reset-cn:fresh-l2', level: 'L3', summary: 'Should not commit' });
+  assert.equal(failedRep.success, false);
+  assert.equal(failedRep.code, 'storage_error');
+  assert.equal(guardIntel.snapshot().activeReports.codex, null);
 });
 
 test('R3 P1-5: end-to-end Cockpit Pro 200 (session:null, weekly:60%) -> 8.4亿, mixed pool (Plus 5h=0 + Pro 200) not exhausted, dual-window max(5h,wk) recovery, fair refresh order, and account filters', async () => {
@@ -547,13 +580,25 @@ test('R3 P1-5: end-to-end Cockpit Pro 200 (session:null, weekly:60%) -> 8.4亿, 
   });
   await mon.evaluate({ allowDispatch: false });
   const snap = mon.snapshot();
-  // Mixed pool: Plus 5h=0 excluded, Pro 200 weekly 60% = 8.4亿 usable -> NOT exhausted!
+  // Mixed pool: Plus 5h=0 excluded from usableCount (1), yet kept in honest avgFiveHour (0%) and weekly capacity (112M + 840M = 952M)!
   assert.equal(snap.platforms.codex.usableCount, 1);
-  assert.equal(snap.platforms.codex.capacity.remainingWeeklyTokens, 840_000_000);
-  assert.equal(snap.platforms.codex.avgEffectiveRemaining, 60);
+  assert.equal(snap.platforms.codex.avgFiveHour, 0);
+  assert.equal(snap.platforms.codex.avgEffectiveRemaining, 30);
+  assert.equal(snap.platforms.codex.maxEffectiveRemaining, 60);
+  assert.equal(snap.platforms.codex.capacity.remainingFiveHourTokens, 840_000_000);
+  assert.equal(snap.platforms.codex.capacity.remainingWeeklyTokens, 952_000_000);
   assert.equal(snap.platforms.codex.hasHealthyUsableAccount, true);
   assert.equal(snap.platforms.codex.quarantinedCount, 2);
   assert.equal(snap.health, 'healthy');
+
+  // Honest 5h average & weekly capacity: 14 Plus (5h=0, wk=80) + 1 Plus (5h=100, wk=80) -> avgFiveHour === 7%, weekly === 16.8亿 (NOT 100% / 1.12亿!)
+  const coolingPool = summarizePlatformPool('codex', makeState([
+    ...Array.from({ length: 14 }, (_, i) => makeAccount(`cool-${i}`, 0, 80, { planType: 'plus' })),
+    makeAccount('fresh-1', 100, 80, { planType: 'plus' }),
+  ]), BASE_NOW);
+  assert.equal(coolingPool.usableCount, 1);
+  assert.equal(coolingPool.avgFiveHour, 7);
+  assert.equal(coolingPool.capacity.remainingWeeklyTokens, 1_680_000_000);
 
   // Dual-window depleted on single account -> nextRecoveryAt === Math.max(fhReset, wkReset)!
   const fhReset = BASE_NOW + 2 * HOUR;

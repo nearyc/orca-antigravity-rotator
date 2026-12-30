@@ -774,7 +774,12 @@ export function createResetIntel({
     dispatchedAuxEvents = Object.fromEntries(entries);
   }
 
-  function buildStoragePayload({ nextActiveReports = activeReports, nextClearedAt = clearedAt, nextClearGeneration = clearGeneration } = {}) {
+  function buildStoragePayload({
+    nextActiveReports = activeReports,
+    nextClearedAt = clearedAt,
+    nextClearGeneration = clearGeneration,
+    nextReviewedEventIds = reviewedEventIds,
+  } = {}) {
     pruneDispatchedMap();
     return {
       rulesVersion: INTEL_RULES_VERSION,
@@ -785,7 +790,7 @@ export function createResetIntel({
       clearedAt: nextClearedAt,
       clearGeneration: nextClearGeneration,
       lastSeenAccounts,
-      reviewedEventIds: reviewedEventIds.slice(-REVIEWED_IDS_LIMIT),
+      reviewedEventIds: nextReviewedEventIds.slice(-REVIEWED_IDS_LIMIT),
       dispatchedAuxEvents,
       dispatchedAuxEventIds: Object.keys(dispatchedAuxEvents).slice(-REVIEWED_IDS_LIMIT),
       averages,
@@ -1147,11 +1152,15 @@ export function createResetIntel({
       if (anyMatch) {
         const matchedPubAt = parseTimestamp(anyMatch.publishedAt ?? anyMatch.at);
         const matchedWinEnd = parseTimestamp(anyMatch.windowEndAt);
+        const isStaleLegacyL1 = anyMatch.level === 'L1'
+          && Number.isFinite(matchedPubAt)
+          && (at - matchedPubAt) > 48 * HOUR_MS;
         if (
           (Number.isFinite(matchedWinEnd) && matchedWinEnd <= at) ||
-          (Number.isFinite(matchedPubAt) && matchedPubAt > at + MAX_FUTURE_SKEW_MS)
+          (Number.isFinite(matchedPubAt) && matchedPubAt > at + MAX_FUTURE_SKEW_MS) ||
+          isStaleLegacyL1
         ) {
-          onLog(`辅会话研判被拒（原事件已过窗或远期越界）：${provider}`);
+          onLog(`辅会话研判被拒（原事件已过窗、陈旧 L1 或远期越界）：${provider}`);
           return { success: false, accepted: false, applied: false, reason: 'expired_or_invalid_evidence' };
         }
       }
@@ -1170,9 +1179,13 @@ export function createResetIntel({
     }
 
     const matchedAt = matchedEvent ? parseTimestamp(matchedEvent.publishedAt ?? matchedEvent.at) : null;
-    const evidenceAt = Number.isFinite(explicitBasedOn)
-      ? explicitBasedOn
-      : (Number.isFinite(matchedAt) ? matchedAt : null);
+    if (matchedEvent && Number.isFinite(matchedAt) && Number.isFinite(explicitBasedOn) && explicitBasedOn > matchedAt + MINUTE_MS) {
+      onLog(`辅会话研判被拒（伪造依据时间晚于匹配原帖）：${provider}`);
+      return { success: false, accepted: false, applied: false, reason: 'expired_or_invalid_evidence' };
+    }
+    const evidenceAt = matchedEvent && Number.isFinite(matchedAt)
+      ? (Number.isFinite(explicitBasedOn) ? Math.min(explicitBasedOn, matchedAt) : matchedAt)
+      : (Number.isFinite(explicitBasedOn) ? explicitBasedOn : null);
 
     // Reject late or ungrounded replies after clearAuxReport even when events[] is empty.
     const providerClearedAt = clearedAt[provider];
@@ -1234,13 +1247,23 @@ export function createResetIntel({
       judgedBy: 'aux',
     };
 
-    // Store aux verdicts independently in activeReports; NEVER mutate events[].
-    activeReports[provider] = report;
-    if (!reviewedEventIds.includes(eventId)) {
-      reviewedEventIds = [...reviewedEventIds, eventId].slice(-REVIEWED_IDS_LIMIT);
+    // Persist local copies FIRST without mutating memory; NEVER mutate events[].
+    const nextActiveReports = { ...activeReports, [provider]: report };
+    const nextReviewedEventIds = reviewedEventIds.includes(eventId)
+      ? reviewedEventIds
+      : [...reviewedEventIds, eventId].slice(-REVIEWED_IDS_LIMIT);
+    try {
+      await storage?.set?.(INTEL_STORAGE_KEY, buildStoragePayload({
+        nextActiveReports,
+        nextReviewedEventIds,
+      }));
+    } catch {
+      onLog(`辅会话研判落盘失败（写盘异常）：${provider}`);
+      return { success: false, accepted: false, applied: false, code: 'storage_error', reason: '保存辅会话研判失败' };
     }
 
-    await persist();
+    activeReports = nextActiveReports;
+    reviewedEventIds = nextReviewedEventIds;
     onLog(`辅会话研判落盘：${provider} → ${level}/${mode}（${confidence}分）`);
     onChanged();
     return { success: true, accepted: true, applied: true, report };

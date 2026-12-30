@@ -430,20 +430,22 @@ export function summarizePlatformPool(platform, state, at = Date.now(), staleMs 
     schedulableAccounts,
   } = selectMonitorEligibleAccounts(platform, state);
 
-  // Enforce per-account effective constraint: account is usable only if effectiveRemainingPct > 0.
+  // Keep cooling-down accounts (5h=0, weekly>0) in averages and weekly capacity;
+  // only exclude them from usableAccounts / usableCount (immediately available right now).
   const usableAccounts = [];
   const effectiveValues = [];
   const fiveHourValues = [];
   const weeklyValues = [];
   for (const acc of rawUsableAccounts) {
     const eff = computeAccountEffectivePct(platform, acc);
-    if (eff !== null && eff <= 0) continue;
-    usableAccounts.push(acc);
     if (eff !== null) effectiveValues.push(eff);
     const fhValid = acc.fiveHour && acc.fiveHour.valid !== false && Number.isFinite(acc.fiveHour.remaining);
     const wkValid = acc.weekly && acc.weekly.valid !== false && Number.isFinite(acc.weekly.remaining);
     if (fhValid) fiveHourValues.push(acc.fiveHour.remaining);
     if (wkValid) weeklyValues.push(acc.weekly.remaining);
+    if (eff === null || eff > 0) {
+      usableAccounts.push(acc);
+    }
   }
   const usableCount = usableAccounts.length;
 
@@ -457,7 +459,7 @@ export function summarizePlatformPool(platform, state, at = Date.now(), staleMs 
 
   const snapshotAt = resolveSnapshotAt(state);
   const stale = snapshotAt === null || (at - snapshotAt) > staleMs;
-  const capacity = estimatePoolCapacity(platform, usableAccounts, calibration);
+  const capacity = estimatePoolCapacity(platform, rawUsableAccounts, calibration);
   const rawUsage = options?.usage && typeof options.usage === 'object' ? options.usage : { available: false };
   const estimatedDaysLeft = computeEstimatedDaysLeft(platform, capacity, rawUsage, calibration);
   let usage = { ...rawUsage, estimatedDaysLeft };
@@ -635,7 +637,10 @@ function nextExhaustedHysteresis(wasExhausted, pool) {
   const recoveryMetric = pool.avgEffectiveRemaining !== null && pool.avgEffectiveRemaining !== undefined
     ? pool.avgEffectiveRemaining
     : (pool.avgFiveHour !== null ? pool.avgFiveHour : pool.avgWeekly);
-  const reachedRecovery = pool.usableCount > 0 && recoveryMetric !== null && recoveryMetric >= 25;
+  const reachedRecovery = pool.usableCount > 0 && (
+    (recoveryMetric !== null && recoveryMetric >= 25) ||
+    (pool.maxEffectiveRemaining !== null && pool.maxEffectiveRemaining >= 25 && pool.hasHealthyUsableAccount)
+  );
   if (wasExhausted) {
     // Strict hysteresis deadband: MUST stay exhausted throughout 10..24% until >= 25%!
     return !reachedRecovery;
