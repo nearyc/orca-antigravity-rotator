@@ -3153,26 +3153,26 @@ test('R8 P1-1 + P2-3 + P2-4: fail-closed O(N) KV redactor (Cookie, unquoted base
   }
 });
 
-test('R10 P1-1 + P2-1: Cookie hws-semicolon lookahead across all exits and empty/unclosed-outer-quote multiline normalization', async (t) => {
-  // 1) P1-1: Cookie quoted values & redacted markers with space/tab before ';' continuation
-  const continuationCases = [
-    'Cookie: "sid=DEMO_A" ; session=DEMO_B',
-    "Cookie: 'sid=DEMO_A'\t; sid=DEMO_B",
-    'Cookie: "[REDACTED]" ; session=DEMO_B',
-    "Cookie: '[REDACTED]'\t; sid=DEMO_B",
-    'Cookie: "sid=DEMO_A"\t; session=DEMO_B',
-    "Cookie: 'sid=DEMO_A' ; sid=DEMO_B",
-    'Cookie: "[REDACTED]"\t; sid=DEMO_B',
-    "Cookie: '[REDACTED]' ; session=DEMO_B",
+test('R10/R11 P1-1 + P2-1: shared 8-case Cookie hws-semicolon matrix, two-layer multiline JSON/KV redaction, all exits & raw storage', async (t) => {
+  // 1) Shared 8-case Cookie continuation matrix (unit + double-clean idempotency)
+  const COOKIE_CONTINUATION_CASES = [
+    { label: 'C1_OK', input: 'Cookie: "sid=DEMO_A" ; session=DEMO_B' },
+    { label: 'C2_OK', input: "Cookie: 'sid=DEMO_A'\t; sid=DEMO_B" },
+    { label: 'C3_OK', input: 'Cookie: "[REDACTED]" ; session=DEMO_B' },
+    { label: 'C4_OK', input: "Cookie: '[REDACTED]'\t; sid=DEMO_B" },
+    { label: 'C5_OK', input: 'Cookie: "sid=DEMO_A"\t; session=DEMO_B' },
+    { label: 'C6_OK', input: "Cookie: 'sid=DEMO_A' ; sid=DEMO_B" },
+    { label: 'C7_OK', input: 'Cookie: "[REDACTED]"\t; sid=DEMO_B' },
+    { label: 'C8_OK', input: "Cookie: '[REDACTED]' ; session=DEMO_B" },
   ];
-  for (const sample of continuationCases) {
-    assert.equal(redactSensitiveText(sample), 'Cookie: "[REDACTED]"', `redact failed for ${JSON.stringify(sample)}`);
-    const c1 = cleanRedactedText(sample);
+  for (const { label, input } of COOKIE_CONTINUATION_CASES) {
+    assert.equal(redactSensitiveText(input), 'Cookie: "[REDACTED]"', `redact failed for ${label}: ${JSON.stringify(input)}`);
+    const c1 = cleanRedactedText(input);
     const c2 = cleanRedactedText(c1);
     assert.equal(c1, 'Cookie: "[REDACTED]"');
     assert.strictEqual(c2, c1);
     for (const needle of ['DEMO_A', 'DEMO_B', 'session=', 'sid=']) {
-      assert.equal(c2.includes(needle), false, `${sample} leaked ${needle}`);
+      assert.equal(c2.includes(needle), false, `${label} leaked ${needle}`);
     }
   }
   // Positive controls: standalone quoted Cookie / redacted marker followed by safe text or JSON comma stays intact
@@ -3180,7 +3180,7 @@ test('R10 P1-1 + P2-1: Cookie hws-semicolon lookahead across all exits and empty
   assert.equal(redactSensitiveText('{"cookie": "a=1", "ok": true}'), '{"cookie": "[REDACTED]", "ok": true}');
   assert.equal(cleanRedactedText(cleanRedactedText('Cookie: "[REDACTED]" safe tail')), 'Cookie: "[REDACTED]" safe tail');
 
-  // 2) P2-1: Empty sensitive KV followed by non-empty line & unclosed outer quote across lines
+  // 2) R10 P2-1 empty-line & unclosed-outer-quote controls
   const emptyCookie1 = cleanRedactedText('Cookie:\nsafe tail');
   const emptyCookie2 = cleanRedactedText(emptyCookie1);
   assert.equal(emptyCookie1, 'Cookie: "[REDACTED]" safe tail');
@@ -3221,7 +3221,47 @@ test('R10 P1-1 + P2-1: Cookie hws-semicolon lookahead across all exits and empty
   assert.equal(cleanRedactedText('note ends with token='), 'note ends with token=');
   assert.equal(cleanRedactedText('note="Cookie: sid=DEMO_A; a=1" tail=ok'), 'note="Cookie: [REDACTED]" tail=ok');
 
-  // 3) Full multi-exit propagation for P1-1 semicolon-continuation samples (fits within 160-char main push reason cap)
+  // 3) R11 P1-1 unit checks: valid multiline JSON, CRLF JSON, embedded JSON, truncated JSON, nested container, folded Cookie
+  const multilineCases = [
+    { label: 'S_LF_OK', input: '{"access_token":\n  "DEMO_A",\n  "safe": "S_LF_OK"}', leaks: ['DEMO_A'] },
+    { label: 'S_CRLF_OK', input: '{"cookie":\r\n  "sid=DEMO_B",\r\n  "safe": "S_CRLF_OK"}', leaks: ['DEMO_B', 'sid='] },
+    { label: 'S_EMB_OK', input: 'ctx {"access_token":\n  "DEMO_A", "cookie":\r\n  "sid=DEMO_B",\n  "safe": "S_EMB_OK"}', leaks: ['DEMO_A', 'DEMO_B', 'sid='] },
+    { label: 'S_TRUNC_OK', input: 'ctx {"access_token":\n  "DEMO_TRUNC\nS_TRUNC_OK', leaks: ['DEMO_TRUNC'] },
+    { label: 'S_FOLD_OK', input: 'Cookie:\n  sid=DEMO_FOLD; a=1\nS_FOLD_OK', leaks: ['DEMO_FOLD', 'sid='] },
+    { label: 'S_EMPTY_OK', input: 'Cookie:\nS_EMPTY_OK', leaks: [] },
+    { label: 'S_UNCLOSED_OK', input: 'note="Cookie: sid=DEMO_UNCLOSED\nS_UNCLOSED_OK', leaks: ['DEMO_UNCLOSED', 'sid='] },
+  ];
+  // Standalone EOF truncation & nested JSON container checks
+  const truncEof = redactSensitiveText('ctx {"access_token":\n  "DEMO_TRUNC');
+  assert.equal(truncEof.includes('DEMO_TRUNC'), false);
+  assert.strictEqual(cleanRedactedText(cleanRedactedText('ctx {"access_token":\n  "DEMO_TRUNC')), cleanRedactedText('ctx {"access_token":\n  "DEMO_TRUNC'));
+  const nestedArr = redactSensitiveText('{"access_token": ["DEMO_NESTED"], "safe": "S_ARR_OK"}');
+  assert.equal(nestedArr.includes('DEMO_NESTED'), false);
+  assert.equal(nestedArr.includes('S_ARR_OK'), true);
+  // Malformed JSON where next line is another key must not swallow the next key
+  const nextJsonKey = redactSensitiveText('{"access_token":\n  "safe": "KEEP_KEY_OK"}');
+  assert.equal(nextJsonKey.includes('KEEP_KEY_OK'), true);
+  // Folded Cookie header with sensitive sub-key still consumed wholly
+  const foldedSubKey = cleanRedactedText('Cookie:\n  token=DEMO_A; sid=DEMO_B\nS_FOLD_SUB_OK');
+  assert.equal(foldedSubKey.includes('DEMO_A'), false);
+  assert.equal(foldedSubKey.includes('DEMO_B'), false);
+  assert.equal(foldedSubKey.includes('S_FOLD_SUB_OK'), true);
+  assert.strictEqual(cleanRedactedText(foldedSubKey), foldedSubKey);
+
+  for (const mc of multilineCases) {
+    const r1 = redactSensitiveText(mc.input);
+    const c1 = cleanRedactedText(mc.input);
+    const c2 = cleanRedactedText(c1);
+    assert.strictEqual(c2, c1, `${mc.label} not idempotent`);
+    assert.equal(r1.includes(mc.label), true, `${mc.label} missing in redactSensitiveText`);
+    assert.equal(c1.includes(mc.label), true, `${mc.label} missing in cleanRedactedText`);
+    for (const needle of mc.leaks) {
+      assert.equal(r1.includes(needle), false, `${mc.label} redact leaked ${needle}`);
+      assert.equal(c2.includes(needle), false, `${mc.label} clean leaked ${needle}`);
+    }
+  }
+
+  // 4) Full multi-exit + raw storage verification: 2 batches covering all 8/8 COOKIE_CONTINUATION_CASES (each <= 160 chars)
   const r10Sends = [];
   const r10Store = makeMemoryStorage();
   const r10Disp = createSessionDispatcher({
@@ -3247,51 +3287,100 @@ test('R10 P1-1 + P2-1: Cookie hws-semicolon lookahead across all exits and empty
   const r10Started = await r10Srv.start();
   t.after(() => r10Srv.stop());
   const r10Base = `http://127.0.0.1:${r10Started.port}`;
+  const REC_KEY = 'rotator-policy-recommendation-state';
 
-  const r10Samples = [
-    'Cookie: "sid=DEMO_A" ; session=DEMO_B',
-    "Cookie: 'sid=DEMO_A'\t; sid=DEMO_B",
-    'Cookie: "[REDACTED]" ; session=DEMO_B',
-    "Cookie: '[REDACTED]'\t; sid=DEMO_B",
-    'R10_TAIL safe=ok',
-  ].join('\n');
+  const batches = [COOKIE_CONTINUATION_CASES.slice(0, 4), COOKIE_CONTINUATION_CASES.slice(4, 8)];
+  for (let bIdx = 0; bIdx < batches.length; bIdx += 1) {
+    const batch = batches[bIdx];
+    const batchText = batch.map((c) => `${c.label} ${c.input}`).join('\n');
+    const mainTag = `R10B${bIdx}_M`;
+    const httpTag = `R10B${bIdx}_H`;
+    const mcpTag = `R10B${bIdx}_P`;
+    const sendsBefore = r10Sends.length;
 
-  await r10Mon.setRecommendation(
-    { astra: 2, reason: `R10_MAIN\n${r10Samples}`, source: 'manual', notifyMain: true },
-    { allowManualOverride: true },
-  );
-  const r10HttpRec = await (await fetch(`${r10Base}/recommendation`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ astra: 3, reason: `R10_HTTP\n${r10Samples}` }),
-  })).json();
-  const r10HttpMon = await (await fetch(`${r10Base}/monitor`)).text();
-  const r10Mcp = await (await fetch(`${r10Base}/mcp`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      jsonrpc: '2.0', id: 1, method: 'tools/call',
-      params: { name: 'rotator_set_recommendation', arguments: { astra: 4, reason: `R10_MCP\n${r10Samples}` } },
-    }),
-  })).json();
-  const r10McpParsed = JSON.parse(r10Mcp.result.content[0].text);
-  const r10Recleaned = cleanRedactedText(r10McpParsed.recommendation.reason);
-  assert.strictEqual(cleanRedactedText(r10Recleaned), r10Recleaned);
-  assert.equal(r10Recleaned.includes(']]'), false);
+    await r10Mon.setRecommendation(
+      { astra: 2 + bIdx, reason: `${mainTag}\n${batchText}`, source: 'manual', notifyMain: true },
+      { allowManualOverride: true },
+    );
+    const httpRec = await (await fetch(`${r10Base}/recommendation`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ astra: 3 + bIdx, reason: `${httpTag}\n${batchText}` }),
+    })).json();
+    const httpMon = await (await fetch(`${r10Base}/monitor`)).text();
+    const mcp = await (await fetch(`${r10Base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: bIdx + 1, method: 'tools/call',
+        params: { name: 'rotator_set_recommendation', arguments: { astra: 4 + bIdx, reason: `${mcpTag}\n${batchText}` } },
+      }),
+    })).json();
+    const mcpParsed = JSON.parse(mcp.result.content[0].text);
+    const recleaned = cleanRedactedText(mcpParsed.recommendation.reason);
+    const rawStored = await r10Store.get(REC_KEY);
+    const rawStoredStr = JSON.stringify(rawStored);
+    const batchSends = r10Sends.slice(sendsBefore);
 
-  assert.equal(r10Sends.some((s) => s.to === 'bot:leader' && s.stdin.includes('R10_MAIN') && s.stdin.includes('R10_TAIL') && s.stdin.includes('safe=ok')), true);
-  assert.equal(r10HttpRec.recommendation.reason.includes('R10_HTTP'), true);
-  assert.equal(r10McpParsed.recommendation.reason.includes('R10_MCP'), true);
-  for (const label of ['R10_TAIL', 'safe=ok']) {
-    assert.equal(r10McpParsed.recommendation.reason.includes(label), true, `MCP missing ${label}`);
-    assert.equal(r10Recleaned.includes(label), true, `recleaned missing ${label}`);
-    assert.equal(r10HttpRec.recommendation.reason.includes(label), true, `HTTP rec missing ${label}`);
-    assert.equal(r10HttpMon.includes(label), true, `HTTP monitor missing ${label}`);
-    assert.equal(r10Sends.some((s) => s.to === 'bot:leader' && s.stdin.includes(label)), true, `main stdin missing ${label}`);
-    assert.equal(r10Mon.snapshot().recommendationHistory.some((h) => h.reason.includes(label)), true, `history missing ${label}`);
+    assert.strictEqual(cleanRedactedText(recleaned), recleaned);
+    assert.equal(recleaned.includes(']]'), false);
+    assert.ok(rawStored && typeof rawStored === 'object');
+    assert.equal(batchSends.some((s) => s.to === 'bot:leader' && s.stdin.includes(mainTag)), true);
+    assert.equal(httpRec.recommendation.reason.includes(httpTag), true);
+    assert.equal(mcpParsed.recommendation.reason.includes(mcpTag), true);
+    for (const { label } of batch) {
+      assert.equal(batchSends.some((s) => s.to === 'bot:leader' && s.stdin.includes(label)), true, `batch ${bIdx} stdin missing ${label}`);
+      assert.equal(httpRec.recommendation.reason.includes(label), true, `batch ${bIdx} HTTP rec missing ${label}`);
+      assert.equal(httpMon.includes(label), true, `batch ${bIdx} HTTP monitor missing ${label}`);
+      assert.equal(mcpParsed.recommendation.reason.includes(label), true, `batch ${bIdx} MCP missing ${label}`);
+      assert.equal(recleaned.includes(label), true, `batch ${bIdx} recleaned missing ${label}`);
+      assert.equal(r10Mon.snapshot().recommendationHistory.some((h) => h.reason.includes(label)), true, `batch ${bIdx} history missing ${label}`);
+      assert.equal(rawStoredStr.includes(label), true, `batch ${bIdx} raw storage missing ${label}`);
+    }
+    const batchAll = JSON.stringify({ batchSends, httpRec, httpMon, mcpParsed, recleaned, rawStoredStr, snap: r10Mon.snapshot() });
+    for (const needle of ['DEMO_A', 'DEMO_B', 'session=', 'sid=']) {
+      assert.equal(batchAll.includes(needle), false, `batch ${bIdx} leaked needle ${needle}`);
+    }
   }
-  const r10All = JSON.stringify({ r10Sends, r10HttpRec, r10HttpMon, r10McpParsed, r10Recleaned, snap: r10Mon.snapshot() });
-  for (const needle of ['DEMO_A', 'DEMO_B', 'session=', 'sid=']) {
-    assert.equal(r10All.includes(needle), false, `R10 leaked needle ${needle}`);
+
+  // 5) Full multi-exit + raw storage verification for all R11 multiline JSON/CRLF/folded/empty/unclosed cases
+  for (let mIdx = 0; mIdx < multilineCases.length; mIdx += 1) {
+    const mc = multilineCases[mIdx];
+    const sendsBefore = r10Sends.length;
+    await r10Mon.setRecommendation(
+      { astra: 1 + (mIdx % 5), reason: mc.input, source: 'manual', notifyMain: true },
+      { allowManualOverride: true },
+    );
+    const httpRec = await (await fetch(`${r10Base}/recommendation`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ astra: 2 + (mIdx % 5), reason: mc.input }),
+    })).json();
+    const httpMon = await (await fetch(`${r10Base}/monitor`)).text();
+    const mcp = await (await fetch(`${r10Base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 100 + mIdx, method: 'tools/call',
+        params: { name: 'rotator_set_recommendation', arguments: { astra: 3 + (mIdx % 5), reason: mc.input } },
+      }),
+    })).json();
+    const mcpParsed = JSON.parse(mcp.result.content[0].text);
+    const recleaned = cleanRedactedText(mcpParsed.recommendation.reason);
+    const rawStoredStr = JSON.stringify(await r10Store.get(REC_KEY));
+    const caseSends = r10Sends.slice(sendsBefore);
+
+    assert.strictEqual(cleanRedactedText(recleaned), recleaned, `${mc.label} MCP reclean not idempotent`);
+    assert.equal(caseSends.some((s) => s.to === 'bot:leader' && s.stdin.includes(mc.label)), true, `${mc.label} stdin missing label`);
+    assert.equal(httpRec.recommendation.reason.includes(mc.label), true, `${mc.label} HTTP rec missing label`);
+    assert.equal(httpMon.includes(mc.label), true, `${mc.label} HTTP monitor missing label`);
+    assert.equal(mcpParsed.recommendation.reason.includes(mc.label), true, `${mc.label} MCP missing label`);
+    assert.equal(r10Mon.snapshot().recommendationHistory.some((h) => h.reason.includes(mc.label)), true, `${mc.label} history missing label`);
+    assert.equal(rawStoredStr.includes(mc.label), true, `${mc.label} raw storage missing label`);
+
+    const caseAll = JSON.stringify({ caseSends, httpRec, httpMon, mcpParsed, recleaned, rawStoredStr, snap: r10Mon.snapshot() });
+    for (const needle of ['DEMO_A', 'DEMO_B', 'DEMO_TRUNC', 'DEMO_FOLD', 'DEMO_UNCLOSED', 'sid=']) {
+      assert.equal(caseAll.includes(needle), false, `${mc.label} leaked needle ${needle}`);
+    }
   }
 });

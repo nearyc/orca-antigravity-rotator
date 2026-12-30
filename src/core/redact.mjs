@@ -139,6 +139,61 @@ function isCookieStandaloneEnd(rest, endIdx, scanState) {
   return true;
 }
 
+function consumeCookieValue(rest, scanState) {
+  const inQuote = scanState.inDouble || scanState.inSingle;
+  let endRel = rest.length;
+  let foundOuterClose = false;
+  let localDouble = false;
+  let localSingle = false;
+  let localBraces = 0;
+  let localBrackets = 0;
+  let localParens = 0;
+  for (let i = 0; i < rest.length; i += 1) {
+    const ch = rest[i];
+    if (ch === '\\') {
+      if (i + 1 < rest.length) i += 1;
+      continue;
+    }
+    if (inQuote) {
+      if ((scanState.inDouble && ch === '"') || (scanState.inSingle && ch === "'")) {
+        endRel = i;
+        foundOuterClose = true;
+        break;
+      }
+      continue;
+    }
+    if (localDouble) {
+      if (ch === '"') localDouble = false;
+      continue;
+    }
+    if (localSingle) {
+      if (ch === "'") localSingle = false;
+      continue;
+    }
+    if (ch === '"') { localDouble = true; continue; }
+    if (ch === "'") { localSingle = true; continue; }
+    if (ch === '{') { localBraces += 1; continue; }
+    if (ch === '[') { localBrackets += 1; continue; }
+    if (ch === '(') { localParens += 1; continue; }
+    if (ch === '}') {
+      if (localBraces > 0) localBraces -= 1;
+      else if (scanState.outerBraces > 0) { endRel = i; break; }
+      continue;
+    }
+    if (ch === ']') {
+      if (localBrackets > 0) localBrackets -= 1;
+      else if (scanState.outerBrackets > 0) { endRel = i; break; }
+      continue;
+    }
+    if (ch === ')') {
+      if (localParens > 0) localParens -= 1;
+      else if (scanState.outerParens > 0) { endRel = i; break; }
+      continue;
+    }
+  }
+  return { endRel, foundOuterClose };
+}
+
 function redactKvLine(line) {
   if (!line) return line;
   let out = '';
@@ -194,56 +249,7 @@ function redactKvLine(line) {
         }
       }
       // (d) Full Cookie consumption tracking local quotes & nested brackets until paired outer boundary or EOL
-      let endRel = rest.length;
-      let foundOuterClose = false;
-      let localDouble = false;
-      let localSingle = false;
-      let localBraces = 0;
-      let localBrackets = 0;
-      let localParens = 0;
-      for (let i = 0; i < rest.length; i += 1) {
-        const ch = rest[i];
-        if (ch === '\\') {
-          if (i + 1 < rest.length) i += 1;
-          continue;
-        }
-        if (inQuote) {
-          if ((scanState.inDouble && ch === '"') || (scanState.inSingle && ch === "'")) {
-            endRel = i;
-            foundOuterClose = true;
-            break;
-          }
-          continue;
-        }
-        if (localDouble) {
-          if (ch === '"') localDouble = false;
-          continue;
-        }
-        if (localSingle) {
-          if (ch === "'") localSingle = false;
-          continue;
-        }
-        if (ch === '"') { localDouble = true; continue; }
-        if (ch === "'") { localSingle = true; continue; }
-        if (ch === '{') { localBraces += 1; continue; }
-        if (ch === '[') { localBrackets += 1; continue; }
-        if (ch === '(') { localParens += 1; continue; }
-        if (ch === '}') {
-          if (localBraces > 0) localBraces -= 1;
-          else if (scanState.outerBraces > 0) { endRel = i; break; }
-          continue;
-        }
-        if (ch === ']') {
-          if (localBrackets > 0) localBrackets -= 1;
-          else if (scanState.outerBrackets > 0) { endRel = i; break; }
-          continue;
-        }
-        if (ch === ')') {
-          if (localParens > 0) localParens -= 1;
-          else if (scanState.outerParens > 0) { endRel = i; break; }
-          continue;
-        }
-      }
+      const { endRel, foundOuterClose } = consumeCookieValue(rest, scanState);
       if (inQuote) {
         const outerQuote = scanState.inDouble ? '"' : "'";
         out += foundOuterClose ? '[REDACTED]' : `[REDACTED]${outerQuote}`;
@@ -303,18 +309,117 @@ function redactKvLine(line) {
   return out;
 }
 
+function redactCrossLineValue(nextLine, { isCookie, keyIndent, keyLineState }) {
+  const indentLen = nextLine.match(/^[ \t]*/)[0].length;
+  const indent = nextLine.slice(0, indentLen);
+  const trimmedNext = nextLine.slice(indentLen);
+  if (!trimmedNext) return null;
+
+  const first = trimmedNext[0];
+  // Case A: cross-line quoted value (embedded / truncated JSON; does not require deeper indent)
+  if (first === '"' || first === "'") {
+    const closeIdx = findUnescapedQuote(trimmedNext, first, 1);
+    if (closeIdx > 0 && /^[ \t]*:/.test(trimmedNext.slice(closeIdx + 1))) {
+      return null; // Next JSON property key, not a value for the preceding key
+    }
+    if (isCookie && closeIdx > 0 && !isCookieStandaloneEnd(trimmedNext, closeIdx + 1, keyLineState)) {
+      const { endRel } = consumeCookieValue(trimmedNext, keyLineState);
+      return `${indent}"[REDACTED]"${trimmedNext.slice(endRel)}`;
+    }
+    if (closeIdx > 0) {
+      return `${indent}${first}[REDACTED]${first}${trimmedNext.slice(closeIdx + 1)}`;
+    }
+    return `${indent}${first}[REDACTED]${first}`;
+  }
+
+  // Case B: strictly deeper indented unquoted continuation value (e.g. YAML / folded Cookie header)
+  if (indentLen <= keyIndent) return null;
+  if (first === '}' || first === ']' || first === ')') return null;
+  if (!isCookie && SENSITIVE_ASSIGN_START_RE.test(trimmedNext)) return null;
+  if (REDACTED_MARKER_RE.test(trimmedNext) || COOKIE_QUOTED_MARKER_RE.test(trimmedNext)) return null;
+
+  if (isCookie) {
+    const { endRel } = consumeCookieValue(trimmedNext, keyLineState);
+    return `${indent}"[REDACTED]"${trimmedNext.slice(endRel)}`;
+  }
+  const stopIdx = trimmedNext.search(UNQUOTED_STOP_RE);
+  const endRel = stopIdx === -1 ? trimmedNext.length : stopIdx;
+  return `${indent}[REDACTED]${trimmedNext.slice(endRel)}`;
+}
+
 function redactKvSecrets(text) {
   const parts = text.split(/(\r\n|\n|\r)/);
   for (let i = 0; i < parts.length; i += 2) {
     parts[i] = redactKvLine(parts[i]);
+    const trimmedEnd = parts[i].trimEnd();
+    const trailingMatch = TRAILING_EMPTY_SENSITIVE_KV_RE.exec(trimmedEnd);
+    if (!trailingMatch) continue;
+
+    let nextIdx = i + 2;
+    while (nextIdx < parts.length && !parts[nextIdx].trim()) nextIdx += 2;
+    if (nextIdx >= parts.length) continue;
+
+    const isCookie = COOKIE_KEY_PREFIX_RE.test(trailingMatch[1]);
+    const keyIndent = parts[i].match(/^[ \t]*/)[0].length;
+    const keyLineState = { inDouble: false, inSingle: false, outerBraces: 0, outerBrackets: 0, outerParens: 0 };
+    advanceScanState(parts[i], 0, parts[i].length, keyLineState);
+
+    const updatedNext = redactCrossLineValue(parts[nextIdx], { isCookie, keyIndent, keyLineState });
+    if (updatedNext !== null) parts[nextIdx] = updatedNext;
   }
   return parts.join('');
 }
 
-export function redactSensitiveText(value) {
+function hasSensitiveContainerValue(value, depth = 0) {
+  if (depth > 24 || value === null || typeof value !== 'object') return false;
+  for (const [k, v] of Object.entries(value)) {
+    if (SENSITIVE_KEY_NAME_RE.test(k) && v !== null && typeof v === 'object') return true;
+    if (hasSensitiveContainerValue(v, depth + 1)) return true;
+  }
+  return false;
+}
+
+function redactValueInternal(value, depth = 0, maxDepth = 24, jsonDepth = 0) {
+  if (depth > maxDepth) return '[TRUNCATED]';
+  if (typeof value === 'string') return redactSensitiveText(value, { jsonDepth });
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((item) => redactValueInternal(item, depth + 1, maxDepth, jsonDepth));
+  const out = {};
+  for (const [key, val] of Object.entries(value)) {
+    out[key] = SENSITIVE_KEY_NAME_RE.test(key) ? '[REDACTED]' : redactValueInternal(val, depth + 1, maxDepth, jsonDepth);
+  }
+  return out;
+}
+
+export function redactSensitiveText(value, { jsonDepth = 0 } = {}) {
   if (value === null || value === undefined) return '';
   let text = String(value).replace(CTRL_MULTILINE_RE, '');
   if (!text) return '';
+
+  // Layer 1: Valid whole JSON containers (multiline, nested sensitive containers, or unicode-escaped keys)
+  if (jsonDepth < 2) {
+    const trimmed = text.trim();
+    const isJsonContainer =
+      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+      (trimmed.startsWith('[') && trimmed.endsWith(']'));
+    if (isJsonContainer) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (
+          parsed !== null &&
+          typeof parsed === 'object' &&
+          (/[\r\n]|\\u[0-9a-fA-F]{4}/.test(trimmed) || hasSensitiveContainerValue(parsed))
+        ) {
+          const origJson = JSON.stringify(parsed);
+          const redactedObj = redactValueInternal(parsed, 0, 24, jsonDepth + 1);
+          const redactedJson = JSON.stringify(redactedObj);
+          if (redactedJson !== origJson) return redactedJson;
+        }
+      } catch {
+        // Not valid JSON; fall through to inline/cross-line scanners.
+      }
+    }
+  }
 
   // Strip query strings, fragments, credentials, and reject sensitive paths in inline URLs.
   text = text.replace(URL_IN_TEXT_RE, (rawUrl) => {
@@ -335,15 +440,7 @@ export function redactSensitiveText(value) {
 }
 
 export function redactValue(value, depth = 0, maxDepth = 24) {
-  if (depth > maxDepth) return '[TRUNCATED]';
-  if (typeof value === 'string') return redactSensitiveText(value);
-  if (value === null || value === undefined || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map((item) => redactValue(item, depth + 1, maxDepth));
-  const out = {};
-  for (const [key, val] of Object.entries(value)) {
-    out[key] = SENSITIVE_KEY_NAME_RE.test(key) ? '[REDACTED]' : redactValue(val, depth + 1, maxDepth);
-  }
-  return out;
+  return redactValueInternal(value, depth, maxDepth, 0);
 }
 
 export function cleanRedactedText(value, maxLen = null) {
@@ -355,6 +452,8 @@ export function cleanRedactedText(value, maxLen = null) {
   for (let i = 0; i < lines.length - 1; i += 1) {
     const m = TRAILING_EMPTY_SENSITIVE_KV_RE.exec(lines[i]);
     if (!m) continue;
+    // Skip padding when Layer 2 already redacted the following cross-line value in place.
+    if (REDACTED_MARKER_RE.test(lines[i + 1])) continue;
     const isCookie = COOKIE_KEY_PREFIX_RE.test(m[1]);
     if (!isCookie && SENSITIVE_ASSIGN_START_RE.test(lines[i + 1])) continue;
     const lineState = { inDouble: false, inSingle: false, outerBraces: 0, outerBrackets: 0, outerParens: 0 };
