@@ -480,14 +480,16 @@ export function createWorker(orca, {
     )),
   ];
 
-  void antigravity.refresh(false, false);
-  if (codexAutoActive) void codex.refresh(false, false);
+  const agyInit = antigravity.refresh(false, false);
+  const codexInit = codexAutoActive ? codex.refresh(false, false) : null;
   if (run === runOrca || dshProfilesDir) void deepseek.refresh();
   if (policyEngine) {
-    void policyEngine.ready.then(() => {
+    void policyEngine.ready.then(async () => {
       if (workerDisposed) return;
       rescheduleIntelTimer();
-      void policyEngine.evaluate({ allowDispatch: false });
+      await Promise.allSettled(codexInit ? [agyInit, codexInit] : [agyInit]);
+      if (workerDisposed) return;
+      await policyEngine.evaluate({ allowDispatch: false });
       if (run === runOrca && policyEngine.getConfig()?.enabled) {
         void policyEngine.refreshIntel();
       }

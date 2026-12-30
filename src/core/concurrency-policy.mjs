@@ -196,18 +196,25 @@ export function summarizePlatformPool(platform, state, at = Date.now(), staleMs 
   const fiveHourValues = [];
   const weeklyValues = [];
 
+  const managedMode = platform === 'codex'
+    ? Boolean(state?.cockpitManaged || state?.managedMode)
+    : false;
+
   for (const acc of accounts) {
     if (!acc || typeof acc !== 'object') continue;
     if (acc.skipped === true || acc.excluded === true) continue;
     if (isApiKeyAccount(acc)) continue;
-    if (acc.valid === false) continue;
 
-    eligibleCount += 1;
     if (isQuarantinedAccount(acc, state)) {
       quarantinedCount += 1;
+      if (!managedMode || acc.inApiPool !== false) eligibleCount += 1;
       continue;
     }
 
+    if (managedMode && acc.inApiPool === false) continue;
+    if (acc.valid === false) continue;
+
+    eligibleCount += 1;
     usableCount += 1;
     const fhValid = acc.fiveHour && acc.fiveHour.valid !== false && Number.isFinite(acc.fiveHour.remaining);
     const wkValid = acc.weekly && acc.weekly.valid !== false && Number.isFinite(acc.weekly.remaining);
@@ -257,7 +264,7 @@ export function summarizePlatformPool(platform, state, at = Date.now(), staleMs 
     bottleneckPct,
     nextRecoveryAt: Number.isFinite(state?.poolSummary?.nextRecoveryAt) ? state.poolSummary.nextRecoveryAt : null,
     q1Blocked,
-    managedMode: Boolean(state?.cockpitManaged),
+    managedMode,
     hasApiFallback: hasEffectiveApiFallback(platform, state),
     snapshotAt,
     stale,
@@ -721,11 +728,17 @@ export function createConcurrencyPolicy({
 
   async function read() {
     await ready;
+    if (lastEval.updatedAt === null || lastEval.stale) {
+      await evaluate({ allowDispatch: false });
+    }
     return snapshot();
   }
 
   async function getCompactPolicy(platform = null) {
     await ready;
+    if (lastEval.updatedAt === null || lastEval.stale) {
+      await evaluate({ allowDispatch: false });
+    }
     return toCompactResult(lastEval, platform);
   }
 
