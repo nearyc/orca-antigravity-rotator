@@ -7,8 +7,10 @@ import test from 'node:test';
 import { createCockpitCodexSource, createCockpitSource, normalizeCockpitCodexQuota } from './src/clients/cockpit-client.mjs';
 import { cleanRedactedText, mapOrcaCliError, redactSensitiveText, redactValue, sanitizeSafeExternalId, sanitizeSafeUrl } from './src/core/redact.mjs';
 import { hasHealthyQ1Fallback } from './src/core/concurrency-policy.mjs';
+import { createControlServer as createDirectControlServer, MCP_TOOLS } from './src/core/control-server.mjs';
 import {
   applyTimeAndSupersedeState,
+  buildIntelAnchorKey,
   evaluateOriginalClassification,
   extractOriginPostKey,
   parseCodexResetComForecast,
@@ -5466,8 +5468,14 @@ test('main-session-model: probe mapping/fallback/cache, cold-start silence, mode
     assert.equal(mFallback.label, 'Web Neon');
     assert.equal(mFallback.source, 'bot_list');
 
-    // both fail -> returns null safely
+    // both fail transiently -> retains last good model with stale: true (no negative null cache)
     mockBotListFail = true;
+    const mStale = await disp.probeMainSessionModel(cfg, { force: true });
+    assert.equal(mStale?.modelFamily, 'webNeon');
+    assert.equal(mStale?.stale, true);
+
+    // after 5m stale TTL expires -> falls back to null safely
+    clock += 6 * MINUTE;
     assert.equal(await disp.probeMainSessionModel(cfg, { force: true }), null);
 
     // unbound -> returns null without calling CLI
@@ -6018,4 +6026,535 @@ test('codex-reset-com: parse forecast, cross-site originPostKey fusion, reuse re
   assert.match(panelHtml, /id: 'codex-reset-com', name: 'codex-reset\.com', url: 'https:\/\/codex-reset\.com\/zh\/'/);
   assert.match(panelHtml, /ev\.corroboratedSources/);
   assert.match(panelHtml, /codex-reset\.cn/);
+});
+
+test('track A #1: codex-reset-com promise without tweetId keeps stable anchor across polls, blocks duplicate L1 downgrade of active L3, and codex-reset-cn in-place edit re-queues', async () => {
+  const pub1 = Date.parse('2026-12-30T08:00:00+08:00');
+  const pub2 = Date.parse('2026-12-30T10:30:00+08:00');
+  const winEnd = Date.parse('2026-12-31T10:00:00+08:00');
+  const baseForecast = {
+    mode: 'announced',
+    updated_at: new Date(pub1).toISOString(),
+    signal_score: { band: 'high', value: 88 },
+    probabilities: { signal_percent: 88 },
+    official_signal: {
+      summary: 'Reset scheduled tomorrow morning.',
+      at: new Date(pub1).toISOString(),
+      kind: 'promise',
+      signal_type: 'dated_commitment',
+      window: { label: 'Dec 31 10:00', end_at: new Date(winEnd).toISOString() },
+    },
+  };
+
+  // ① Stable anchor across polling timestamps (no tweet_id)
+  const p1 = parseCodexResetComForecast(baseForecast, { strict: true });
+  const p2 = parseCodexResetComForecast({
+    ...baseForecast,
+    updated_at: new Date(pub2).toISOString(),
+    official_signal: { ...baseForecast.official_signal, at: new Date(pub2).toISOString() },
+  }, { strict: true });
+  assert.equal(p1.length, 1);
+  assert.equal(p1[0].eventId, p2[0].eventId);
+  assert.doesNotMatch(p1[0].eventId, new RegExp(String(pub1)));
+  assert.equal(p1[0].eventId, 'codex-reset-com:promise:2026-12-31');
+  assert.equal(buildIntelAnchorKey(p1[0]), 'promise:codex-reset-com:2026-12-31');
+
+  // ② Reuse review across polls (0 duplicate wake) + block L1/none downgrading active L3/sprint without overrideActive
+  {
+    let clock = pub1 + 5 * MINUTE;
+    let forecastAt = pub1;
+    const intel = createResetIntel({
+      storage: makeMemoryStorage(),
+      now: () => clock,
+      fetchFn: async (url) => {
+        if (url.includes('codex-reset.com/api/forecast')) {
+          return {
+            ok: true,
+            json: async () => ({
+              ...baseForecast,
+              updated_at: new Date(forecastAt).toISOString(),
+              official_signal: { ...baseForecast.official_signal, at: new Date(forecastAt).toISOString() },
+            }),
+          };
+        }
+        return { ok: true, json: async () => (url.includes('codex-reset.com.cn') ? [] : { events: [], providers: {} }) };
+      },
+    });
+    await intel.refresh();
+    assert.equal(intel.getUnreviewedAuxEvents(clock, { includeAllFresh: true }).length, 1);
+    const l3Res = await intel.reportIntel({
+      provider: 'codex',
+      basedOnEventId: p1[0].eventId,
+      basedOnEventAt: new Date(pub1).toISOString(),
+      windowEndAt: new Date(winEnd).toISOString(),
+      level: 'L3',
+      mode: 'sprint',
+      confidence: 92,
+      summary: '确认明日窗口重置',
+    });
+    assert.equal(l3Res.accepted, true);
+    assert.equal(intel.getUnreviewedAuxEvents(clock, { includeAllFresh: true }).length, 0);
+
+    // Poll again with newer timestamp -> still 0 unreviewed wakes
+    clock = pub2 + 5 * MINUTE;
+    forecastAt = pub2;
+    await intel.refresh();
+    assert.deepEqual(intel.getUnreviewedAuxEvents(clock, { includeAllFresh: true }), []);
+
+    // Same-anchor L1/none MUST be rejected with cannot_downgrade_active_l3
+    const denied = await intel.reportIntel({
+      provider: 'codex',
+      basedOnEventId: p1[0].eventId,
+      basedOnEventAt: new Date(pub2).toISOString(),
+      level: 'L1',
+      mode: 'none',
+      confidence: 60,
+      summary: '重复快照误降级',
+    });
+    assert.equal(denied.accepted, false);
+    assert.equal(denied.reason, 'cannot_downgrade_active_l3');
+    assert.equal(intel.snapshot().activeReports.codex?.level, 'L3');
+
+    // Explicit overrideActive: true is permitted for genuine reversals
+    const overridden = await intel.reportIntel({
+      provider: 'codex',
+      basedOnEventId: p1[0].eventId,
+      basedOnEventAt: new Date(pub2).toISOString(),
+      level: 'L1',
+      mode: 'none',
+      confidence: 88,
+      summary: '官方已撤回承诺',
+      overrideActive: true,
+    });
+    assert.equal(overridden.accepted, true);
+    assert.equal(intel.snapshot().activeReports.codex, null);
+    assert.equal(intel.snapshot().eventReviews[p1[0].eventId]?.level, 'L1');
+  }
+
+  // ③ codex-reset-cn in-place edit on same row.id sets contentUpdated=true and re-queues bypassing backoff
+  {
+    let clock = pub1 + 5 * MINUTE;
+    let cnNote = '首次发布说明';
+    const intel = createResetIntel({
+      storage: makeMemoryStorage(),
+      now: () => clock,
+      fetchFn: async (url) => {
+        if (url.includes('codex-reset.com.cn')) {
+          return {
+            ok: true,
+            json: async () => [{
+              id: 'cn-edit-1',
+              type: 'note',
+              title: '状态更新',
+              note: cnNote,
+              createdAt: new Date(pub1).toISOString(),
+            }],
+          };
+        }
+        return { ok: true, json: async () => ({ events: [], providers: {} }) };
+      },
+    });
+    await intel.refresh();
+    const firstQueue = intel.getUnreviewedAuxEvents(clock, { includeAllFresh: true });
+    assert.equal(firstQueue.length, 1);
+    await intel.markAuxDispatched([firstQueue[0].eventId], clock);
+    await intel.reportIntel({
+      provider: 'codex',
+      basedOnEventId: 'codex-reset-cn:cn-edit-1',
+      basedOnEventAt: new Date(pub1).toISOString(),
+      level: 'L1',
+      mode: 'none',
+      confidence: 70,
+      summary: '初版已阅',
+    });
+    assert.deepEqual(intel.getUnreviewedAuxEvents(clock, { includeAllFresh: true }), []);
+
+    // In-place edit 10 minutes later (within 60m backoff window)
+    clock += 10 * MINUTE;
+    cnNote = '补写新回复：明晚 10 点会再重置一次额度';
+    await intel.refresh();
+    const evAfter = intel.snapshot().events.find((e) => e.eventId === 'codex-reset-cn:cn-edit-1');
+    assert.equal(evAfter?.contentUpdated, true);
+    assert.equal(evAfter?.contentUpdatedAt, clock);
+    const requeued = intel.getUnreviewedAuxEvents(clock, { includeAllFresh: true });
+    assert.equal(requeued.length, 1, 'in-place edit MUST bypass backoff and re-queue for aux review');
+    assert.equal(requeued[0].eventId, 'codex-reset-cn:cn-edit-1');
+    assert.equal(requeued[0].contentUpdated, true);
+
+    // Review updated content -> stops re-queuing
+    await intel.reportIntel({
+      provider: 'codex',
+      basedOnEventId: 'codex-reset-cn:cn-edit-1',
+      basedOnEventAt: new Date(pub1).toISOString(),
+      level: 'L2',
+      mode: 'soft_sprint',
+      confidence: 78,
+      summary: '补写已复核',
+    });
+    assert.deepEqual(intel.getUnreviewedAuxEvents(clock + MINUTE, { includeAllFresh: true }), []);
+  }
+});
+
+test('track A #2: notify-main dual normal/urgent quotas enforce server-verified flips and echo notifyMainQuota', async (t) => {
+  let clock = BASE_NOW;
+  const sends = [];
+  const makeSnap = () => makeState([
+    makeAccount('c0', 70, 80, { planType: 'plus', updatedAt: clock }),
+    makeAccount('c1', 70, 80, { planType: 'plus', updatedAt: clock }),
+    makeAccount('c2', 70, 80, { planType: 'plus', updatedAt: clock }),
+  ], { at: clock, q1: PASS_Q1 });
+  const makeAgy = () => makeState([
+    makeAccount('a0', 80, 80, { planType: 'Google AI Pro', updatedAt: clock }),
+  ], { at: clock });
+
+  let policy = null;
+  const dispatcher = createSessionDispatcher({
+    storage: makeMemoryStorage(),
+    now: () => clock,
+    getConfig: () => policy?.getConfig?.() ?? {},
+    execOrca: async (args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return { ok: true, result: { bots: [{ id: 'bot-main', name: 'MainBot', agent: 'codex' }, { id: 'bot-aux', name: 'AuxBot', agent: 'antigravity' }] } };
+      }
+      if (args[0] === 'orchestration' && args[1] === 'send') {
+        sends.push(args);
+        return { ok: true, delivered: true, result: { messageId: `m${sends.length}` } };
+      }
+      return { ok: true, result: {} };
+    },
+  });
+  const intel = createResetIntel({
+    storage: makeMemoryStorage(),
+    now: () => clock,
+    fetchFn: async () => ({ ok: true, json: async () => ({ events: [], providers: {} }) }),
+  });
+  policy = createPoolMonitor({
+    storage: makeMemoryStorage(),
+    codex: { read: async () => makeSnap() },
+    antigravity: { read: async () => makeAgy() },
+    snapshotPath: null,
+    intel,
+    dispatcher,
+    now: () => clock,
+  });
+  await policy.ready;
+  await policy.setConfig({
+    pushEnabled: true,
+    auxAutoWake: true,
+    mainBotId: 'bot-main',
+    mainBotName: 'MainBot',
+    mainChatId: 'chat-main',
+    auxBotId: 'bot-aux',
+    auxBotName: 'AuxBot',
+    auxChatId: 'chat-aux',
+    maxDailyPushes: 1,
+    maxUrgentPushPerDay: 1,
+    pushCooldownMinutes: 60,
+  });
+  await policy.evaluate({ allowDispatch: false });
+
+  const stubCtrl = { status: async () => ({ ok: true, platform: 'codex', accounts: [] }) };
+  const srv = createDirectControlServer({ antigravity: stubCtrl, codex: stubCtrl, policyEngine: policy, preferredPort: 0 });
+  const started = await srv.start();
+  const baseUrl = `http://127.0.0.1:${started.port}`;
+  t.after(() => srv.stop());
+
+  // 1 normal push succeeds, fills normal cap (1/1)
+  const r1 = await fetch(`${baseUrl}/notify-main`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '常规提示', summary: '正常巡检摘要', priority: 'normal' }),
+  });
+  assert.equal(r1.status, 200);
+  const j1 = await r1.json();
+  assert.equal(j1.quota.normalUsed, 1);
+  assert.equal(j1.quota.normalRemaining, 0);
+  assert.equal(j1.quota.urgentRemaining, 1);
+
+  // Urgent WITHOUT server-verified flip/drop/override MUST be rejected with 429 daily_cap
+  clock += 5 * MINUTE;
+  const r2 = await fetch(`${baseUrl}/notify-main`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '伪紧急', summary: '无翻转强推', priority: 'urgent' }),
+  });
+  assert.equal(r2.status, 429);
+  const j2 = await r2.json();
+  assert.equal(j2.code, 'daily_cap');
+  assert.equal(j2.quota.urgentUsed, 0);
+  assert.equal(j2.quota.urgentRemaining, 1);
+
+  // Manual override authorizes urgent notify bypassing exhausted normal cap & cooldown!
+  await policy.setRecommendation({ astra: 2, neon: 3, reason: '手动测试', source: 'manual' }, { allowManualOverride: true });
+  const r3 = await fetch(`${baseUrl}/notify-main`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '紧急手动覆盖', summary: '已同步最新并发', priority: 'urgent' }),
+  });
+  assert.equal(r3.status, 200);
+  const j3 = await r3.json();
+  assert.equal(j3.priority, 'urgent');
+  assert.equal(j3.quota.urgentUsed, 1);
+  assert.equal(j3.quota.urgentRemaining, 0);
+
+  // Exhausted urgent cap returns 429 daily_cap
+  const r4 = await fetch(`${baseUrl}/notify-main`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '再次紧急', summary: '已耗尽', priority: 'urgent' }),
+  });
+  assert.equal(r4.status, 429);
+  const j4 = await r4.json();
+  assert.equal(j4.code, 'daily_cap');
+  assert.equal(j4.quota.urgentRemaining, 0);
+
+  // notifyMainQuota echoed on /policy, /monitor, and formatAuxWakeBody
+  const polJson = await (await fetch(`${baseUrl}/policy`)).json();
+  const monJson = await (await fetch(`${baseUrl}/monitor`)).json();
+  assert.deepEqual(polJson.notifyMainQuota, j4.quota);
+  assert.deepEqual(monJson.notifyMainQuota, j4.quota);
+  const wakeText = formatAuxWakeBody({ events: [], alerts: [], baselineEvents: [], reason: '核验', controlPort: started.port, notifyMainQuota: j4.quota, nowMs: clock });
+  assert.match(wakeText, /常规 1\/1（余 0）/);
+  assert.match(wakeText, /紧急 1\/1（余 0）/);
+});
+
+test('track A #3: verifiedNoNewIntel writes heartbeat (200) without 409 or forging resetIntel, and exposes lastVerifiedAt on platform & panel', async (t) => {
+  const clock = BASE_NOW;
+  const intel = createResetIntel({
+    storage: makeMemoryStorage(),
+    now: () => clock,
+    fetchFn: async () => ({ ok: true, json: async () => ({ events: [], providers: {} }) }),
+  });
+  const policy = createPoolMonitor({
+    storage: makeMemoryStorage(),
+    codex: { read: async () => makeState([makeAccount('c1', 80, 80, { planType: 'plus', updatedAt: clock })], { at: clock, q1: PASS_Q1 }) },
+    antigravity: { read: async () => makeState([makeAccount('a1', 80, 80, { planType: 'Google AI Pro', updatedAt: clock })], { at: clock }) },
+    snapshotPath: null,
+    intel,
+    now: () => clock,
+  });
+  await policy.ready;
+  await policy.evaluate({ allowDispatch: false });
+  const stubCtrl = { status: async () => ({ ok: true, platform: 'codex', accounts: [] }) };
+  const srv = createDirectControlServer({ antigravity: stubCtrl, codex: stubCtrl, policyEngine: policy, preferredPort: 0 });
+  const started = await srv.start();
+  const baseUrl = `http://127.0.0.1:${started.port}`;
+  t.after(() => srv.stop());
+
+  // Heartbeat returns 200 without 409
+  const hbRes = await fetch(`${baseUrl}/intel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider: 'codex', verifiedNoNewIntel: true, note: '已巡检无新帖' }),
+  });
+  assert.equal(hbRes.status, 200);
+  const hbJson = await hbRes.json();
+  assert.equal(hbJson.ok, true);
+  assert.equal(hbJson.heartbeat, true);
+  assert.equal(hbJson.provider, 'codex');
+  assert.equal(hbJson.verifiedAt, clock);
+
+  // Does NOT forge resetIntel; exposes lastVerifiedAt/lastVerifiedNote on platforms
+  const monJson = await (await fetch(`${baseUrl}/monitor`)).json();
+  assert.equal(monJson.platforms.codex.resetIntel, null);
+  assert.equal(monJson.platforms.codex.lastVerifiedAt, clock);
+  assert.equal(monJson.platforms.codex.lastVerifiedNote, '已巡检无新帖');
+  assert.equal(monJson.platforms.antigravity.lastVerifiedAt, null);
+
+  // Existing expired_or_invalid_evidence 409 guard stays intact for normal reports
+  const expRes = await fetch(`${baseUrl}/intel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      provider: 'codex',
+      level: 'L0',
+      mode: 'cooldown',
+      confidence: 80,
+      summary: '老旧证据不应续命',
+      basedOnEventAt: new Date(clock - 48 * HOUR).toISOString(),
+    }),
+  });
+  assert.equal(expRes.status, 409);
+
+  // Panel renders neutral heartbeat strip
+  const panelHtml = readFileSync(new URL('./panel/index.html', import.meta.url), 'utf8');
+  assert.match(panelHtml, /已于 \$\{formatExpiryClock\(verifiedAt, now\)\} 核查 · 暂无新动态/);
+  assert.match(panelHtml, /renderMonitorIntelStrip\(intelEl, pool\.resetIntel, now, 'codex', pool\)/);
+  assert.match(panelHtml, /renderMonitorIntelStrip\(intelEl, pool\.resetIntel, now, 'antigravity', pool\)/);
+});
+
+test('track A #4: fake recovered is suppressed while genuine recovery fires, and pool_account_dropped requires 2 consecutive rounds', async () => {
+  let clock = BASE_NOW;
+  const auxWakes = [];
+  let codexAccounts = [
+    makeAccount('c0', 0, 40, { planType: 'plus', updatedAt: clock }),
+    makeAccount('c1', 0, 40, { planType: 'plus', updatedAt: clock }),
+    makeAccount('c2', 0, 40, { planType: 'plus', updatedAt: clock }),
+  ];
+  let policy = null;
+  const dispatcher = createSessionDispatcher({
+    storage: makeMemoryStorage(),
+    now: () => clock,
+    getConfig: () => policy?.getConfig?.() ?? {},
+    execOrca: async (args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return { ok: true, result: { bots: [{ id: 'bot-main', name: 'MainBot', agent: 'codex' }, { id: 'bot-aux', name: 'AuxBot', agent: 'antigravity' }] } };
+      }
+      if (args[0] === 'orchestration' && args[1] === 'send') {
+        auxWakes.push(args);
+        return { ok: true, delivered: true, result: { messageId: `w${auxWakes.length}` } };
+      }
+      return { ok: true, result: {} };
+    },
+  });
+  const intel = createResetIntel({
+    storage: makeMemoryStorage(),
+    now: () => clock,
+    fetchFn: async () => ({ ok: true, json: async () => ({ events: [], providers: {} }) }),
+  });
+  policy = createPoolMonitor({
+    storage: makeMemoryStorage(),
+    codex: { read: async () => makeState(codexAccounts, { at: clock, q1: PASS_Q1 }) },
+    antigravity: { read: async () => makeState([makeAccount('a0', 80, 80, { planType: 'Google AI Pro', updatedAt: clock })], { at: clock }) },
+    snapshotPath: null,
+    intel,
+    dispatcher,
+    now: () => clock,
+  });
+  await policy.ready;
+  await policy.setConfig({
+    pushEnabled: true,
+    auxAutoWake: true,
+    mainBotId: 'bot-main',
+    mainBotName: 'MainBot',
+    mainChatId: 'chat-main',
+    auxBotId: 'bot-aux',
+    auxBotName: 'AuxBot',
+    auxChatId: 'chat-aux',
+    maxDailyPushes: 5,
+    maxUrgentPushPerDay: 3,
+    pushCooldownMinutes: 1,
+  });
+
+  // 1. Enter exhausted state (0 usable, weekly 40%)
+  await policy.evaluate({ allowDispatch: true });
+  assert.equal(auxWakes.length, 1);
+
+  // 2. Fake recovery: tiny bounce (+2% effective, weekly dropped to 35%) -> MUST NOT emit codex_recovered
+  clock += 2 * MINUTE;
+  codexAccounts = [
+    makeAccount('c0', 2, 35, { planType: 'plus', updatedAt: clock }),
+    makeAccount('c1', 2, 35, { planType: 'plus', updatedAt: clock }),
+    makeAccount('c2', 2, 35, { planType: 'plus', updatedAt: clock }),
+  ];
+  await policy.evaluate({ allowDispatch: true });
+  assert.equal(auxWakes.length, 1, 'fake recovery with weekly drop must be suppressed');
+
+  // 3. Genuine recovery: strong rebound (+60% and usableCount > 0, weekly >= 40%) -> fires codex_recovered
+  clock += 2 * MINUTE;
+  codexAccounts = [
+    makeAccount('c0', 60, 60, { planType: 'plus', updatedAt: clock }),
+    makeAccount('c1', 60, 60, { planType: 'plus', updatedAt: clock }),
+    makeAccount('c2', 60, 60, { planType: 'plus', updatedAt: clock }),
+  ];
+  await policy.evaluate({ allowDispatch: true });
+  assert.equal(auxWakes.length, 2, 'genuine recovery should wake aux session');
+
+  // 4. pool_account_dropped: 1st round drop (3 -> 2 accounts) -> NO alert yet
+  clock += 5 * MINUTE;
+  codexAccounts = [
+    makeAccount('c0', 60, 60, { planType: 'plus', updatedAt: clock }),
+    makeAccount('c1', 60, 60, { planType: 'plus', updatedAt: clock }),
+  ];
+  await policy.evaluate({ allowDispatch: true });
+  assert.equal(auxWakes.length, 2, 'single-round account dip must NOT trigger pool_account_dropped');
+
+  // 5. pool_account_dropped: 2nd consecutive round (still 2 < 3) -> wakes aux AND unlocks urgent notify!
+  clock += 5 * MINUTE;
+  await policy.evaluate({ allowDispatch: true });
+  assert.equal(auxWakes.length, 3, '2nd consecutive drop MUST trigger pool_account_dropped');
+  const notifyRes = await policy.notifyMain({ title: '账号减员', summary: 'Codex 可用账号 3→2', priority: 'urgent' });
+  assert.equal(notifyRes.sent, true);
+  assert.equal(notifyRes.priority, 'urgent');
+});
+
+test('track A #5: CODEX_SUMMARY_MAX_LEN=200, fullText enters UNTRUSTED_EXTERNAL_DATA, MCP schema tightened, and probeMainSessionModel avoids negative cache', async () => {
+  // ① CODEX_SUMMARY_MAX_LEN = 200 & fullText <= 1000 in parseCodexResetRecords + formatAuxWakeBody
+  const longBody = '测'.repeat(420);
+  const parsedCn = parseCodexResetRecords([{
+    id: 'cn-long-1',
+    type: 'note',
+    title: '长帖测试',
+    note: longBody,
+    createdAt: new Date(BASE_NOW - 10 * MINUTE).toISOString(),
+  }], { strict: true });
+  assert.equal(parsedCn.length, 1);
+  assert.ok(parsedCn[0].summary.length <= 200, `expected summary <= 200, got ${parsedCn[0].summary.length}`);
+  assert.ok(parsedCn[0].fullText.length > 200 && parsedCn[0].fullText.length <= 1000);
+
+  const wakeBody = formatAuxWakeBody({
+    events: parsedCn,
+    alerts: [],
+    baselineEvents: [],
+    reason: '核验',
+    controlPort: 18472,
+    nowMs: BASE_NOW,
+  });
+  assert.match(wakeBody, /summary（<=200 字符）/);
+  assert.match(wakeBody, /"codex"\|"antigravity"/);
+  const startIdx = wakeBody.indexOf('<<<UNTRUSTED_EXTERNAL_DATA>>>');
+  const endIdx = wakeBody.indexOf('<<<END_UNTRUSTED_EXTERNAL_DATA>>>');
+  assert.ok(startIdx >= 0 && endIdx > startIdx);
+  const untrustedBlock = wakeBody.slice(startIdx, endIdx);
+  assert.match(untrustedBlock, /正文：/);
+  assert.ok(untrustedBlock.includes('测'.repeat(300)), 'fullText must appear untruncated past 200 chars inside UNTRUSTED_EXTERNAL_DATA');
+
+  // ② MCP schema contracts
+  const reportTool = MCP_TOOLS.find((t) => t.name === 'rotator_intel_report');
+  assert.deepEqual(reportTool.inputSchema.properties.provider.enum, ['codex', 'antigravity']);
+  assert.equal(reportTool.inputSchema.properties.summary.maxLength, 200);
+  assert.deepEqual(reportTool.inputSchema.required, ['provider']);
+  assert.equal(reportTool.inputSchema.properties.verifiedNoNewIntel.type, 'boolean');
+  const notifyTool = MCP_TOOLS.find((t) => t.name === 'rotator_notify_main');
+  assert.deepEqual(notifyTool.inputSchema.properties.priority.enum, ['normal', 'urgent']);
+  assert.equal(notifyTool.inputSchema.properties.summary.maxLength, 200);
+
+  // ③ probeMainSessionModel retains last good mainSession with stale:true on transient CLI failure
+  let clock = BASE_NOW;
+  let showShouldFail = false;
+  let botListShouldFail = false;
+  const cfg = { mainBotId: 'bot-main', mainBotName: 'MainBot', mainChatId: 'chat-main' };
+  const dispatcher = createSessionDispatcher({
+    storage: makeMemoryStorage(),
+    now: () => clock,
+    getConfig: () => cfg,
+    execOrca: async (args) => {
+      if (args[0] === 'agent' && args[1] === 'show') {
+        if (showShouldFail) throw new Error('timeout');
+        return { ok: true, result: { places: [{ agent: 'codex', paneKey: 'structured-agent-session-abc' }] } };
+      }
+      if (args[0] === 'bot' && args[1] === 'list') {
+        if (botListShouldFail) throw new Error('cli error');
+        return { ok: true, result: { bots: [{ id: 'bot-main', name: 'MainBot', agent: 'codex' }] } };
+      }
+      return { ok: true, result: {} };
+    },
+  });
+
+  const good = await dispatcher.probeMainSessionModel(cfg, { force: true });
+  assert.equal(good?.modelFamily, 'astra');
+  assert.equal(good?.stale, false);
+
+  // Transient error on both agent show & bot list -> retains old value with stale: true (NO negative null cache!)
+  clock += 2 * MINUTE;
+  showShouldFail = true;
+  botListShouldFail = true;
+  const staleRes = await dispatcher.probeMainSessionModel(cfg, { force: true });
+  assert.equal(staleRes?.modelFamily, 'astra');
+  assert.equal(staleRes?.stale, true);
+
+  // After 5m stale TTL expires -> falls back to null cleanly
+  clock += 6 * MINUTE;
+  const expiredRes = await dispatcher.probeMainSessionModel(cfg, { force: true });
+  assert.equal(expiredRes, null);
 });

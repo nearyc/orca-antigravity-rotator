@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { cleanRedactedText, redactSensitiveText, redactValue, sanitizeSafeExternalId, sanitizeSafeUrl } from './redact.mjs';
 import { cleanText } from './switch-history.mjs';
 
@@ -17,7 +18,8 @@ const REVIEWED_IDS_LIMIT = 120;
 const EVENT_REVIEWS_LIMIT = 100;
 const AUX_REVIEW_MAX_AGE_MS = 24 * HOUR_MS;
 const SUMMARY_MAX_LEN = 280;
-const CODEX_SUMMARY_MAX_LEN = 160;
+const CODEX_SUMMARY_MAX_LEN = 200;
+const FULL_TEXT_MAX_LEN = 1000;
 const SITE_NOTE_RE = /【本站注】[\s\S]*$/;
 const QUARANTINED_IQ_STATUSES = new Set(['degraded', 'retesting', 'quarantined', 'reviving']);
 const DEFAULT_BAD_TAGS = ['隔离3天', '弱智'];
@@ -311,6 +313,38 @@ export function resolveScheduledResetAt(event, context = {}) {
 
 function truncateText(text, maxLen = SUMMARY_MAX_LEN) {
   return cleanRedactedText(text, maxLen);
+}
+
+function shortContentHash(text) {
+  const norm = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (!norm) return null;
+  return createHash('sha256').update(norm).digest('hex').slice(0, 12);
+}
+
+function extractTargetDate(ts) {
+  if (!Number.isFinite(ts)) return '';
+  return new Date(ts).toISOString().slice(0, 10);
+}
+
+function normalizeWindowSlug(label) {
+  return cleanText(String(label ?? ''))
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+}
+
+export function buildIntelAnchorKey(ev) {
+  if (!ev || typeof ev !== 'object') return null;
+  const origin = cleanText(ev.originPostKey || '') || extractOriginPostKey(ev.url);
+  if (origin) return origin;
+  if (ev.source === 'codex-reset-com' && ev.kind === 'promise') {
+    const winEnd = parseTimestamp(ev.windowEndAt ?? ev.targetResetAt);
+    const datePart = isReasonableTimestamp(winEnd) ? extractTargetDate(winEnd) : '';
+    const slugPart = normalizeWindowSlug(ev.windowLabel || '');
+    return `promise:codex-reset-com:${datePart || slugPart || 'open'}`;
+  }
+  return null;
 }
 
 export function parseTimestamp(value) {
@@ -769,10 +803,13 @@ export function parseCodexResetRecords(payload, { strict = false } = {}) {
     const dedupedParts = dedupeTextParts([rowNote, ...postTexts]);
     const rawClauses = dedupeTextParts([rawTitle, rowNote, ...postTexts]);
     const rawText = rawClauses.join('\n');
+    const fullText = truncateText(rawText, FULL_TEXT_MAX_LEN);
+    const contentHash = shortContentHash(rawText);
     const note = truncateText(dedupedParts.join(' · '), CODEX_SUMMARY_MAX_LEN);
     const summary = truncateText(note || title, CODEX_SUMMARY_MAX_LEN);
     const url = sanitizeSafeUrl(row.url);
     const originPostKey = extractOriginPostKey(row.url || url, row.tweet_id ?? row.tweetId ?? '');
+    const anchorKey = originPostKey || null;
     events.push({
       eventId: `codex-reset-cn:${id}`,
       id,
@@ -786,6 +823,9 @@ export function parseCodexResetRecords(payload, { strict = false } = {}) {
       title,
       note,
       summary,
+      fullText,
+      contentHash,
+      anchorKey,
       rawClauses,
       rawText,
       url,
@@ -824,7 +864,16 @@ export function parseCodexResetComForecast(payload, { strict = false } = {}) {
     const windowEndAt = isReasonableTimestamp(rawWinEnd) && rawWinEnd > publishedAt ? rawWinEnd : null;
     const signalType = cleanText(sig.signal_type || '').toLowerCase();
     const kind = (signalType === 'dated_commitment' || mode === 'announced') ? 'promise' : 'note';
-    const rawId = tweetId || `${kind}:${publishedAt}:${cleanText(sig.kind || '').slice(0, 16)}`;
+    const winLabel = cleanText(sig.window?.label || '');
+    const winSlug = normalizeWindowSlug(winLabel);
+    const winDate = windowEndAt ? extractTargetDate(windowEndAt) : '';
+    const anchorKey = DIGITS_ONLY_RE.test(tweetId)
+      ? `x:${tweetId}`
+      : (kind === 'promise' ? `promise:codex-reset-com:${winDate || winSlug || 'open'}` : null);
+    const rawId = tweetId
+      || (kind === 'promise'
+        ? `promise:${winDate || winSlug || 'open'}`
+        : `${kind}:${publishedAt}:${cleanText(sig.kind || '').slice(0, 16)}`);
     const id = sanitizeSafeExternalId(rawId, 'com');
     const eventId = `codex-reset-com:${id}`;
     if (seenEventIds.has(eventId)) continue;
@@ -840,12 +889,13 @@ export function parseCodexResetComForecast(payload, { strict = false } = {}) {
     const pct = Number.isFinite(pctNum) && payload.probabilities?.signal_percent !== null && payload.probabilities?.signal_percent !== ''
       ? `${Math.round(pctNum)}%`
       : '';
-    const winLabel = cleanText(sig.window?.label || '');
     const metaParts = [band, pct, winLabel].filter(Boolean);
     const title = truncateText(metaParts.length ? `codex-reset.com 信号（${metaParts.join(' · ')}）` : 'codex-reset.com 官方信号', 120);
     const sigSummary = cleanRedactedText(sig.summary || '', SUMMARY_MAX_LEN);
     const rawClauses = dedupeTextParts([title, sigSummary, winLabel]);
     const rawText = rawClauses.join('\n');
+    const fullText = truncateText(rawText, FULL_TEXT_MAX_LEN);
+    const contentHash = shortContentHash(dedupeTextParts([sigSummary, winLabel]).join('\n') || rawText);
     events.push({
       eventId,
       id,
@@ -856,9 +906,13 @@ export function parseCodexResetComForecast(payload, { strict = false } = {}) {
       publishedAt,
       effectiveAt: null,
       windowEndAt,
+      windowLabel: winLabel || null,
       title,
       note: sigSummary,
       summary: truncateText(sigSummary || title, SUMMARY_MAX_LEN),
+      fullText,
+      contentHash,
+      anchorKey: originPostKey || anchorKey,
       rawClauses,
       rawText,
       url,
@@ -900,6 +954,7 @@ export function parseGeminiResetEvents(payload, { strict = false } = {}) {
     const url = sanitizeSafeUrl(rawUrl);
     const rawId = cleanText(String(row.id ?? '')) || `${kind}:${publishedAt}:${title.slice(0, 24)}`;
     const safeId = sanitizeSafeExternalId(rawId, 'gemini');
+    const rawBodyText = [title, quoteParts.join(' · ')].filter(Boolean).join('\n');
     events.push({
       eventId: `geminireset:${safeId}`,
       id: safeId,
@@ -914,6 +969,8 @@ export function parseGeminiResetEvents(payload, { strict = false } = {}) {
       quote,
       note: quote,
       summary: quote || title,
+      fullText: truncateText(rawBodyText, FULL_TEXT_MAX_LEN),
+      contentHash: shortContentHash(rawBodyText),
       url,
       crossChecked: false,
     });
@@ -962,6 +1019,7 @@ export function parseSiResetSummary(payload, { strict = false } = {}) {
     const label = provider === 'codex' ? 'Codex' : 'Gemini';
     const avgNote = averages[provider] ? `（平均间隔 ${averages[provider]} 天）` : '';
     const safeId = sanitizeSafeExternalId(`${provider}:${publishedAt}`, 'si');
+    const rawSiText = truncateText(info.lastResetNote || '', FULL_TEXT_MAX_LEN);
     events.push({
       eventId: `si-reset:${safeId}`,
       id: safeId,
@@ -976,6 +1034,8 @@ export function parseSiResetSummary(payload, { strict = false } = {}) {
       title: `${label} 汇总记录：${resetType || 'reset'}${avgNote}`,
       note,
       summary: note || `${label} 最近重置记录${avgNote}`,
+      fullText: rawSiText || note,
+      contentHash: shortContentHash(rawSiText || note),
       url,
       avgIntervalDays: averages[provider] ?? null,
       crossChecked: false,
@@ -1008,20 +1068,29 @@ function sortCorroboratedSources(list) {
   });
 }
 
-function mergeAndClassifyEvents(rawEvents, { now, jumpList = [], lastLocalJumpAtByPlatform = null } = {}) {
+function mergeAndClassifyEvents(rawEvents, { now, jumpList = [], lastLocalJumpAtByPlatform = null, prevEvents = [] } = {}) {
+  const prevById = new Map();
+  for (const pev of Array.isArray(prevEvents) ? prevEvents : []) {
+    if (pev?.eventId) prevById.set(pev.eventId, pev);
+  }
   // Bound pairwise work before cross-checking.
   const validRaw = rawEvents
     .filter((ev) => ev && typeof ev === 'object')
     .slice(0, MAX_ROWS_PER_SOURCE * INTEL_SOURCES.length)
-    .map((ev) => ({
-      ...ev,
-      kind: ev.source === 'local_jump' ? 'local_jump' : sanitizeExternalKind(ev.kind, ev.source === 'codex-reset-cn' ? 'note' : 'reset'),
-      originPostKey: cleanText(ev.originPostKey || '') || extractOriginPostKey(ev.url),
-      corroboratedSources: sortCorroboratedSources([
-        ...(Array.isArray(ev.corroboratedSources) ? ev.corroboratedSources : []),
-        ev.source,
-      ]),
-    }));
+    .map((ev) => {
+      const originPostKey = cleanText(ev.originPostKey || '') || extractOriginPostKey(ev.url);
+      const anchorKey = cleanText(ev.anchorKey || '') || buildIntelAnchorKey({ ...ev, originPostKey });
+      return {
+        ...ev,
+        kind: ev.source === 'local_jump' ? 'local_jump' : sanitizeExternalKind(ev.kind, ev.source === 'codex-reset-cn' ? 'note' : 'reset'),
+        originPostKey,
+        anchorKey,
+        corroboratedSources: sortCorroboratedSources([
+          ...(Array.isArray(ev.corroboratedSources) ? ev.corroboratedSources : []),
+          ev.source,
+        ]),
+      };
+    });
   const primaryUrls = new Set();
   for (const ev of validRaw) {
     if (ev.url && ev.source && ev.source !== 'si-reset') {
@@ -1061,12 +1130,25 @@ function mergeAndClassifyEvents(rawEvents, { now, jumpList = [], lastLocalJumpAt
     const prev = deduped.get(key);
     const crossChecked = isCrossCheckedEvent(ev);
     if (!prev || (ev.summary?.length || 0) > (prev.summary?.length || 0)) {
+      const prevCommitted = ev.eventId ? prevById.get(ev.eventId) : null;
+      const inPlaceEdited = Boolean(
+        ev.source === 'codex-reset-cn'
+        && prevCommitted
+        && prevCommitted.contentHash
+        && ev.contentHash
+        && ev.contentHash !== prevCommitted.contentHash,
+      );
+      const carryUpdated = Boolean(!inPlaceEdited && prevCommitted?.contentUpdated && prevCommitted.contentHash === ev.contentHash);
       deduped.set(key, {
         ...ev,
         url: sanitizeSafeUrl(ev.url),
         title: cleanRedactedText(ev.title, 120),
         note: cleanRedactedText(ev.note, ev.source === 'codex-reset-cn' ? CODEX_SUMMARY_MAX_LEN : SUMMARY_MAX_LEN),
         summary: cleanRedactedText(ev.summary, ev.source === 'codex-reset-cn' ? CODEX_SUMMARY_MAX_LEN : SUMMARY_MAX_LEN),
+        fullText: ev.fullText ? cleanRedactedText(ev.fullText, FULL_TEXT_MAX_LEN) : cleanRedactedText(ev.rawText || ev.summary || ev.title, FULL_TEXT_MAX_LEN),
+        contentHash: ev.contentHash || shortContentHash(ev.fullText || ev.summary || ev.title),
+        contentUpdated: inPlaceEdited || carryUpdated,
+        contentUpdatedAt: inPlaceEdited ? now : (carryUpdated ? (prevCommitted.contentUpdatedAt ?? null) : null),
         crossChecked,
       });
     }
@@ -1139,6 +1221,7 @@ function mergeAndClassifyEvents(rawEvents, { now, jumpList = [], lastLocalJumpAt
     const hasFreshRaw = (Array.isArray(ev.rawClauses) && ev.rawClauses.length > 0)
       || (typeof ev.rawText === 'string' && ev.rawText.trim().length > 0);
     const hasFrozenOriginal = !hasFreshRaw
+      && !ev.contentUpdated
       && ev.rulesVersion === INTEL_RULES_VERSION
       && normalizeLevel(ev.originalLevel) !== null;
     const original = hasFrozenOriginal
@@ -1503,7 +1586,8 @@ export function createResetIntel({
   let clearGeneration = { codex: 0, antigravity: 0 };
   let lastSeenAccounts = { codex: {}, antigravity: {} };
   let reviewedEventIds = [];
-  let eventReviews = {}; // { [eventId]: { level, mode, confidence, summary, sourceUrl, judgedAt, expiresAt, targetResetAt } }
+  let eventReviews = {}; // { [eventId]: { level, mode, confidence, summary, sourceUrl, provider, originPostKey, anchorKey, contentHash, judgedAt, expiresAt, targetResetAt } }
+  let lastVerifiedAtByPlatform = { codex: null, antigravity: null }; // { [provider]: { verifiedAt, note } | null }
   let dispatchedAuxEvents = {}; // { [eventId]: dispatchedAtMs }
   let averages = {};
   let sources = INTEL_SOURCES.map((s) => ({
@@ -1566,12 +1650,14 @@ export function createResetIntel({
     const direct = eventReviews[ev.eventId] || (ev.id ? eventReviews[ev.id] : null);
     if (direct) return direct;
     const originKey = cleanText(ev.originPostKey || '') || extractOriginPostKey(ev.url);
-    if (!originKey) return null;
+    const anchorKey = cleanText(ev.anchorKey || '') || buildIntelAnchorKey(ev);
     let best = null;
     for (const rev of Object.values(eventReviews)) {
       if (!rev || typeof rev !== 'object') continue;
-      if (rev.originPostKey !== originKey) continue;
       if (rev.provider && ev.provider && rev.provider !== ev.provider) continue;
+      const matchOrigin = Boolean(originKey && rev.originPostKey && rev.originPostKey === originKey);
+      const matchAnchor = Boolean(anchorKey && rev.anchorKey && rev.anchorKey === anchorKey);
+      if (!matchOrigin && !matchAnchor) continue;
       if (!best || (Number(rev.judgedAt) || 0) > (Number(best.judgedAt) || 0)) {
         best = rev;
       }
@@ -1624,6 +1710,7 @@ export function createResetIntel({
     nextLastSeenAccounts = lastSeenAccounts,
     nextReviewedEventIds = reviewedEventIds,
     nextEventReviews = eventReviews,
+    nextLastVerifiedAtByPlatform = lastVerifiedAtByPlatform,
     nextDispatchedAuxEvents = dispatchedAuxEvents,
     nextAverages = averages,
     nextSources = sources,
@@ -1645,6 +1732,10 @@ export function createResetIntel({
       lastSeenAccounts: nextLastSeenAccounts,
       reviewedEventIds: nextReviewedEventIds.slice(-REVIEWED_IDS_LIMIT),
       eventReviews: prunedReviews,
+      lastVerifiedAtByPlatform: {
+        codex: nextLastVerifiedAtByPlatform?.codex ? { ...nextLastVerifiedAtByPlatform.codex } : null,
+        antigravity: nextLastVerifiedAtByPlatform?.antigravity ? { ...nextLastVerifiedAtByPlatform.antigravity } : null,
+      },
       dispatchedAuxEvents: prunedDispatched,
       dispatchedAuxEventIds: Object.keys(prunedDispatched).slice(-REVIEWED_IDS_LIMIT),
       averages: nextAverages,
@@ -1839,6 +1930,8 @@ export function createResetIntel({
           sourceUrl: sanitizeSafeUrl(rev.sourceUrl),
           provider: normalizeProvider(rev.provider) || matchedForRev?.provider || null,
           originPostKey: cleanText(rev.originPostKey || '') || matchedForRev?.originPostKey || extractOriginPostKey(rev.sourceUrl) || null,
+          anchorKey: cleanText(rev.anchorKey || '') || matchedForRev?.anchorKey || buildIntelAnchorKey(matchedForRev) || null,
+          contentHash: cleanText(rev.contentHash || '') || null,
           judgedAt: Number.isFinite(rev.judgedAt) ? rev.judgedAt : bootAt,
           expiresAt: Number.isFinite(rev.expiresAt) ? rev.expiresAt : null,
           targetResetAt: Number.isFinite(rev.targetResetAt) ? rev.targetResetAt : null,
@@ -1887,6 +1980,19 @@ export function createResetIntel({
         }
       }
       eventReviews = pruneEventReviewsObject(nextReviews);
+    }
+    if (saved.lastVerifiedAtByPlatform && typeof saved.lastVerifiedAtByPlatform === 'object') {
+      const nextVerified = { codex: null, antigravity: null };
+      for (const p of ['codex', 'antigravity']) {
+        const entry = saved.lastVerifiedAtByPlatform[p];
+        if (entry && typeof entry === 'object' && Number.isFinite(entry.verifiedAt)) {
+          nextVerified[p] = {
+            verifiedAt: entry.verifiedAt,
+            note: cleanRedactedText(entry.note || '', 120),
+          };
+        }
+      }
+      lastVerifiedAtByPlatform = nextVerified;
     }
     if (saved.dispatchedAuxEvents && typeof saved.dispatchedAuxEvents === 'object' && !Array.isArray(saved.dispatchedAuxEvents)) {
       dispatchedAuxEvents = {};
@@ -2028,7 +2134,12 @@ export function createResetIntel({
           const retained = failedSourceIds.size
             ? events.filter((ev) => failedSourceIds.has(ev?.source))
             : [];
-          committedEvents = mergeAndClassifyEvents([...collected, ...retained], { now: commitAt, jumpList: localJumps, lastLocalJumpAtByPlatform });
+          committedEvents = mergeAndClassifyEvents([...collected, ...retained], {
+            now: commitAt,
+            jumpList: localJumps,
+            lastLocalJumpAtByPlatform,
+            prevEvents: events,
+          });
         }
         // Re-tighten or expire activeReports against the freshly committed events (e.g. upstream shrank windowEndAt).
         const { nextActiveReports } = getPrunedActiveReports(activeReports, commitAt, committedEvents);
@@ -2186,9 +2297,40 @@ export function createResetIntel({
     return computeLatestBaselineAt(provider, at, events, localJumps);
   }
 
+  async function recordVerificationHeartbeat(rawProvider, rawNote = '') {
+    await ready;
+    if (disposed) return { success: false, ok: false, heartbeat: false, code: 'disposed', reason: '已停止' };
+    const provider = normalizeProvider(rawProvider);
+    if (!provider) return { success: false, ok: false, heartbeat: false, reason: 'provider 必须为 codex 或 antigravity' };
+    return enqueueIntelWrite(async () => {
+      const at = now();
+      const note = cleanRedactedText(String(rawNote ?? '').trim(), 120);
+      const nextVerified = {
+        ...lastVerifiedAtByPlatform,
+        [provider]: { verifiedAt: at, note },
+      };
+      try {
+        await storage?.set?.(INTEL_STORAGE_KEY, buildStoragePayload({
+          nextLastVerifiedAtByPlatform: nextVerified,
+        }));
+      } catch {
+        if (disposed) return { success: false, ok: false, heartbeat: false, code: 'disposed', reason: '已停止' };
+        return { success: false, ok: false, heartbeat: false, code: 'storage_error', reason: '保存巡检心跳失败' };
+      }
+      if (disposed) return { success: false, ok: false, heartbeat: false, code: 'disposed', reason: '已停止' };
+      lastVerifiedAtByPlatform = nextVerified;
+      onLog(`巡检心跳已更新：${provider}${note ? `｜${note}` : ''}`);
+      onChanged();
+      return { success: true, ok: true, heartbeat: true, provider, verifiedAt: at, note };
+    }, { success: false, ok: false, heartbeat: false, code: 'disposed', reason: '已停止' });
+  }
+
   async function reportIntel(input = {}) {
     await ready;
     if (disposed) return { success: false, accepted: false, applied: false, code: 'disposed', reason: '已停止' };
+    if (input?.verifiedNoNewIntel === true) {
+      return recordVerificationHeartbeat(input.provider, input.note);
+    }
     const receivedAt = now();
     return enqueueIntelWrite(async () => {
       const at = now();
@@ -2336,6 +2478,12 @@ export function createResetIntel({
       // Compare against currently active unexpired aux report.
       const existing = liveActiveReports[provider];
       let supersededByActiveReport = false;
+      const incomingOriginKey = cleanText(reviewTargetEvent?.originPostKey || '')
+        || extractOriginPostKey(sourceUrl || reviewTargetEvent?.url)
+        || null;
+      const incomingAnchorKey = cleanText(reviewTargetEvent?.anchorKey || '')
+        || buildIntelAnchorKey(reviewTargetEvent)
+        || incomingOriginKey;
       if (existing && (!Number.isFinite(existing.expiresAt) || existing.expiresAt > at)) {
         const existingAt = Number.isFinite(existing.basedOnEventAt)
           ? existing.basedOnEventAt
@@ -2343,6 +2491,27 @@ export function createResetIntel({
         if (evidenceAt === null && Number.isFinite(existing.basedOnEventAt)) {
           onLog(`辅会话研判被拒（已有基于原帖的裁决，新报缺少依据时间）：${provider}`);
           return { success: false, accepted: false, applied: false, reason: 'missing_evidence_baseline' };
+        }
+        // Block duplicate/same-origin/same-anchor L1/none from downgrading an active unexpired L3/sprint.
+        if (
+          level === 'L1'
+          && mode === 'none'
+          && existing.level === 'L3'
+          && existing.mode === 'sprint'
+          && input.overrideActive !== true
+        ) {
+          const existingOrigin = cleanText(existing.originPostKey || '') || extractOriginPostKey(existing.sourceUrl);
+          const existingAnchor = cleanText(existing.anchorKey || '') || existingOrigin;
+          const sameRef = Boolean(
+            (rawEventId && existing.eventId && sanitizeSafeExternalId(rawEventId, 'aux') === existing.eventId)
+            || (incomingOriginKey && existingOrigin && incomingOriginKey === existingOrigin)
+            || (incomingAnchorKey && existingAnchor && incomingAnchorKey === existingAnchor)
+            || !incomingOriginKey,
+          );
+          if (sameRef) {
+            onLog(`辅会话研判被拒（同源或无新原帖证据的 L1/none 禁止降级生效中的 L3/sprint）：${provider}`);
+            return { success: false, accepted: false, applied: false, reason: 'cannot_downgrade_active_l3' };
+          }
         }
         const incomingAt = Number.isFinite(evidenceAt) ? evidenceAt : at;
         if (existingAt !== null && incomingAt < existingAt) {
@@ -2391,6 +2560,8 @@ export function createResetIntel({
             mode,
             summary,
             sourceUrl,
+            originPostKey: incomingOriginKey,
+            anchorKey: incomingAnchorKey,
             basedOnEventAt: evidenceAt,
             windowEndAt: Number.isFinite(parsedWindowEnd) ? parsedWindowEnd : null,
             boundWindowEndAt: Number.isFinite(boundWindowEndAt) ? boundWindowEndAt : null,
@@ -2408,9 +2579,9 @@ export function createResetIntel({
         ? { ...liveActiveReports, [provider]: report }
         : { ...liveActiveReports };
       const reviewKey = reviewTargetEvent?.eventId || '';
-      const reviewOriginKey = cleanText(reviewTargetEvent?.originPostKey || '')
-        || extractOriginPostKey(sourceUrl || reviewTargetEvent?.url)
-        || null;
+      const reviewOriginKey = incomingOriginKey;
+      const reviewAnchorKey = incomingAnchorKey;
+      const reviewContentHash = reviewTargetEvent?.contentHash || null;
       const eventReviewEntry = reviewKey
         ? {
             level,
@@ -2420,6 +2591,8 @@ export function createResetIntel({
             sourceUrl,
             provider,
             originPostKey: reviewOriginKey,
+            anchorKey: reviewAnchorKey,
+            contentHash: reviewContentHash,
             judgedAt: at,
             expiresAt: (level === 'L1' && ttlHours === 0) ? null : (Number.isFinite(expiresAt) ? expiresAt : null),
             targetResetAt: Number.isFinite(targetResetAt) ? targetResetAt : null,
@@ -2676,8 +2849,15 @@ export function createResetIntel({
         if (Number.isFinite(ev.expiresAt) && ev.expiresAt <= at) return false;
         if (Number.isFinite(ev.targetResetAt) && ev.targetResetAt <= at) return false;
       }
-      if (findEventReview(ev)) return false;
-      if (reviewedEventIds.includes(ev.eventId)) return false;
+      const existingRev = findEventReview(ev);
+      const editedSinceReview = Boolean(
+        ev.contentUpdated === true
+        && ev.contentHash
+        && existingRev?.contentHash
+        && ev.contentHash !== existingRev.contentHash,
+      );
+      if (existingRev && !editedSinceReview) return false;
+      if (!editedSinceReview && reviewedEventIds.includes(ev.eventId)) return false;
       const evAt = parseTimestamp(ev.publishedAt ?? ev.at);
       const providerClearedAt = clearedAt[ev.provider];
       if (Number.isFinite(providerClearedAt) && (evAt === null || evAt <= providerClearedAt)) return false;
@@ -2710,7 +2890,12 @@ export function createResetIntel({
         if (Number.isFinite(evAt) && Number.isFinite(latestAt) && evAt < latestAt && !keepActiveFutureTarget) return false;
       }
       const dispatchedAt = dispatchedAuxEvents[ev.eventId];
-      if (Number.isFinite(dispatchedAt) && (at - dispatchedAt) < AUX_REDISPATCH_BACKOFF_MS) return false;
+      const editBypassBackoff = Boolean(
+        editedSinceReview
+        && Number.isFinite(ev.contentUpdatedAt)
+        && (!Number.isFinite(dispatchedAt) || ev.contentUpdatedAt > dispatchedAt),
+      );
+      if (!editBypassBackoff && Number.isFinite(dispatchedAt) && (at - dispatchedAt) < AUX_REDISPATCH_BACKOFF_MS) return false;
       return true;
     });
   }
@@ -2820,6 +3005,10 @@ export function createResetIntel({
           expired: Boolean(projected?.expired),
           expiredReason: projected?.expiredReason ?? null,
           originPostKey: projected?.originPostKey ?? null,
+          anchorKey: projected?.anchorKey ?? null,
+          contentHash: projected?.contentHash ?? null,
+          contentUpdated: Boolean(projected?.contentUpdated),
+          contentUpdatedAt: projected?.contentUpdatedAt ?? null,
           corroboratedSources: Array.isArray(projected?.corroboratedSources) && projected.corroboratedSources.length
             ? projected.corroboratedSources
             : (projected?.source ? [projected.source] : []),
@@ -2828,8 +3017,13 @@ export function createResetIntel({
           title: redactSensitiveText(projected?.title),
           note: redactSensitiveText(projected?.note),
           summary: redactSensitiveText(projected?.summary),
+          fullText: redactSensitiveText(projected?.fullText || projected?.summary || ''),
         };
       }),
+      lastVerifiedAtByPlatform: {
+        codex: lastVerifiedAtByPlatform.codex ? { ...lastVerifiedAtByPlatform.codex } : null,
+        antigravity: lastVerifiedAtByPlatform.antigravity ? { ...lastVerifiedAtByPlatform.antigravity } : null,
+      },
       eventReviews: Object.fromEntries(
         Object.entries(eventReviews).map(([id, rev]) => [id, {
           ...rev,
@@ -2858,6 +3052,7 @@ export function createResetIntel({
     refresh,
     detectLocalPoolJump,
     reportIntel,
+    recordVerificationHeartbeat,
     clearAuxReport,
     getEffectiveIntelForPlatform,
     getRecentBaselineEvents,

@@ -38,6 +38,7 @@ function sanitizeMainSession(ms) {
     equivalentSlots: Number.isFinite(ms.equivalentSlots) ? Math.max(0, Math.round(ms.equivalentSlots)) : 0,
     detectedAt: Number.isFinite(ms.detectedAt) ? ms.detectedAt : null,
     source: ms.source === 'agent_show' || ms.source === 'bot_list' ? ms.source : null,
+    stale: Boolean(ms.stale),
   };
 }
 
@@ -100,6 +101,7 @@ export const DEFAULT_POLICY_CONFIG = Object.freeze({
   maxDailyAutoAuxWakes: 6,
   pushCooldownMinutes: 45,
   maxDailyPushes: 3,
+  maxUrgentPushPerDay: 3,
   mainBotId: '',
   mainBotName: '',
   mainChatId: '',
@@ -248,6 +250,9 @@ export function sanitizePolicyConfig(input, prev = DEFAULT_POLICY_CONFIG) {
   }
   if (input.maxDailyPushes !== undefined) {
     next.maxDailyPushes = clampInt(input.maxDailyPushes, 1, 20, next.maxDailyPushes);
+  }
+  if (input.maxUrgentPushPerDay !== undefined) {
+    next.maxUrgentPushPerDay = clampInt(input.maxUrgentPushPerDay, 1, 20, next.maxUrgentPushPerDay);
   }
   if (input.quotaCalibration && typeof input.quotaCalibration === 'object') {
     next.quotaCalibration = sanitizeQuotaCalibration(input.quotaCalibration, next.quotaCalibration);
@@ -805,10 +810,41 @@ function isAuxEscalationAlertResetSignal(ri, nowMs = null) {
   return ri.localJumpConfirmed === true;
 }
 
-function resolveLiveAlertForDispatch(alert, liveView, prevObserved, delivered, { auxGateEnabled = false, forMainDirectPush = false } = {}) {
+function resolvePoolRecoveryMetric(pool) {
+  if (!pool || typeof pool !== 'object') return null;
+  const val = pool.avgEffectiveRaw ?? pool.avgEffectiveRemaining
+    ?? pool.avgFiveHourRaw ?? pool.avgFiveHour
+    ?? pool.avgWeeklyRaw ?? pool.avgWeekly;
+  return Number.isFinite(val) ? Number(val) : null;
+}
+
+function hasGenuineRecovery(pool, trough) {
+  if (!isPoolLoaded(pool) || pool.usableCount <= 0) return false;
+  if (!trough || typeof trough !== 'object') return true;
+  const curMetric = resolvePoolRecoveryMetric(pool);
+  const curWk = pool.avgWeeklyRaw ?? pool.avgWeekly;
+  const metricGain = Number.isFinite(trough.metric) && Number.isFinite(curMetric)
+    ? (curMetric - trough.metric)
+    : null;
+  const weeklyDropped = Number.isFinite(trough.weekly) && Number.isFinite(curWk) && curWk < trough.weekly - 0.5;
+  if (weeklyDropped) {
+    // Reject fake recoveries where weekly quota fell while effective quota barely ticked up (e.g. 0->2% or 23.5->25.1%),
+    // while still permitting large real capacity injections/resets (e.g. +20% from added Pro account or 5h reset).
+    return metricGain !== null && metricGain >= 15;
+  }
+  const metricGainOk = metricGain !== null ? metricGain >= 8 : false;
+  const usableGainOk = Number.isFinite(trough.usableCount)
+    ? pool.usableCount > trough.usableCount
+    : false;
+  return metricGainOk || usableGainOk;
+}
+
+function resolveLiveAlertForDispatch(alert, liveView, prevObserved, delivered, { auxGateEnabled = false, forMainDirectPush = false, exhaustedTrough = null } = {}) {
   if (!alert || !liveView) return { valid: false, headline: '' };
   if (forMainDirectPush && auxGateEnabled) return { valid: false, headline: '' };
-  if (alert.intelPlatform) return { valid: true, headline: alert.headline };
+  if (alert.intelPlatform || alert.eventKey === 'pool_account_dropped' || alert.eventKey === 'main_model_changed') {
+    return { valid: true, headline: alert.headline };
+  }
   const codex = liveView.platforms?.codex;
   const agy = liveView.platforms?.antigravity;
   const d = delivered || {};
@@ -821,11 +857,17 @@ function resolveLiveAlertForDispatch(alert, liveView, prevObserved, delivered, {
     case 'codex_exhausted':
       return { valid: isPoolLoaded(codex) && !d.codexExhausted && codexExhausted, headline: buildPoolHeadline('Codex', codex, 'exhausted', q1Summary) };
     case 'codex_recovered':
-      return { valid: isPoolLoaded(codex) && Boolean(d.codexExhausted) && !codexExhausted, headline: buildPoolHeadline('Codex', codex, 'recovered', q1Summary) };
+      return {
+        valid: isPoolLoaded(codex) && Boolean(d.codexExhausted) && !codexExhausted && hasGenuineRecovery(codex, exhaustedTrough?.codex),
+        headline: buildPoolHeadline('Codex', codex, 'recovered', q1Summary),
+      };
     case 'agy_exhausted':
       return { valid: isPoolLoaded(agy) && !d.agyExhausted && agyExhausted, headline: buildPoolHeadline('AGY', agy, 'exhausted', q1Summary) };
     case 'agy_recovered':
-      return { valid: isPoolLoaded(agy) && Boolean(d.agyExhausted) && !agyExhausted, headline: buildPoolHeadline('AGY', agy, 'recovered', q1Summary) };
+      return {
+        valid: isPoolLoaded(agy) && Boolean(d.agyExhausted) && !agyExhausted && hasGenuineRecovery(agy, exhaustedTrough?.antigravity),
+        headline: buildPoolHeadline('AGY', agy, 'recovered', q1Summary),
+      };
     case 'q1_blocked':
       return { valid: !d.q1Blocked && q1Blocked && codexLow, headline: `公司 q1 降智已熔断 · Codex 5h ${codex?.avgFiveHour ?? '—'}%` };
     case 'q1_recovered':
@@ -835,7 +877,7 @@ function resolveLiveAlertForDispatch(alert, liveView, prevObserved, delivered, {
   }
 }
 
-function buildPendingAlerts(observed, delivered, evalResult, { auxGateEnabled = false, forAuxReview = false, nowMs = null } = {}) {
+function buildPendingAlerts(observed, delivered, evalResult, { auxGateEnabled = false, forAuxReview = false, nowMs = null, exhaustedTrough = null } = {}) {
   const codex = evalResult.platforms.codex;
   const agy = evalResult.platforms.antigravity;
   const codexLoaded = isPoolLoaded(codex);
@@ -860,7 +902,7 @@ function buildPendingAlerts(observed, delivered, evalResult, { auxGateEnabled = 
       headline: buildPoolHeadline('Codex', codex, 'exhausted', q1Summary),
       commitDelivered: (d) => { d.codexExhausted = true; },
     });
-  } else if (codexLoaded && !observed.codexExhausted && delivered.codexExhausted) {
+  } else if (codexLoaded && !observed.codexExhausted && delivered.codexExhausted && hasGenuineRecovery(codex, exhaustedTrough?.codex)) {
     alerts.push({
       eventKey: 'codex_recovered',
       severity: 'info',
@@ -876,7 +918,7 @@ function buildPendingAlerts(observed, delivered, evalResult, { auxGateEnabled = 
       headline: buildPoolHeadline('AGY', agy, 'exhausted', q1Summary),
       commitDelivered: (d) => { d.agyExhausted = true; },
     });
-  } else if (agyLoaded && !observed.agyExhausted && delivered.agyExhausted) {
+  } else if (agyLoaded && !observed.agyExhausted && delivered.agyExhausted && hasGenuineRecovery(agy, exhaustedTrough?.antigravity)) {
     alerts.push({
       eventKey: 'agy_recovered',
       severity: 'info',
@@ -1091,11 +1133,28 @@ function projectLiveEvalView(result, at = Date.now(), intelSource = null) {
   };
 }
 
-function toCompactMonitor(result, recommendation, recommendationVersion, recommendationHistory, platformFilter = null, at = Date.now(), intelSource = null, mainSession = null) {
+function attachPlatformVerification(platforms, intelSource) {
+  const verifiedMap = intelSource?.snapshot?.()?.lastVerifiedAtByPlatform || null;
+  const decorate = (pool, key) => {
+    const entry = verifiedMap?.[key] || null;
+    return {
+      ...pool,
+      lastVerifiedAt: Number.isFinite(entry?.verifiedAt) ? entry.verifiedAt : null,
+      lastVerifiedNote: entry?.note ? cleanRedactedText(String(entry.note), 120) : null,
+    };
+  };
+  return {
+    codex: decorate(platforms.codex, 'codex'),
+    antigravity: decorate(platforms.antigravity, 'antigravity'),
+  };
+}
+
+function toCompactMonitor(result, recommendation, recommendationVersion, recommendationHistory, platformFilter = null, at = Date.now(), intelSource = null, mainSession = null, notifyMainQuota = null) {
   const view = projectLiveEvalView(result, at, intelSource);
+  const decorated = attachPlatformVerification(view.platforms, intelSource);
   const platforms = platformFilter
-    ? { [platformFilter]: view.platforms[platformFilter] }
-    : view.platforms;
+    ? { [platformFilter]: decorated[platformFilter] }
+    : decorated;
   return redactValue({
     updatedAt: view.updatedAt,
     stale: view.stale,
@@ -1104,6 +1163,7 @@ function toCompactMonitor(result, recommendation, recommendationVersion, recomme
     healthLabel: view.healthLabel,
     highlights: [...view.highlights],
     mainSession: sanitizeMainSession(mainSession),
+    ...(notifyMainQuota ? { notifyMainQuota } : {}),
     platforms,
     recommendationVersion,
     recommendation: cloneRecommendation(recommendation, recommendationVersion),
@@ -1144,6 +1204,11 @@ export function createPoolMonitor({
   let deliveredFlags = null;
   let lastObservedMainModel = null;
   let lastMainSession = null;
+  let lastConfirmedPoolSize = { codex: null, antigravity: null };
+  let dropStreak = { codex: 0, antigravity: 0 };
+  let exhaustedTrough = { codex: null, antigravity: null };
+  let lastEffectiveIntelLevel = { codex: null, antigravity: null };
+  let recentUrgentTransitions = { intelFlip: null, q1Flip: null, accountDrop: null, manualOverride: null };
   let lastDiskFingerprint = null;
   let nextCheckAt = null;
   let recSeq = 0;
@@ -1189,6 +1254,75 @@ export function createPoolMonitor({
       .catch(() => {});
   }
 
+  function readNotifyMainQuota() {
+    if (dispatcher && typeof dispatcher.getNotifyMainQuota === 'function') {
+      return dispatcher.getNotifyMainQuota(now());
+    }
+    const normalLimit = Math.max(1, Number(config.maxDailyPushes) || 3);
+    const urgentLimit = Math.max(1, Number(config.maxUrgentPushPerDay) || 3);
+    return {
+      normalUsed: 0,
+      normalLimit,
+      normalRemaining: normalLimit,
+      urgentUsed: 0,
+      urgentLimit,
+      urgentRemaining: urgentLimit,
+    };
+  }
+
+  function isUrgentNotifyEligible(at = now()) {
+    const windowMs = 2 * 60 * MINUTE_MS;
+    return Object.values(recentUrgentTransitions).some(
+      (ts) => Number.isFinite(ts) && ts <= at + MINUTE_MS && (at - ts) <= windowMs,
+    );
+  }
+
+  function recordIntelLevelFlip(platform, nextLevel, at = now()) {
+    if (platform !== 'codex' && platform !== 'antigravity') return;
+    const prev = lastEffectiveIntelLevel[platform];
+    const normalizedNext = nextLevel || 'none';
+    lastEffectiveIntelLevel = { ...lastEffectiveIntelLevel, [platform]: normalizedNext };
+    if (prev === null || prev === normalizedNext) return;
+    const majorFlip = (prev === 'L0' && normalizedNext === 'L3')
+      || (prev === 'L3' && normalizedNext === 'L0')
+      || (normalizedNext === 'L3' && (prev === 'none' || prev === 'L1' || prev === 'L2'));
+    if (majorFlip) {
+      recentUrgentTransitions = { ...recentUrgentTransitions, intelFlip: at };
+    }
+  }
+
+  function updateExhaustedTrough(platform, isExhausted, pool) {
+    if (!isExhausted) {
+      if (exhaustedTrough[platform] !== null && !deliveredFlags?.[platform === 'codex' ? 'codexExhausted' : 'agyExhausted']) {
+        exhaustedTrough = { ...exhaustedTrough, [platform]: null };
+      }
+      return;
+    }
+    if (!isPoolLoaded(pool)) return;
+    const metric = resolvePoolRecoveryMetric(pool);
+    const wk = pool.avgWeeklyRaw ?? pool.avgWeekly;
+    const prev = exhaustedTrough[platform];
+    if (!prev) {
+      exhaustedTrough = {
+        ...exhaustedTrough,
+        [platform]: {
+          metric: Number.isFinite(metric) ? metric : null,
+          weekly: Number.isFinite(wk) ? wk : null,
+          usableCount: Number.isFinite(pool.usableCount) ? pool.usableCount : 0,
+        },
+      };
+      return;
+    }
+    exhaustedTrough = {
+      ...exhaustedTrough,
+      [platform]: {
+        metric: Number.isFinite(metric) && (prev.metric === null || metric < prev.metric) ? metric : prev.metric,
+        weekly: Number.isFinite(wk) && (prev.weekly === null || wk < prev.weekly) ? wk : prev.weekly,
+        usableCount: Number.isFinite(pool.usableCount) && pool.usableCount < prev.usableCount ? pool.usableCount : prev.usableCount,
+      },
+    };
+  }
+
   function persistState() {
     if (disposed) return Promise.resolve();
     const deliveredIntelMap = deliveredFlags ? pruneDeliveredIntelMap(deliveredFlags.deliveredIntelMap, now()) : {};
@@ -1211,6 +1345,9 @@ export function createPoolMonitor({
           health: lastEval.health,
           updatedAt: lastEval.updatedAt,
           lastObservedMainModel,
+          lastConfirmedPoolSize,
+          exhaustedTrough,
+          recentUrgentTransitions,
           observedFlags: observedSnapshot,
           deliveredFlags: deliveredSnapshot,
           alertFlags: deliveredSnapshot,
@@ -1287,6 +1424,30 @@ export function createPoolMonitor({
       lastObservedMainModel = typeof savedState.lastObservedMainModel === 'string' && cleanText(savedState.lastObservedMainModel)
         ? cleanText(savedState.lastObservedMainModel).slice(0, 40)
         : null;
+      if (savedState.lastConfirmedPoolSize && typeof savedState.lastConfirmedPoolSize === 'object') {
+        lastConfirmedPoolSize = {
+          codex: savedState.lastConfirmedPoolSize.codex && Number.isFinite(savedState.lastConfirmedPoolSize.codex.eligibleCount)
+            ? { ...savedState.lastConfirmedPoolSize.codex }
+            : null,
+          antigravity: savedState.lastConfirmedPoolSize.antigravity && Number.isFinite(savedState.lastConfirmedPoolSize.antigravity.eligibleCount)
+            ? { ...savedState.lastConfirmedPoolSize.antigravity }
+            : null,
+        };
+      }
+      if (savedState.exhaustedTrough && typeof savedState.exhaustedTrough === 'object') {
+        exhaustedTrough = {
+          codex: savedState.exhaustedTrough.codex && typeof savedState.exhaustedTrough.codex === 'object' ? { ...savedState.exhaustedTrough.codex } : null,
+          antigravity: savedState.exhaustedTrough.antigravity && typeof savedState.exhaustedTrough.antigravity === 'object' ? { ...savedState.exhaustedTrough.antigravity } : null,
+        };
+      }
+      if (savedState.recentUrgentTransitions && typeof savedState.recentUrgentTransitions === 'object') {
+        recentUrgentTransitions = {
+          intelFlip: Number.isFinite(savedState.recentUrgentTransitions.intelFlip) ? savedState.recentUrgentTransitions.intelFlip : null,
+          q1Flip: Number.isFinite(savedState.recentUrgentTransitions.q1Flip) ? savedState.recentUrgentTransitions.q1Flip : null,
+          accountDrop: Number.isFinite(savedState.recentUrgentTransitions.accountDrop) ? savedState.recentUrgentTransitions.accountDrop : null,
+          manualOverride: Number.isFinite(savedState.recentUrgentTransitions.manualOverride) ? savedState.recentUrgentTransitions.manualOverride : null,
+        };
+      }
     }
     if (Array.isArray(savedLogs)) {
       logs = savedLogs.slice(0, LOGS_LIMIT).map((entry) => {
@@ -1421,10 +1582,26 @@ export function createPoolMonitor({
     const auxGateEnabled = isAuxAutoGateEnabled(config);
     let stateDirty = false;
     let mainModelChangedAlert = null;
+    const accountDroppedAlerts = [];
+
+    // Track major reset-intel flips & q1 flips for server-verified urgent notify-main quota.
+    recordIntelLevelFlip('codex', codexPool.resetIntel?.level ?? 'none', evalAt);
+    recordIntelLevelFlip('antigravity', agyPool.resetIntel?.level ?? 'none', evalAt);
+    updateExhaustedTrough('codex', nextObserved.codexExhausted, codexPool);
+    updateExhaustedTrough('antigravity', nextObserved.agyExhausted, agyPool);
+
     if (!deliveredFlags) {
       // First dispatch-capable baseline: capture state and initial main model without boot spam.
       if (!lastObservedMainModel && probedModelFamily) {
         lastObservedMainModel = probedModelFamily;
+      }
+      for (const [pKey, pool] of [['codex', codexPool], ['antigravity', agyPool]]) {
+        if (pool && pool.stale !== true && Number.isFinite(pool.snapshotAt) && Number(pool.eligibleCount) > 0) {
+          lastConfirmedPoolSize = {
+            ...lastConfirmedPoolSize,
+            [pKey]: { eligibleCount: pool.eligibleCount, usableCount: pool.usableCount },
+          };
+        }
       }
       const deliveredIntelMap = {};
       const codexHasSignal = auxGateEnabled
@@ -1444,6 +1621,58 @@ export function createPoolMonitor({
       observedFlags = nextObserved;
       await persistState();
     } else {
+      if (observedFlags && Boolean(observedFlags.q1Blocked) !== nextObserved.q1Blocked) {
+        recentUrgentTransitions = { ...recentUrgentTransitions, q1Flip: evalAt };
+        stateDirty = true;
+      }
+      // Track pool_account_dropped (2 consecutive fresh non-cold-start evaluations).
+      for (const [pKey, pool] of [['codex', codexPool], ['antigravity', agyPool]]) {
+        if (!pool || pool.stale === true || !Number.isFinite(pool.snapshotAt)) continue;
+        const prevSize = lastConfirmedPoolSize[pKey];
+        if (!prevSize || prevSize.eligibleCount <= 0) {
+          if (pool.eligibleCount > 0) {
+            lastConfirmedPoolSize = {
+              ...lastConfirmedPoolSize,
+              [pKey]: { eligibleCount: pool.eligibleCount, usableCount: pool.usableCount },
+            };
+            dropStreak = { ...dropStreak, [pKey]: 0 };
+            stateDirty = true;
+          }
+          continue;
+        }
+        const effVal = pool.avgEffectiveRaw ?? pool.avgFiveHourRaw ?? 0;
+        const eligibleDropped = pool.eligibleCount < prevSize.eligibleCount;
+        const abnormalUsableDropped = pool.usableCount < prevSize.usableCount && effVal >= 20;
+        if (eligibleDropped || abnormalUsableDropped) {
+          const nextCount = (dropStreak[pKey] || 0) + 1;
+          dropStreak = { ...dropStreak, [pKey]: nextCount };
+          if (nextCount >= 2) {
+            const label = PLATFORM_LABELS[pKey];
+            accountDroppedAlerts.push({
+              eventKey: 'pool_account_dropped',
+              severity: 'critical',
+              headline: `${label} 账号减员（在池 ${prevSize.eligibleCount}→${pool.eligibleCount} / 可用 ${prevSize.usableCount}→${pool.usableCount}）`,
+              commitDelivered: () => {},
+            });
+            recentUrgentTransitions = { ...recentUrgentTransitions, accountDrop: evalAt };
+            lastConfirmedPoolSize = {
+              ...lastConfirmedPoolSize,
+              [pKey]: { eligibleCount: pool.eligibleCount, usableCount: pool.usableCount },
+            };
+            dropStreak = { ...dropStreak, [pKey]: 0 };
+            stateDirty = true;
+          }
+        } else {
+          if (dropStreak[pKey] !== 0) dropStreak = { ...dropStreak, [pKey]: 0 };
+          if (pool.eligibleCount !== prevSize.eligibleCount || pool.usableCount !== prevSize.usableCount) {
+            lastConfirmedPoolSize = {
+              ...lastConfirmedPoolSize,
+              [pKey]: { eligibleCount: pool.eligibleCount, usableCount: pool.usableCount },
+            };
+            stateDirty = true;
+          }
+        }
+      }
       if (probedModelFamily) {
         if (!lastObservedMainModel) {
           lastObservedMainModel = probedModelFamily;
@@ -1477,7 +1706,7 @@ export function createPoolMonitor({
       if (dispatcher && config.enabled && auxGateEnabled) {
         // Unified aux funnel: NEVER auto-push main session; route all valid alerts + unreviewed intel to aux session.
         const auxAt = now();
-        const pendingAuxAlerts = buildPendingAlerts(observedFlags, deliveredFlags, nextEval, { forAuxReview: true, nowMs: auxAt });
+        const pendingAuxAlerts = buildPendingAlerts(observedFlags, deliveredFlags, nextEval, { forAuxReview: true, nowMs: auxAt, exhaustedTrough });
         const pendingAuxIntel = intel ? intel.getUnreviewedAuxEvents(auxAt, { includeAllFresh: true }) : [];
         const baselineEvents = intel && typeof intel.getRecentBaselineEvents === 'function'
           ? intel.getRecentBaselineEvents(3)
@@ -1490,6 +1719,9 @@ export function createPoolMonitor({
         const validAlerts = [];
         if (mainModelChangedAlert) {
           validAlerts.push({ alert: mainModelChangedAlert, headline: mainModelChangedAlert.headline, factsLine: liveFactsLine });
+        }
+        for (const dropAlert of accountDroppedAlerts) {
+          validAlerts.push({ alert: dropAlert, headline: dropAlert.headline, factsLine: liveFactsLine });
         }
         for (const alert of pendingAuxAlerts) {
           if (alert.intelPlatform && intel && typeof intel.getEffectiveIntelForPlatform === 'function') {
@@ -1506,7 +1738,7 @@ export function createPoolMonitor({
               validAlerts.push({ alert, headline: alert.headline, factsLine: liveFactsLine });
             }
           } else {
-            const resolved = resolveLiveAlertForDispatch(alert, liveView, observedFlags, deliveredFlags);
+            const resolved = resolveLiveAlertForDispatch(alert, liveView, observedFlags, deliveredFlags, { exhaustedTrough });
             if (resolved.valid) {
               validAlerts.push({ alert, headline: resolved.headline, factsLine: liveFactsLine });
             }
@@ -1546,7 +1778,7 @@ export function createPoolMonitor({
         }
       } else if (dispatcher && config.enabled) {
         // Fallback direct push when aux session is disabled or unbound (strictly NO L2 and NO healthy-pool q1_blocked).
-        const pendingAlerts = buildPendingAlerts(observedFlags, deliveredFlags, nextEval, { auxGateEnabled: false, nowMs: evalAt });
+        const pendingAlerts = buildPendingAlerts(observedFlags, deliveredFlags, nextEval, { auxGateEnabled: false, nowMs: evalAt, exhaustedTrough });
         for (const alert of pendingAlerts) {
           if (disposed) break;
           const sendAt = now();
@@ -1582,6 +1814,7 @@ export function createPoolMonitor({
             const resolved = resolveLiveAlertForDispatch(alert, liveView, observedFlags, deliveredFlags, {
               auxGateEnabled: liveAuxGate,
               forMainDirectPush: true,
+              exhaustedTrough,
             });
             if (!resolved.valid) {
               appendLog('skip', `跳过条件已解除的过期告警：${alert.eventKey}`);
@@ -1648,10 +1881,8 @@ export function createPoolMonitor({
       healthLabel: view.healthLabel,
       highlights: [...view.highlights],
       mainSession: sanitizeMainSession(lastMainSession),
-      platforms: {
-        codex: { ...view.platforms.codex },
-        antigravity: { ...view.platforms.antigravity },
-      },
+      notifyMainQuota: readNotifyMainQuota(),
+      platforms: attachPlatformVerification(view.platforms, intel),
       recommendationVersion,
       recommendation: cloneRecommendation(recommendation, recommendationVersion),
       recommendationHistory: recommendationHistory.map(cloneHistoryEntry),
@@ -1661,6 +1892,7 @@ export function createPoolMonitor({
         sources: Array.isArray(intelSnap.sources) ? intelSnap.sources : [],
         events: Array.isArray(intelSnap.events) ? intelSnap.events : [],
         localJumps: Array.isArray(intelSnap.localJumps) ? intelSnap.localJumps : [],
+        lastVerifiedAtByPlatform: intelSnap.lastVerifiedAtByPlatform ?? { codex: null, antigravity: null },
       },
       config: {
         ...config,
@@ -1697,7 +1929,7 @@ export function createPoolMonitor({
     if (isEvalStale(at)) {
       await evaluate({ allowDispatch: false });
     }
-    return toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory, platform, now(), intel, lastMainSession);
+    return toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory, platform, now(), intel, lastMainSession, readNotifyMainQuota());
   }
 
   async function refreshIntel() {
@@ -2003,6 +2235,8 @@ export function createPoolMonitor({
     let pushStatus = shouldPush ? 'failed' : 'skipped';
 
     if (shouldPush) {
+      recentUrgentTransitions = { ...recentUrgentTransitions, manualOverride: now() };
+      await persistState();
       const auxBound = Boolean((cleanText(config.auxBotId) || cleanText(config.auxBotName)) && cleanText(config.auxChatId) && dispatcher?.pushManualOverrideToAuxSession);
       if (auxBound) {
         const auxRes = await dispatcher.pushManualOverrideToAuxSession({
@@ -2142,8 +2376,19 @@ export function createPoolMonitor({
         snapshot: snapshot(),
       };
     }
+    if (res.heartbeat === true) {
+      return {
+        success: true,
+        ok: true,
+        heartbeat: true,
+        provider: res.provider,
+        verifiedAt: res.verifiedAt,
+        ...(res.note ? { note: res.note } : {}),
+        snapshot: snapshot(),
+      };
+    }
     if (!disposed) await evaluate({ allowDispatch: true });
-    const compact = toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory, null, now(), intel);
+    const compact = toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory, null, now(), intel, lastMainSession, readNotifyMainQuota());
     return {
       success: true,
       accepted: true,
@@ -2302,15 +2547,24 @@ export function createPoolMonitor({
       return { success: false, sent: false, code: 'no_main_bot', reason: '未绑定主会话 Bot' };
     }
     const title = cleanRedactedText(String(input?.title ?? '').trim(), 120);
-    const summary = cleanRedactedText(String(input?.summary ?? '').trim(), 180);
+    const summary = cleanRedactedText(String(input?.summary ?? '').trim(), 200);
     const reason = input?.reason !== undefined ? cleanRedactedText(String(input.reason ?? '').trim(), 120) : '';
     const alertKind = input?.alertKind !== undefined ? cleanRedactedText(String(input.alertKind ?? '').trim(), 40) : '';
+    const priority = input?.priority === 'urgent' ? 'urgent' : 'normal';
     if (!title) return { success: false, sent: false, code: 'invalid_payload', reason: 'title 不能为空' };
     if (!summary) return { success: false, sent: false, code: 'invalid_payload', reason: 'summary 不能为空' };
 
     const view = projectLiveEvalView(lastEval, now(), intel);
     const factsLine = buildFactsLine(view.platforms.codex, view.platforms.antigravity);
-    const res = await dispatcher.pushAuxEscalationToMainSession({ title, summary, reason, alertKind, factsLine });
+    const res = await dispatcher.pushAuxEscalationToMainSession({
+      title,
+      summary,
+      reason,
+      alertKind,
+      priority,
+      urgentEligible: isUrgentNotifyEligible(now()),
+      factsLine,
+    });
     if (!res?.sent) {
       const code = res?.skipped || 'send_failed';
       const fallbackMsg = code === 'cooldown'
@@ -2324,16 +2578,19 @@ export function createPoolMonitor({
         success: false,
         sent: false,
         code,
-        reason: cleanRedactedText(res?.error || fallbackMsg, 160),
+        reason: cleanRedactedText(res?.error || fallbackMsg, 180),
+        quota: res?.quota ?? readNotifyMainQuota(),
       };
     }
-    appendLog('push', `辅判递交主会话：${res.subject}`);
+    appendLog('push', `辅判递交主会话（${priority === 'urgent' ? '紧急' : '常规'}）：${res.subject}`);
     if (!disposed) onChanged();
     return {
       success: true,
       sent: true,
       subject: res.subject,
       eventKey: res.eventKey,
+      priority: res.priority ?? priority,
+      quota: res.quota ?? readNotifyMainQuota(),
     };
   }
 

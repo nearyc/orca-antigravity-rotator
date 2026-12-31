@@ -329,11 +329,49 @@ export function resolveNpmInstallSpec({
   return null;
 }
 
-function execFilePromise(cmd, args, opts) {
+function extractTailLines(raw, maxLines = 3) {
+  const lines = String(raw ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.length) return '';
+  return lines.slice(-maxLines).join(' | ');
+}
+
+export function formatExecFileError(err, stdout = '', stderr = '', { maxLen = 400 } = {}) {
+  const metaParts = [];
+  if (err?.killed) metaParts.push('killed=true');
+  if (err?.signal) metaParts.push(`signal=${err.signal}`);
+  if (err?.code !== undefined && err?.code !== null && err?.code !== '') metaParts.push(`code=${err.code}`);
+  const prefix = metaParts.length ? `[${metaParts.join(', ')}]` : '';
+
+  const errTail = extractTailLines(stderr, 3);
+  const outTail = extractTailLines(stdout, 2);
+  let detail = '';
+  if (errTail && outTail && outTail !== errTail) {
+    detail = `stderr: ${errTail}; stdout: ${outTail}`;
+  } else if (errTail) {
+    detail = errTail;
+  } else if (outTail) {
+    detail = outTail;
+  } else {
+    detail = extractTailLines(err?.message || 'EXEC_ERROR', 2) || 'EXEC_ERROR';
+  }
+
+  const combined = prefix ? `${prefix} ${detail}` : detail;
+  if (combined.length <= maxLen) return combined;
+  if (prefix && maxLen > prefix.length + 10) {
+    const budget = maxLen - prefix.length - 4;
+    return `${prefix} …${combined.slice(-budget)}`;
+  }
+  return `…${combined.slice(-(maxLen - 1))}`;
+}
+
+function execFilePromise(cmd, args, opts, execFileFn = execFile) {
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { windowsHide: true, maxBuffer: 4 * 1024 * 1024, ...opts }, (err, stdout, stderr) => {
+    execFileFn(cmd, args, { windowsHide: true, maxBuffer: 4 * 1024 * 1024, ...opts }, (err, stdout, stderr) => {
       if (err) {
-        const msg = String(stderr || stdout || err.message || 'EXEC_ERROR').slice(0, 400);
+        const msg = formatExecFileError(err, stdout, stderr, { maxLen: 400 });
         reject(new Error(msg));
         return;
       }
@@ -342,10 +380,23 @@ function execFilePromise(cmd, args, opts) {
   });
 }
 
-export async function defaultRunLmfpdBatch({ endpoint, model, samples, apiKey, env = process.env }) {
+export async function defaultRunLmfpdBatch({
+  endpoint,
+  model,
+  samples,
+  apiKey,
+  env = process.env,
+  concurrency = 3,
+  sampleTimeoutMs = 45_000,
+  retryDelayMs = 3_000,
+  execFileFn = execFile,
+  pkgDirOverride = null,
+  runtimeOverride = null,
+  sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
+}) {
   if (!apiKey) throw new Error('未找到 q1 API Key（ANTHROPIC_API_KEY / Q1_API_KEY / codex_model_providers.json）');
   const scrub = (text) => String(text ?? '').replaceAll(apiKey, '[redacted]');
-  let pkgDir = findCachedLmfpdDir();
+  let pkgDir = pkgDirOverride || findCachedLmfpdDir();
   if (!pkgDir) {
     const cacheDir = join(tmpdir(), 'orca-rotator-lmfpd');
     const spec = resolveNpmInstallSpec({ execPath: process.execPath, env, cacheDir });
@@ -354,7 +405,7 @@ export async function defaultRunLmfpdBatch({ endpoint, model, samples, apiKey, e
     }
     try {
       if (spec.kind !== 'bunx') mkdirSync(cacheDir, { recursive: true });
-      await execFilePromise(spec.cmd, spec.args, { env, timeout: 120_000 });
+      await execFilePromise(spec.cmd, spec.args, { env, timeout: 120_000 }, execFileFn);
     } catch (err) {
       throw new Error(`初始化 lmfpd 缓存失败：${scrub(err?.message)}`);
     }
@@ -370,17 +421,30 @@ export async function defaultRunLmfpdBatch({ endpoint, model, samples, apiKey, e
     LMFPD_MODEL: model,
     LMFPD_SAMPLES: String(samples),
     LMFPD_EFFORT: 'medium',
+    LMFPD_CONCURRENCY: String(Math.max(1, Math.min(10, Math.round(Number(concurrency) || 3)))),
+    LMFPD_SAMPLE_TIMEOUT_MS: String(Math.max(1_000, Math.min(180_000, Math.round(Number(sampleTimeoutMs) || 45_000)))),
     LMFPD_PACKAGE_DIR: pkgDir,
   };
-  const runtime = resolveJsRuntime({ execPath: process.execPath, env });
+  const runtime = runtimeOverride || resolveJsRuntime({ execPath: process.execPath, env });
   if (!runtime) {
     throw new Error('lmfpd 批测执行失败：未找到 Node.js 或 Bun 运行时（请安装 Node.js ≥22 或 Bun 后重试）');
   }
   let out;
-  try {
-    out = await execFilePromise(runtime.cmd, [RUNNER_PATH], { env: childEnv, timeout: 240_000 });
-  } catch (err) {
-    throw new Error(`lmfpd 批测执行失败：${scrub(err?.message)}`);
+  let lastRunErr = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      out = await execFilePromise(runtime.cmd, [RUNNER_PATH], { env: childEnv, timeout: 240_000 }, execFileFn);
+      lastRunErr = null;
+      break;
+    } catch (err) {
+      lastRunErr = err;
+      if (attempt === 0 && retryDelayMs > 0) {
+        await sleepFn(retryDelayMs);
+      }
+    }
+  }
+  if (lastRunErr) {
+    throw new Error(`lmfpd 批测执行失败：${scrub(lastRunErr?.message)}`);
   }
   const lastLine = out.stdout.trim().split(/\r?\n/).filter(Boolean).at(-1) || '';
   let parsed;
@@ -409,6 +473,8 @@ export function createQ1Monitor({
   onChanged = () => {},
   onLog = () => {},
   notify = () => {},
+  errorRetryMinMinutes = 10,
+  errorRetryMaxMinutes = 15,
 } = {}) {
   let config = { ...DEFAULT_Q1_CONFIG };
   let status = 'healthy'; // 'healthy' | 'blocked'
@@ -709,10 +775,7 @@ export function createQ1Monitor({
     } catch (err) {
       const safeErr = String(err?.message || 'ERROR').replaceAll(apiKey, '[redacted]');
       lastError = safeErr;
-      nextCheckAt = now() + randomRangeMs(
-        status === 'blocked' ? config.blockedRetryMinMinutes : config.intervalMinMinutes,
-        status === 'blocked' ? config.blockedRetryMaxMinutes : config.intervalMaxMinutes,
-      );
+      nextCheckAt = now() + randomRangeMs(errorRetryMinMinutes, errorRetryMaxMinutes);
       emitLog('inconclusive', `q1 测智异常（不误封）：${safeErr}`);
       await persist();
       return { ran: false, reason: 'batch_error', error: safeErr };

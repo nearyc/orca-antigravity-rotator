@@ -108,37 +108,41 @@ export const MCP_TOOLS = [
   },
   {
     name: 'rotator_intel_report',
-    description: 'Submit structured reset-intel review verdict from auxiliary session or operator.',
+    description: 'Submit structured reset-intel review verdict or verifiedNoNewIntel heartbeat from auxiliary session. provider must be exactly "codex" or "antigravity"; summary <= 200 chars.',
     inputSchema: {
       type: 'object',
       properties: {
-        provider: { type: 'string', enum: ['codex', 'antigravity'] },
+        provider: { type: 'string', enum: ['codex', 'antigravity'], description: 'Must be exactly "codex" or "antigravity".' },
         level: { type: 'string', enum: ['L0', 'L1', 'L2', 'L3'] },
         confidence: { type: 'number', minimum: 0, maximum: 100 },
         mode: { type: 'string', enum: ['sprint', 'soft_sprint', 'cooldown', 'none'] },
         basedOnEventAt: { type: ['number', 'string'] },
         windowEndAt: { type: ['number', 'string'] },
         ttlHours: { type: 'number' },
-        summary: { type: 'string' },
+        summary: { type: 'string', maxLength: 200, description: 'Verdict summary (<= 200 chars).' },
         sourceUrl: { type: 'string' },
         eventId: { type: 'string' },
         basedOnEventId: { type: 'string' },
         expectedClearGeneration: { type: ['integer', 'null'], minimum: 0 },
+        overrideActive: { type: 'boolean', description: 'Set true only when explicitly overturning an active unexpired L3/sprint with verified contradictory evidence.' },
+        verifiedNoNewIntel: { type: 'boolean', description: 'Lightweight heartbeat recording that this platform was inspected with no new intel.' },
+        note: { type: 'string', maxLength: 120, description: 'Optional short heartbeat note.' },
       },
-      required: ['provider', 'level', 'summary'],
+      required: ['provider'],
       additionalProperties: false,
     },
   },
   {
     name: 'rotator_notify_main',
-    description: 'Escalate a verified alert or reset signal from auxiliary session to the bound main session using configured push quotas and cooldown.',
+    description: 'Escalate a verified alert or reset signal from auxiliary session to the bound main session using normal or urgent push quotas.',
     inputSchema: {
       type: 'object',
       properties: {
         title: { type: 'string' },
-        summary: { type: 'string' },
+        summary: { type: 'string', maxLength: 200 },
         reason: { type: 'string' },
         alertKind: { type: 'string' },
+        priority: { type: 'string', enum: ['normal', 'urgent'], description: 'Optional priority; urgent requires a server-verified major flip/drop/override.' },
       },
       required: ['title', 'summary'],
       additionalProperties: false,
@@ -160,15 +164,19 @@ const INTEL_ALLOWED_KEYS = new Set([
   'eventId',
   'basedOnEventId',
   'expectedClearGeneration',
+  'overrideActive',
+  'verifiedNoNewIntel',
+  'note',
 ]);
 const INTEL_CLEAR_ALLOWED_KEYS = new Set(['platform', 'provider']);
-const NOTIFY_MAIN_ALLOWED_KEYS = new Set(['title', 'summary', 'reason', 'alertKind']);
+const NOTIFY_MAIN_ALLOWED_KEYS = new Set(['title', 'summary', 'reason', 'alertKind', 'priority']);
 const INTEL_CONFLICT_REASONS = new Set([
   'superseded_by_newer_evidence',
   'stale_after_clear',
   'cross_platform_event_id',
   'missing_evidence_baseline',
   'expired_or_invalid_evidence',
+  'cannot_downgrade_active_l3',
 ]);
 
 function pickExternalRecommendation(raw) {
@@ -202,11 +210,34 @@ function validateAndPickObject(raw, allowedSet) {
 function validateIntelPayload(raw) {
   const validated = validateAndPickObject(raw, INTEL_ALLOWED_KEYS);
   if (!validated.ok) return validated;
-  if (Object.hasOwn(validated.value, 'expectedClearGeneration') && validated.value.expectedClearGeneration !== null) {
-    const gen = validated.value.expectedClearGeneration;
+  const v = validated.value;
+  if (Object.hasOwn(v, 'expectedClearGeneration') && v.expectedClearGeneration !== null) {
+    const gen = v.expectedClearGeneration;
     if (!Number.isInteger(gen) || gen < 0) {
       return { ok: false, error: 'expectedClearGeneration 必须为非负整数' };
     }
+  }
+  if (v.verifiedNoNewIntel !== undefined && typeof v.verifiedNoNewIntel !== 'boolean') {
+    return { ok: false, error: 'verifiedNoNewIntel 必须为布尔值' };
+  }
+  if (v.overrideActive !== undefined && typeof v.overrideActive !== 'boolean') {
+    return { ok: false, error: 'overrideActive 必须为布尔值' };
+  }
+  if (v.note !== undefined && typeof v.note !== 'string') {
+    return { ok: false, error: 'note 必须为字符串' };
+  }
+  if (v.verifiedNoNewIntel === true) {
+    if (typeof v.provider !== 'string' || !normalizePlatform(v.provider)) {
+      return { ok: false, error: 'provider 必须为 "codex" 或 "antigravity"' };
+    }
+    return {
+      ok: true,
+      value: {
+        provider: normalizePlatform(v.provider),
+        verifiedNoNewIntel: true,
+        ...(v.note !== undefined ? { note: cleanRedactedText(v.note.trim(), 120) } : {}),
+      },
+    };
   }
   return validated;
 }
@@ -214,11 +245,11 @@ function validateIntelPayload(raw) {
 function validateNotifyMainPayload(raw) {
   const validated = validateAndPickObject(raw, NOTIFY_MAIN_ALLOWED_KEYS);
   if (!validated.ok) return validated;
-  const { title, summary, reason, alertKind } = validated.value;
+  const { title, summary, reason, alertKind, priority } = validated.value;
   if (typeof title !== 'string' || !cleanRedactedText(title.trim(), 120)) {
     return { ok: false, error: 'title 必须为非空字符串' };
   }
-  if (typeof summary !== 'string' || !cleanRedactedText(summary.trim(), 180)) {
+  if (typeof summary !== 'string' || !cleanRedactedText(summary.trim(), 200)) {
     return { ok: false, error: 'summary 必须为非空字符串' };
   }
   if (reason !== undefined && typeof reason !== 'string') {
@@ -227,13 +258,17 @@ function validateNotifyMainPayload(raw) {
   if (alertKind !== undefined && typeof alertKind !== 'string') {
     return { ok: false, error: 'alertKind 必须为字符串' };
   }
+  if (priority !== undefined && priority !== 'normal' && priority !== 'urgent') {
+    return { ok: false, error: 'priority 必须为 "normal" 或 "urgent"' };
+  }
   return {
     ok: true,
     value: {
       title: cleanRedactedText(title.trim(), 120),
-      summary: cleanRedactedText(summary.trim(), 180),
+      summary: cleanRedactedText(summary.trim(), 200),
       ...(reason !== undefined ? { reason: cleanRedactedText(reason.trim(), 120) } : {}),
       ...(alertKind !== undefined ? { alertKind: cleanRedactedText(alertKind.trim(), 40) } : {}),
+      ...(priority !== undefined ? { priority } : {}),
     },
   };
 }
@@ -702,6 +737,24 @@ export function createControlServer({
               },
             };
           }
+          if (res.heartbeat === true) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                content: [{
+                  type: 'text',
+                  text: stringifyRedacted({
+                    ok: true,
+                    heartbeat: true,
+                    provider: res.provider,
+                    verifiedAt: res.verifiedAt,
+                    ...(res.note ? { note: res.note } : {}),
+                  }),
+                }],
+              },
+            };
+          }
           return {
             jsonrpc: '2.0',
             id,
@@ -747,6 +800,7 @@ export function createControlServer({
                     code: res?.code ?? 'notify_rejected',
                     reason: cleanRedactedText(res?.reason || 'Notify main rejected.', 180),
                     error: cleanRedactedText(res?.reason || 'Notify main rejected.', 180),
+                    ...(res?.quota ? { quota: res.quota } : {}),
                   }),
                 }],
               },
@@ -758,7 +812,14 @@ export function createControlServer({
             result: {
               content: [{
                 type: 'text',
-                text: stringifyRedacted({ success: true, sent: true, subject: res.subject, eventKey: res.eventKey }),
+                text: stringifyRedacted({
+                  success: true,
+                  sent: true,
+                  subject: res.subject,
+                  eventKey: res.eventKey,
+                  ...(res.priority ? { priority: res.priority } : {}),
+                  ...(res.quota ? { quota: res.quota } : {}),
+                }),
               }],
             },
           };
@@ -929,10 +990,24 @@ export function createControlServer({
             ? 403
             : ((code === 'cooldown' || code === 'daily_cap' || code === 'in_flight') ? 429 : 400);
           const safeReason = cleanRedactedText(resNotify?.reason || 'Notify main rejected.', 180);
-          writeJson(res, statusCode, { success: false, sent: false, code, reason: safeReason, error: safeReason });
+          writeJson(res, statusCode, {
+            success: false,
+            sent: false,
+            code,
+            reason: safeReason,
+            error: safeReason,
+            ...(resNotify?.quota ? { quota: resNotify.quota } : {}),
+          });
           return;
         }
-        writeJson(res, 200, { success: true, sent: true, subject: resNotify.subject, eventKey: resNotify.eventKey });
+        writeJson(res, 200, {
+          success: true,
+          sent: true,
+          subject: resNotify.subject,
+          eventKey: resNotify.eventKey,
+          ...(resNotify.priority ? { priority: resNotify.priority } : {}),
+          ...(resNotify.quota ? { quota: resNotify.quota } : {}),
+        });
       } catch (err) {
         writeJson(res, 500, { error: safeErrorText(err, 'Notify main failed.') });
       }
@@ -970,6 +1045,16 @@ export function createControlServer({
             ...(resIntel?.code ? { code: resIntel.code } : {}),
             reason: safeReason,
             error: safeReason,
+          });
+          return;
+        }
+        if (resIntel.heartbeat === true) {
+          writeJson(res, 200, {
+            ok: true,
+            heartbeat: true,
+            provider: resIntel.provider,
+            verifiedAt: resIntel.verifiedAt,
+            ...(resIntel.note ? { note: resIntel.note } : {}),
           });
           return;
         }

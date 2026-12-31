@@ -2297,7 +2297,7 @@
     wrapEl.title = `平均剩余 ${clamped}%`;
   }
 
-  function renderMonitorIntelStrip(el, intel, now, platform = null) {
+  function renderMonitorIntelStrip(el, intel, now, platform = null, pool = null) {
     const isExpired = Boolean(
       intel && (
         intel.expired === true
@@ -2308,8 +2308,22 @@
     const hasIntel = intel && typeof intel === 'object' && !isExpired && (
       intel.summary || intel.level || intel.localJumpConfirmed || (intel.signal && intel.signal !== 'none')
     );
-    el.hidden = !hasIntel;
     if (!hasIntel) {
+      const verifiedAt = Number(pool?.lastVerifiedAt);
+      const isRecentVerify = Number.isFinite(verifiedAt)
+        && verifiedAt > 0
+        && (now - verifiedAt) <= 24 * 3_600_000;
+      if (isRecentVerify) {
+        const verifiedNote = typeof pool?.lastVerifiedNote === 'string' ? pool.lastVerifiedNote.trim() : '';
+        const verifiedText = `已于 ${formatExpiryClock(verifiedAt, now)} 核查 · 暂无新动态`;
+        el.hidden = false;
+        el.title = verifiedNote ? `${verifiedText} · ${verifiedNote}` : verifiedText;
+        const txt = node('span', verifiedText, 'monitor-intel-strip-text');
+        txt.style.color = 'var(--muted)';
+        el.replaceChildren(node('span', '已核查', 'badge outline'), txt);
+        return;
+      }
+      el.hidden = true;
       el.replaceChildren();
       el.title = '';
       return;
@@ -2549,7 +2563,7 @@
       }
     }
 
-    renderMonitorIntelStrip(intelEl, pool.resetIntel, now, 'codex');
+    renderMonitorIntelStrip(intelEl, pool.resetIntel, now, 'codex', pool);
   }
 
   function renderAgyMonitorCard(pool, now) {
@@ -2690,7 +2704,7 @@
       }
     }
 
-    renderMonitorIntelStrip(intelEl, pool.resetIntel, now, 'antigravity');
+    renderMonitorIntelStrip(intelEl, pool.resetIntel, now, 'antigravity', pool);
   }
 
   function findPolicyBot(bots, botId, botName, chatId) {

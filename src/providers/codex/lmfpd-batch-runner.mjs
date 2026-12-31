@@ -108,15 +108,93 @@ export async function loadLmfpdExports(pkgDir) {
   return resolved;
 }
 
+const DEFAULT_CONCURRENCY = 3;
+const DEFAULT_SAMPLE_TIMEOUT_MS = 45_000;
+
+function writeFatalStderr(msg) {
+  try {
+    process.stderr.write(`${String(msg ?? '').slice(0, 320)}\n`);
+  } catch { /* ignore */ }
+}
+
+export async function runBoundedSamples(
+  samples,
+  runOne,
+  { concurrency = DEFAULT_CONCURRENCY, sampleTimeoutMs = DEFAULT_SAMPLE_TIMEOUT_MS, parentSignal = null, secret = '' } = {},
+) {
+  const total = Math.max(0, Math.round(Number(samples) || 0));
+  if (total === 0) return [];
+  const limit = Math.max(1, Math.min(total, Math.round(Number(concurrency) || DEFAULT_CONCURRENCY)));
+  const timeoutMs = Math.max(100, Math.min(180_000, Math.round(Number(sampleTimeoutMs) || DEFAULT_SAMPLE_TIMEOUT_MS)));
+  const results = new Array(total);
+  let nextIdx = 0;
+
+  const execOne = async (idx) => {
+    const sampleController = new AbortController();
+    const onParentAbort = () => sampleController.abort(parentSignal?.reason || new Error('PARENT_ABORT'));
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        sampleController.abort(parentSignal.reason || new Error('PARENT_ABORT'));
+      } else {
+        parentSignal.addEventListener('abort', onParentAbort, { once: true });
+      }
+    }
+    let timer = null;
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        sampleController.abort(new Error(`sample_timeout_${timeoutMs}ms`));
+        resolve({
+          prediction: null,
+          decision: null,
+          reason: null,
+          error: `sample_timeout_${timeoutMs}ms`,
+          firstByteMs: null,
+          throughput: null,
+          responseModel: null,
+        });
+      }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+    });
+    const workPromise = Promise.resolve()
+      .then(() => runOne(sampleController.signal, idx))
+      .catch((err) => ({
+        prediction: null,
+        decision: null,
+        reason: null,
+        error: scrubSecret(err?.message || String(err), secret),
+        firstByteMs: null,
+        throughput: null,
+        responseModel: null,
+      }));
+    try {
+      results[idx] = await Promise.race([workPromise, timeoutPromise]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+    }
+  };
+
+  const workers = Array.from({ length: limit }, async () => {
+    while (nextIdx < total) {
+      const idx = nextIdx++;
+      await execOne(idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
 async function main() {
   const apiKey = process.env.API_KEY || '';
   if (!apiKey) {
+    writeFatalStderr('API_KEY is not set');
     process.stdout.write(JSON.stringify({ ok: false, error: 'API_KEY is not set' }) + '\n');
     process.exitCode = 1;
     return;
   }
   const endpoint = (process.env.LMFPD_ENDPOINT || '').trim();
   if (!endpoint) {
+    writeFatalStderr('LMFPD_ENDPOINT is not set');
     process.stdout.write(JSON.stringify({ ok: false, error: 'LMFPD_ENDPOINT is not set' }) + '\n');
     process.exitCode = 1;
     return;
@@ -124,9 +202,12 @@ async function main() {
   const model = (process.env.LMFPD_MODEL || 'gpt-6.3-astra').trim();
   const effort = (process.env.LMFPD_EFFORT || 'medium').trim();
   const samples = Math.max(1, Math.min(20, Math.round(Number(process.env.LMFPD_SAMPLES) || 5)));
+  const concurrency = Math.max(1, Math.min(10, Math.round(Number(process.env.LMFPD_CONCURRENCY) || DEFAULT_CONCURRENCY)));
+  const sampleTimeoutMs = Math.max(1_000, Math.min(180_000, Math.round(Number(process.env.LMFPD_SAMPLE_TIMEOUT_MS) || DEFAULT_SAMPLE_TIMEOUT_MS)));
 
   const pkgDir = findLatestLmfpdPackageDir(process.env.LMFPD_PACKAGE_DIR);
   if (!pkgDir) {
+    writeFatalStderr('lmfpd cache directory not found');
     process.stdout.write(JSON.stringify({ ok: false, error: 'lmfpd cache directory not found' }) + '\n');
     process.exitCode = 2;
     return;
@@ -160,9 +241,10 @@ async function main() {
   process.once('SIGINT', () => controller.abort());
   process.once('SIGTERM', () => controller.abort());
 
-  const tasks = Array.from({ length: samples }, async () => {
-    try {
-      const state = await runDetection(settings, bank, detector, () => {}, controller.signal);
+  const results = await runBoundedSamples(
+    samples,
+    async (signal) => {
+      const state = await runDetection(settings, bank, detector, () => {}, signal);
       const parsed = JSON.parse(serializeResult(state, settings, bank));
       const round0 = parsed?.rounds?.[0];
       const analysis = round0?.analysis ?? null;
@@ -176,31 +258,9 @@ async function main() {
         throughput: Number.isFinite(sample0?.throughput) ? sample0.throughput : null,
         responseModel: sample0?.responseModel ?? null,
       };
-    } catch (err) {
-      return {
-        prediction: null,
-        decision: null,
-        reason: null,
-        error: scrubSecret(err?.message || String(err), apiKey),
-        firstByteMs: null,
-        throughput: null,
-        responseModel: null,
-      };
-    }
-  });
-
-  const settled = await Promise.allSettled(tasks);
-  const results = settled.map((item) => item.status === 'fulfilled'
-    ? item.value
-    : {
-        prediction: null,
-        decision: null,
-        reason: null,
-        error: scrubSecret(item.reason?.message || String(item.reason), apiKey),
-        firstByteMs: null,
-        throughput: null,
-        responseModel: null,
-      });
+    },
+    { concurrency, sampleTimeoutMs, parentSignal: controller.signal, secret: apiKey },
+  );
 
   process.stdout.write(JSON.stringify({ ok: true, results }) + '\n');
 }
@@ -216,7 +276,9 @@ function isMainModule() {
 if (isMainModule()) {
   main().catch((err) => {
     const secret = process.env.API_KEY || '';
-    process.stdout.write(JSON.stringify({ ok: false, error: scrubSecret(err?.message || String(err), secret) }) + '\n');
+    const safeMsg = scrubSecret(err?.message || String(err), secret);
+    writeFatalStderr(safeMsg);
+    process.stdout.write(JSON.stringify({ ok: false, error: safeMsg }) + '\n');
     process.exitCode = 1;
   });
 }

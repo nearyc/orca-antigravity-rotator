@@ -5,8 +5,8 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { findLatestLmfpdPackageDir, loadLmfpdExports } from './src/providers/codex/lmfpd-batch-runner.mjs';
-import { resolveJsRuntime, resolveNpmInstallSpec } from './src/providers/codex/q1-monitor.mjs';
+import { findLatestLmfpdPackageDir, loadLmfpdExports, runBoundedSamples } from './src/providers/codex/lmfpd-batch-runner.mjs';
+import { defaultRunLmfpdBatch, formatExecFileError, resolveJsRuntime, resolveNpmInstallSpec } from './src/providers/codex/q1-monitor.mjs';
 import {
   classifyLmfpdSample,
   createQ1Monitor,
@@ -675,4 +675,144 @@ test('lmfpd runner is pure Node (zero Bun. API), prefers orca-rotator-lmfpd cach
     env: {},
     exists: () => false,
   }), null);
+});
+
+test('track A q1: formatExecFileError preserves killed/signal/code and tail lines within 400 chars', () => {
+  const longCmd = `Command failed: node ${'x'.repeat(500)}/lmfpd-batch-runner.mjs`;
+  const timeoutErr = Object.assign(new Error(longCmd), { killed: true, signal: 'SIGTERM', code: null });
+  const msgTimeout = formatExecFileError(timeoutErr, '', '');
+  assert.ok(msgTimeout.length <= 400, `expected <= 400 chars, got ${msgTimeout.length}`);
+  assert.match(msgTimeout, /killed=true/);
+  assert.match(msgTimeout, /signal=SIGTERM/);
+  assert.match(msgTimeout, /lmfpd-batch-runner\.mjs$/);
+
+  const errWithStreams = Object.assign(new Error(longCmd), { code: 1 });
+  const msgStreams = formatExecFileError(
+    errWithStreams,
+    'line1\n{"ok":false,"error":"upstream_502"}',
+    'noise\nfatal: connection reset by peer',
+  );
+  assert.ok(msgStreams.length <= 400);
+  assert.match(msgStreams, /code=1/);
+  assert.match(msgStreams, /fatal: connection reset by peer/);
+  assert.match(msgStreams, /upstream_502/);
+  assert.doesNotMatch(msgStreams, /Command failed:/);
+});
+
+test('track A q1: runBoundedSamples enforces concurrency cap and isolates single-sample timeout', async () => {
+  let active = 0;
+  let maxActive = 0;
+  const startedAt = Date.now();
+  const results = await runBoundedSamples(
+    6,
+    async (signal, idx) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      try {
+        if (idx === 1) {
+          await new Promise((_, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason || new Error('aborted')), { once: true });
+          });
+        }
+        await new Promise((r) => setTimeout(r, 15));
+        return { prediction: 'gpt-6.3-astra', decision: 'match', reason: 'ok', error: null, firstByteMs: 15, throughput: 10, responseModel: 'gpt-6.3-astra' };
+      } finally {
+        active -= 1;
+      }
+    },
+    { concurrency: 3, sampleTimeoutMs: 120 },
+  );
+  assert.equal(results.length, 6);
+  assert.ok(maxActive <= 3, `expected max concurrency <= 3, got ${maxActive}`);
+  assert.equal(results[1].prediction, null);
+  assert.match(results[1].error, /sample_timeout_120ms/);
+  for (const idx of [0, 2, 3, 4, 5]) {
+    assert.equal(results[idx].prediction, 'gpt-6.3-astra');
+  }
+  assert.ok(Date.now() - startedAt < 2000, 'single timed-out sample must not stall whole batch');
+});
+
+test('track A q1: defaultRunLmfpdBatch retries once on subprocess failure and surfaces real tail error', async () => {
+  let calls = 0;
+  const sleeps = [];
+  const resOk = await defaultRunLmfpdBatch({
+    endpoint: 'https://api.example.com/v1',
+    model: 'gpt-6.3-astra',
+    samples: 2,
+    apiKey: 'secret-token-xyz',
+    pkgDirOverride: 'C:\\fake-pkg',
+    runtimeOverride: { kind: 'node', cmd: 'node' },
+    retryDelayMs: 3_000,
+    sleepFn: async (ms) => { sleeps.push(ms); },
+    execFileFn: (_cmd, _args, opts, cb) => {
+      calls += 1;
+      assert.equal(opts.env.LMFPD_CONCURRENCY, '3');
+      assert.equal(opts.env.LMFPD_SAMPLE_TIMEOUT_MS, '45000');
+      if (calls === 1) {
+        cb(Object.assign(new Error('Command failed'), { killed: true, signal: 'SIGTERM' }), '', 'transient timeout');
+        return;
+      }
+      cb(null, JSON.stringify({ ok: true, results: [{ prediction: 'gpt-6.3-astra' }, { prediction: 'gpt-6.3-astra' }] }), '');
+    },
+  });
+  assert.equal(calls, 2);
+  assert.deepEqual(sleeps, [3_000]);
+  assert.equal(resOk.length, 2);
+
+  let failCalls = 0;
+  await assert.rejects(
+    () => defaultRunLmfpdBatch({
+      endpoint: 'https://api.example.com/v1',
+      model: 'gpt-6.3-astra',
+      samples: 2,
+      apiKey: 'secret-token-xyz',
+      pkgDirOverride: 'C:\\fake-pkg',
+      runtimeOverride: { kind: 'node', cmd: 'node' },
+      retryDelayMs: 10,
+      sleepFn: async () => {},
+      execFileFn: (_cmd, _args, _opts, cb) => {
+        failCalls += 1;
+        cb(Object.assign(new Error('Command failed'), { killed: true, signal: 'SIGTERM' }), '', 'upstream secret-token-xyz hung');
+      },
+    }),
+    (err) => {
+      assert.equal(failCalls, 2);
+      assert.match(err.message, /killed=true/);
+      assert.match(err.message, /signal=SIGTERM/);
+      assert.match(err.message, /\[redacted\]/);
+      assert.doesNotMatch(err.message, /secret-token-xyz/);
+      return true;
+    },
+  );
+});
+
+test('track A q1: batch_error shortens nextCheckAt to 10-15 minutes without false blocking', async (t) => {
+  let clock = NOW;
+  let blockedState = false;
+  const logs = [];
+  const storage = makeMemoryStorage({
+    'codex-q1-state': { status: 'healthy', config: { upstreamBaseUrl: 'https://api.example.com/v1' } },
+  });
+  const monitor = createQ1Monitor({
+    storage,
+    proxy: {
+      setGptBlocked: (v) => { blockedState = Boolean(v); },
+      setConfig: () => {},
+      status: () => ({ running: true, port: 28473, localBaseUrl: 'http://127.0.0.1:28473/v1', gptBlocked: blockedState, blockedCount: 0, passedCount: 0 }),
+    },
+    resolveApiKey: () => 'unused-key',
+    now: () => clock,
+    random: () => 0.5, // midpoint of [10, 15] -> 12.5m
+    runBatch: async () => { throw new Error('lmfpd 批测执行失败：[killed=true, signal=SIGTERM] boom'); },
+    onLog: (e) => logs.push(e),
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+
+  const res = await monitor.runCheck({ manual: true });
+  assert.equal(res.reason, 'batch_error');
+  assert.equal(blockedState, false);
+  const deltaMin = (monitor.snapshot().nextCheckAt - clock) / MIN;
+  assert.ok(deltaMin >= 10 && deltaMin <= 15, `expected retry window in [10, 15]m, got ${deltaMin}`);
+  assert.ok(logs.some((l) => l.message.includes('q1 测智异常（不误封）') && l.message.includes('signal=SIGTERM')));
 });
