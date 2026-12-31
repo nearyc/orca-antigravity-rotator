@@ -295,7 +295,10 @@
   .rec-title { font-size: 12.5px; font-weight: 700; color: var(--fg); }
   .rec-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; min-width: 0; }
   .rec-item { display: grid; gap: 1px; padding: 6px 8px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border); min-width: 0; }
+  .rec-item.is-main { border-color: color-mix(in srgb, var(--accent, #2563eb) 45%, var(--border)); }
+  .rec-item-top { display: flex; align-items: center; justify-content: space-between; gap: 4px; min-width: 0; }
   .rec-item-label { font-size: 10.5px; color: var(--quiet); white-space: nowrap; }
+  .rec-main-tag { font-size: 9.5px; font-weight: 600; color: var(--accent, #2563eb); background: color-mix(in srgb, var(--accent, #2563eb) 12%, transparent); border-radius: 999px; padding: 0 5px; line-height: 1.5; white-space: nowrap; }
   .rec-item-val { font-size: 18px; font-weight: 700; line-height: 1.2; font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, monospace); font-variant-numeric: tabular-nums; color: var(--fg); }
   .rec-note { font-size: 10.5px; color: var(--quiet); line-height: 1.35; }
   .rec-reason { font-size: 11px; color: var(--fg); line-height: 1.35; overflow-wrap: anywhere; }
@@ -1066,10 +1069,11 @@
 
     <div id="policy-local-jumps" class="message jump-good" role="status" hidden></div>
 
-    <section id="policy-rec-card" class="card rec-card" aria-label="当前并发推荐">
+    <section id="policy-rec-card" class="card rec-card" aria-label="外派并发推荐（不含主会话）">
       <div class="rec-head">
         <div class="rec-head-left">
-          <span class="rec-title">当前并发推荐</span>
+          <span class="rec-title">外派并发推荐（不含主会话）</span>
+          <span id="policy-main-model-badge" class="badge info" hidden></span>
           <span id="policy-rec-source-badge" class="badge">未设定</span>
           <span id="policy-rec-updated" class="sync-pill" hidden></span>
         </div>
@@ -1077,46 +1081,59 @@
       </div>
 
       <div class="rec-grid">
-        <div class="rec-item">
-          <span class="rec-item-label">Astra 推荐</span>
+        <div id="policy-rec-item-astra" class="rec-item">
+          <div class="rec-item-top">
+            <span class="rec-item-label">Astra 外派</span>
+            <span id="policy-rec-active-astra" class="rec-main-tag" hidden>主会话在用</span>
+          </div>
           <span id="policy-rec-val-astra" class="rec-item-val">—</span>
         </div>
-        <div class="rec-item">
-          <span class="rec-item-label">Helium 推荐</span>
+        <div id="policy-rec-item-helium" class="rec-item">
+          <div class="rec-item-top">
+            <span class="rec-item-label">Helium 外派</span>
+            <span id="policy-rec-active-helium" class="rec-main-tag" hidden>主会话在用</span>
+          </div>
           <span id="policy-rec-val-helium" class="rec-item-val">—</span>
         </div>
-        <div class="rec-item">
-          <span class="rec-item-label">Neon 推荐</span>
+        <div id="policy-rec-item-neon" class="rec-item">
+          <div class="rec-item-top">
+            <span class="rec-item-label">Neon 外派</span>
+            <span id="policy-rec-active-neon" class="rec-main-tag" hidden>主会话在用</span>
+          </div>
           <span id="policy-rec-val-neon" class="rec-item-val">—</span>
         </div>
-        <div class="rec-item">
-          <span class="rec-item-label">Web Neon 推荐</span>
+        <div id="policy-rec-item-webneon" class="rec-item">
+          <div class="rec-item-top">
+            <span class="rec-item-label">Web Neon 外派</span>
+            <span id="policy-rec-active-webneon" class="rec-main-tag" hidden>主会话在用</span>
+          </div>
           <span id="policy-rec-val-webneon" class="rec-item-val">—</span>
         </div>
       </div>
 
-      <p id="policy-rec-note" class="quiet rec-note">含对应模型 Bot、worker 与子代理 · 仅软推荐，非卡死上限</p>
+      <p id="policy-rec-note" class="quiet rec-note">仅计外派 Bot / worker，不含主会话（主会话另按 ~2 槽消耗计）· 仅软推荐</p>
       <p id="policy-rec-reason" class="rec-reason" hidden></p>
 
       <div id="policy-rec-editor" class="rec-editor" hidden>
         <div class="rec-input-grid">
           <label class="policy-field" for="policy-rec-in-astra">
-            <span>Astra</span>
+            <span>Astra 外派</span>
             <input id="policy-rec-in-astra" type="number" min="0" max="20" step="1" placeholder="不设">
           </label>
           <label class="policy-field" for="policy-rec-in-helium">
-            <span>Helium</span>
+            <span>Helium 外派</span>
             <input id="policy-rec-in-helium" type="number" min="0" max="20" step="1" placeholder="不设">
           </label>
           <label class="policy-field" for="policy-rec-in-neon">
-            <span>Neon</span>
+            <span>Neon 外派</span>
             <input id="policy-rec-in-neon" type="number" min="0" max="20" step="1" placeholder="不设">
           </label>
           <label class="policy-field" for="policy-rec-in-webneon">
-            <span>Web Neon</span>
+            <span>Web Neon 外派</span>
             <input id="policy-rec-in-webneon" type="number" min="0" max="20" step="1" placeholder="不设">
           </label>
         </div>
+        <p class="quiet rec-note">填写的是外派并发（不含主会话），所见即所得。</p>
         <label class="policy-field" for="policy-rec-in-reason">
           <span>覆盖原因（可选）</span>
           <input id="policy-rec-in-reason" type="text" maxlength="200" placeholder="可选：覆盖原因，如「元旦冲刺多开 Helium」">
@@ -1128,7 +1145,7 @@
       </div>
 
       <div id="policy-rec-confirm-box" class="message warn rec-confirm" role="alert" hidden>
-        <p class="alert-title">请确认手动覆盖并发推荐</p>
+        <p class="alert-title">请确认手动覆盖外派并发（不含主会话）</p>
         <p id="policy-rec-diff" class="rec-diff-line">—</p>
         <p id="policy-rec-confirm-reason" class="quiet" hidden></p>
         <p id="policy-rec-confirm-target" class="quiet">—</p>
@@ -2876,13 +2893,35 @@
       updEl.title = `更新于 ${stamp.format(rec.updatedAt)}${rec.updatedBy ? ` · ${rec.updatedBy}` : ''}`;
     }
 
+    const mainMs = state?.mainSession && typeof state.mainSession === 'object' ? state.mainSession : null;
+    const mainFamily = mainMs?.modelFamily || '';
+    const mainBadgeEl = $('policy-main-model-badge');
+    if (mainFamily) {
+      const mainLabel = mainMs.label || mainFamily;
+      const slots = Number.isFinite(mainMs.equivalentSlots) ? mainMs.equivalentSlots : 0;
+      mainBadgeEl.textContent = slots === 0
+        ? `主会话：${mainLabel}（不占双池）`
+        : `主会话：${mainLabel}（另占 ~${slots} 槽）`;
+      mainBadgeEl.title = mainMs.agent ? `自动检测引擎：${mainMs.agent}` : '自动检测';
+      mainBadgeEl.hidden = false;
+    } else {
+      mainBadgeEl.textContent = '';
+      mainBadgeEl.hidden = true;
+    }
+
+    for (const [family, key] of [['astra', 'astra'], ['helium', 'helium'], ['neon', 'neon'], ['webNeon', 'webneon']]) {
+      const isMain = Boolean(mainFamily && mainFamily === family);
+      $(`policy-rec-active-${key}`).hidden = !isMain;
+      $(`policy-rec-item-${key}`).classList.toggle('is-main', isMain);
+    }
+
     $('policy-rec-val-astra').textContent = formatRecValue(rec.astra);
     $('policy-rec-val-helium').textContent = formatRecValue(rec.helium);
     $('policy-rec-val-neon').textContent = formatRecValue(rec.neon);
     $('policy-rec-val-webneon').textContent = formatRecValue(rec.webNeon);
 
     const noteEl = $('policy-rec-note');
-    noteEl.textContent = '含对应模型 Bot、worker 与子代理 · 仅软推荐，非卡死上限';
+    noteEl.textContent = '仅计外派 Bot / worker，不含主会话（主会话另按 ~2 槽消耗计）· 仅软推荐';
     noteEl.title = rec.scopeNote || '';
 
     const reasonEl = $('policy-rec-reason');

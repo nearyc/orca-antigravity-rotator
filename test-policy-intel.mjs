@@ -871,7 +871,11 @@ test('R3 P1-1 + P1-7: unbound auxChatId refuses all paths, setConfig storage fai
       storage: monStorage,
       now: () => at,
       getConfig: () => monRef?.getConfig?.() ?? {},
-      execOrca: async (args) => { monSends.push(args[args.indexOf('--subject') + 1]); return { delivered: true }; },
+      execOrca: async (args) => {
+        if (args[0] !== 'orchestration' || args[1] !== 'send') return {};
+        monSends.push(args[args.indexOf('--subject') + 1]);
+        return { delivered: true };
+      },
     }),
     snapshotPath: null,
     now: () => at,
@@ -1730,7 +1734,11 @@ test('R4 P1-6 + P2-3 + P2-4 + P2-5 + cache hit rate + copy cleanup', async (t) =
       storage: makeMemoryStorage(),
       now: () => BASE_NOW,
       getConfig: () => floatMon?.getConfig?.() ?? {},
-      execOrca: async (args) => { floatSends.push(args[args.indexOf('--subject') + 1]); return { delivered: true }; },
+      execOrca: async (args) => {
+        if (args[0] !== 'orchestration' || args[1] !== 'send') return {};
+        floatSends.push(args[args.indexOf('--subject') + 1]);
+        return { delivered: true };
+      },
     }),
     snapshotPath: null,
     now: () => BASE_NOW,
@@ -1765,7 +1773,11 @@ test('R4 P1-6 + P2-3 + P2-4 + P2-5 + cache hit rate + copy cleanup', async (t) =
       storage: makeMemoryStorage(),
       now: () => BASE_NOW,
       getConfig: () => proMon?.getConfig?.() ?? {},
-      execOrca: async (args) => { proSends.push(args[args.indexOf('--subject') + 1]); return { delivered: true }; },
+      execOrca: async (args) => {
+        if (args[0] !== 'orchestration' || args[1] !== 'send') return {};
+        proSends.push(args[args.indexOf('--subject') + 1]);
+        return { delivered: true };
+      },
     }),
     snapshotPath: null,
     now: () => BASE_NOW,
@@ -1870,10 +1882,10 @@ test('R4 P1-6 + P2-3 + P2-4 + P2-5 + cache hit rate + copy cleanup', async (t) =
   assert.equal(hitZero.codex.todayInputTokens, 0);
   assert.equal(hitZero.codex.todayCacheHitRate, null);
 
-  // 5) Owner copy cleanup
-  assert.equal(RECOMMENDATION_SCOPE_NOTE, '囊括对应模型的 Bot、worker 与子代理；仅为软推荐，非卡死上限');
+  // 5) Owner copy cleanup (updated for outsourced concurrency excluding main session)
+  assert.equal(RECOMMENDATION_SCOPE_NOTE, '仅计外派 Bot / worker，不含主会话（主会话另按 ~2 槽消耗计）；仅软推荐，非卡死上限');
   const overrideBody = formatManualOverridePushBody({ prev: { astra: 1 }, next: { astra: 2 }, reason: 'ok', updatedBy: 'owner' });
-  assert.match(overrideBody, /囊括对应模型的 Bot、worker 与子代理；仅为软推荐非卡死上限，请据此调整后续调度并回写策略记录。/);
+  assert.match(overrideBody, /仅计外派 Bot \/ worker，不含主会话（主会话另按 ~2 槽消耗计）；仅软推荐非卡死上限，请据此调整后续调度并回写策略记录。/);
   assert.equal(RECOMMENDATION_SCOPE_NOTE.includes('不计入'), false);
   assert.equal(overrideBody.includes('不计入'), false);
 });
@@ -2243,7 +2255,11 @@ test('R5 P2-2 + P2-3 + P2-4 + P2-6: AGY partial overview hitRate null, weekly-co
       storage: makeMemoryStorage(),
       now: () => BASE_NOW,
       getConfig: () => wkMon?.getConfig?.() ?? {},
-      execOrca: async (args) => { wkSends.push(args[args.indexOf('--subject') + 1]); return { delivered: true }; },
+      execOrca: async (args) => {
+        if (args[0] !== 'orchestration' || args[1] !== 'send') return {};
+        wkSends.push(args[args.indexOf('--subject') + 1]);
+        return { delivered: true };
+      },
     }),
     snapshotPath: null,
     now: () => BASE_NOW,
@@ -2510,6 +2526,7 @@ test('R6 P1-1 + P1-2 + P2-1 + P2-2: truncated quote redaction, live expired-inte
       now: () => mlClk,
       getConfig: () => mlMon?.getConfig?.() ?? {},
       execOrca: async (args) => {
+        if (args[0] !== 'orchestration' || args[1] !== 'send') return {};
         mlSends.push(args[args.indexOf('--subject') + 1]);
         if (mlSends.length === 1) mlClk = t100501; // crosses L3 windowEndAt before alert #2!
         return { delivered: true };
@@ -2739,6 +2756,7 @@ test('R7 P1-1 + P1-2 + P2-1 + P2-2: line-boundary KV redactor, full verdict-fing
       now: () => vClk,
       getConfig: () => vMon?.getConfig?.() ?? {},
       execOrca: async (args) => {
+        if (args[0] !== 'orchestration' || args[1] !== 'send') return {};
         vSends.push(args[args.indexOf('--subject') + 1]);
         if (vSends.length === 1) vClk = t100501; // aux L3 expires -> reverts to SAME eventId rule L2!
         return { delivered: true };
@@ -3112,6 +3130,7 @@ test('R8 P1-1 + P2-3 + P2-4: fail-closed O(N) KV redactor (Cookie, unquoted base
         now: () => BASE_NOW,
         getConfig: () => monRef?.getConfig?.() ?? {},
         execOrca: async (args, opts) => {
+          if (args[0] !== 'orchestration' || args[1] !== 'send') return {};
           sends.push({ subject: args[args.indexOf('--subject') + 1], body: opts?.stdin ?? '' });
           if (sends.length === 1) {
             send1StartedRes();
@@ -4225,7 +4244,7 @@ test('unified-aux-funnel: aux receives L2/L3/local_jump/low-pool with 0 direct m
     assert.equal(ovAux.pushedToMain, false);
     assert.equal(hBound.mainSends.length, 0, 'bound aux manual override must NOT push main directly');
     assert.equal(hBound.auxSends.length, prevAux + 1, 'manual override must bypass auto backoff and notify aux');
-    assert.match(hBound.auxSends[hBound.auxSends.length - 1].body, /主人刚在面板手动覆盖推荐并发/);
+    assert.match(hBound.auxSends[hBound.auxSends.length - 1].body, /主人刚在面板手动覆盖外派并发（不含主会话/);
     assert.match(hBound.auxSends[hBound.auxSends.length - 1].body, /rotator_notify_main/);
 
     const hUnbound = await makeHarness({
@@ -5361,4 +5380,195 @@ test('R2 P1-1..P1-5: earlier-post review decoupled, strict no cross-post, mid-lo
     assert.match(panelHtml, /已保存，但交辅会话整理失败/);
     assert.match(panelHtml, /交辅会话失败/);
   }
+});
+
+test('main-session-model: probe mapping/fallback/cache, cold-start silence, model-switch aux wake, compact monitor exposure, and panel copy', async () => {
+  const tNow = Date.parse('2026-12-31T10:30:00+08:00');
+  // ① probeMainSessionModel mapping + AGY sub-model + fallback + failure safety + 60s cache
+  {
+    let clock = tNow;
+    let showCalls = 0;
+    let mockAgent = 'codex';
+    let mockPaneKey = 'pane:safe-hash-123456';
+    let mockShowFail = false;
+    let mockBotListAgent = 'dsh';
+    let mockBotListFail = false;
+    let subModel = null;
+    const disp = createSessionDispatcher({
+      storage: makeMemoryStorage(),
+      now: () => clock,
+      resolveAgySubModel: async () => {
+        if (subModel === 'THROW') throw new Error('boom');
+        return subModel;
+      },
+      execOrca: async (args) => {
+        if (args[0] === 'agent' && args[1] === 'show') {
+          showCalls += 1;
+          if (mockShowFail) throw new Error('not found');
+          return { ok: true, result: { places: [{ agent: mockAgent, paneKey: mockPaneKey }] } };
+        }
+        if (args[0] === 'bot' && args[1] === 'list') {
+          if (mockBotListFail) throw new Error('cli down');
+          return { ok: true, result: { bots: [{ id: 'b1', name: 'leader', agent: mockBotListAgent }] } };
+        }
+        if (args[0] === 'bot' && args[1] === 'chats') {
+          return { ok: true, result: { chats: [{ id: 'chat-main', title: 'Home', home: true }] } };
+        }
+        return { ok: true, result: {} };
+      },
+    });
+    const cfg = { mainBotName: 'leader', mainChatId: 'chat-main' };
+    const mCodex = await disp.probeMainSessionModel(cfg);
+    assert.equal(mCodex.modelFamily, 'astra');
+    assert.equal(mCodex.pool, 'codex');
+    assert.equal(mCodex.label, 'Astra');
+    assert.equal(mCodex.equivalentSlots, 2);
+    assert.equal(mCodex.source, 'agent_show');
+    assert.equal('paneKey' in mCodex, false);
+    assert.equal(JSON.stringify(mCodex).includes('safe-hash'), false);
+
+    // 60s cache hit
+    assert.equal((await disp.probeMainSessionModel(cfg)).modelFamily, 'astra');
+    assert.equal(showCalls, 1);
+
+    // force refreshes to antigravity -> default neon, then helium, then error fallback to neon
+    mockAgent = 'antigravity';
+    subModel = null;
+    const mNeon = await disp.probeMainSessionModel(cfg, { force: true });
+    assert.equal(mNeon.modelFamily, 'neon');
+    assert.equal(mNeon.label, 'Neon');
+    subModel = 'helium';
+    const mHelium = await disp.probeMainSessionModel(cfg, { force: true });
+    assert.equal(mHelium.modelFamily, 'helium');
+    assert.equal(mHelium.label, 'Helium');
+    subModel = 'THROW';
+    const mThrowFallback = await disp.probeMainSessionModel(cfg, { force: true });
+    assert.equal(mThrowFallback.modelFamily, 'neon');
+
+    // claude -> external / 0 slots
+    mockAgent = 'claude';
+    const mExt = await disp.probeMainSessionModel(cfg, { force: true });
+    assert.equal(mExt.modelFamily, 'external');
+    assert.equal(mExt.label, '外部 API');
+    assert.equal(mExt.equivalentSlots, 0);
+
+    // agent show fails -> fallback to bot.agent (dsh -> webNeon)
+    mockShowFail = true;
+    mockBotListAgent = 'dsh';
+    const mFallback = await disp.probeMainSessionModel(cfg, { force: true });
+    assert.equal(mFallback.modelFamily, 'webNeon');
+    assert.equal(mFallback.label, 'Web Neon');
+    assert.equal(mFallback.source, 'bot_list');
+
+    // both fail -> returns null safely
+    mockBotListFail = true;
+    assert.equal(await disp.probeMainSessionModel(cfg, { force: true }), null);
+
+    // unbound -> returns null without calling CLI
+    const prevShow = showCalls;
+    assert.equal(await disp.probeMainSessionModel({ mainBotName: '', mainChatId: '' }), null);
+    assert.equal(showCalls, prevShow);
+    disp.dispose();
+  }
+
+  // ② Cold-start silent baseline + restart same model silent + ③ model switch wakes aux (or stays silent if aux disabled)
+  for (const auxAutoWake of [true, false]) {
+    const store = makeMemoryStorage({
+      'rotator-policy-config': {
+        enabled: true,
+        pushEnabled: true,
+        mainBotName: 'leader',
+        mainChatId: 'chat-main',
+        auxAutoWake,
+        auxBotName: auxAutoWake ? 'aux' : '',
+        auxChatId: auxAutoWake ? 'chat-a' : '',
+        auxDailySweepCount: 0,
+        maxDailyAutoAuxWakes: 10,
+      },
+    });
+    let clock = tNow;
+    let curAgent = 'antigravity';
+    const mainSends = [];
+    const auxSends = [];
+    let mon = null;
+    const makeDisp = () => createSessionDispatcher({
+      storage: store,
+      now: () => clock,
+      getConfig: () => mon.getConfig(),
+      resolveAgySubModel: async () => null,
+      execOrca: async (args, opts) => {
+        if (args[0] === 'agent' && args[1] === 'show') {
+          return { ok: true, result: { places: [{ agent: curAgent, paneKey: 'safe-local-id-1234' }] } };
+        }
+        const to = args[args.indexOf('--to') + 1];
+        if (to === 'bot:leader') mainSends.push(opts?.stdin ?? '');
+        if (to === 'bot:aux') auxSends.push(opts?.stdin ?? '');
+        return { delivered: true };
+      },
+    });
+    mon = createPoolMonitor({
+      storage: store,
+      codex: { read: async () => makeState([makeAccount('c1', 80, 80, { planType: 'plus', updatedAt: clock })], { at: clock }) },
+      antigravity: { read: async () => makeState([makeAccount('g1', 80, 80, { planType: 'Google AI Pro', updatedAt: clock })], { at: clock }) },
+      dispatcher: makeDisp(),
+      snapshotPath: null,
+      now: () => clock,
+    });
+    await mon.ready;
+    // Cold start baseline: neon -> 0 wakes, 0 main pushes
+    await mon.evaluate({ allowDispatch: true });
+    assert.equal(auxSends.length, 0, 'cold-start baseline must not wake aux');
+    assert.equal(mainSends.length, 0, 'cold-start baseline must not push main');
+    mon.dispose();
+
+    // Restart with same model (neon) -> still 0 wakes, 0 main pushes
+    clock += 65_000;
+    mon = createPoolMonitor({
+      storage: store,
+      codex: { read: async () => makeState([makeAccount('c1', 80, 80, { planType: 'plus', updatedAt: clock })], { at: clock }) },
+      antigravity: { read: async () => makeState([makeAccount('g1', 80, 80, { planType: 'Google AI Pro', updatedAt: clock })], { at: clock }) },
+      dispatcher: makeDisp(),
+      snapshotPath: null,
+      now: () => clock,
+    });
+    await mon.ready;
+    await mon.evaluate({ allowDispatch: true });
+    assert.equal(auxSends.length, 0);
+    assert.equal(mainSends.length, 0);
+
+    // Switch neon -> astra (advance past 60s cache TTL)
+    clock += 65_000;
+    curAgent = 'codex';
+    await mon.evaluate({ allowDispatch: true });
+    assert.equal(mainSends.length, 0, 'model switch must never disturb main directly');
+    if (auxAutoWake) {
+      assert.equal(auxSends.length, 1);
+      assert.match(auxSends[0], /main_model_changed/);
+      assert.match(auxSends[0], /主会话当前：Astra（另占对应池 ~2 槽），下方外派推荐不含主会话/);
+    } else {
+      assert.equal(auxSends.length, 0);
+    }
+
+    // ④ getCompactMonitor exposes clean mainSession without any local path
+    const compact = await mon.getCompactMonitor();
+    assert.equal(compact.mainSession?.modelFamily, 'astra');
+    assert.equal(compact.mainSession?.label, 'Astra');
+    assert.equal(compact.mainSession?.equivalentSlots, 2);
+    assert.equal(JSON.stringify(compact.mainSession).includes('safe-local-id'), false);
+    assert.equal(JSON.stringify(compact.mainSession).includes('agy-sessions'), false);
+    assert.match(compact.recommendation.scopeNote, /不含主会话/);
+    mon.dispose();
+  }
+
+  // ⑤ Panel copy checks
+  const panelHtml = readFileSync(new URL('./panel/index.html', import.meta.url), 'utf8');
+  assert.match(panelHtml, /外派并发推荐（不含主会话）/);
+  assert.match(panelHtml, /仅计外派 Bot \/ worker，不含主会话（主会话另按 ~2 槽消耗计）· 仅软推荐/);
+  assert.match(panelHtml, /id="policy-main-model-badge"/);
+  assert.match(panelHtml, /主会话在用/);
+  assert.match(panelHtml, /id="policy-rec-active-astra"/);
+  assert.match(panelHtml, /id="policy-rec-active-helium"/);
+  assert.match(panelHtml, /id="policy-rec-active-neon"/);
+  assert.match(panelHtml, /id="policy-rec-active-webneon"/);
+  assert.match(panelHtml, /请确认手动覆盖外派并发（不含主会话）/);
 });

@@ -20,7 +20,24 @@ const DELIVERED_INTEL_TTL_MS = 7 * DAY_MS;
 const REC_KEYS = ['astra', 'helium', 'neon', 'webNeon'];
 const REC_ALLOWED_FIELDS = new Set([...REC_KEYS, 'reason', 'updatedBy', 'expectedVersion']);
 
-export const RECOMMENDATION_SCOPE_NOTE = '囊括对应模型的 Bot、worker 与子代理；仅为软推荐，非卡死上限';
+export const RECOMMENDATION_SCOPE_NOTE = '仅计外派 Bot / worker，不含主会话（主会话另按 ~2 槽消耗计）；仅软推荐，非卡死上限';
+
+function sanitizeMainSession(ms) {
+  if (!ms || typeof ms !== 'object' || Array.isArray(ms)) return null;
+  const modelFamily = cleanText(ms.modelFamily || '');
+  if (!modelFamily) return null;
+  return {
+    botName: ms.botName ? cleanRedactedText(String(ms.botName), 80) : null,
+    chatId: ms.chatId ? cleanRedactedText(String(ms.chatId), 120) : null,
+    agent: ms.agent ? cleanRedactedText(String(ms.agent), 40) : null,
+    modelFamily: cleanRedactedText(modelFamily, 40),
+    pool: ms.pool ? cleanRedactedText(String(ms.pool), 40) : null,
+    label: ms.label ? cleanRedactedText(String(ms.label), 40) : cleanRedactedText(modelFamily, 40),
+    equivalentSlots: Number.isFinite(ms.equivalentSlots) ? Math.max(0, Math.round(ms.equivalentSlots)) : 0,
+    detectedAt: Number.isFinite(ms.detectedAt) ? ms.detectedAt : null,
+    source: ms.source === 'agent_show' || ms.source === 'bot_list' ? ms.source : null,
+  };
+}
 
 function localDateKey(ms) {
   const d = new Date(ms);
@@ -924,7 +941,7 @@ export function writePolicySnapshotAtomic(snapshotPath, payload) {
   return true;
 }
 
-function buildDiskFingerprint(result, recommendation, recommendationVersion, recommendationHistory = []) {
+function buildDiskFingerprint(result, recommendation, recommendationVersion, recommendationHistory = [], mainSession = null) {
   const latestRec = Array.isArray(recommendationHistory) && recommendationHistory.length > 0
     ? recommendationHistory[0]
     : null;
@@ -952,6 +969,8 @@ function buildDiskFingerprint(result, recommendation, recommendationVersion, rec
     q1Status: result.platforms.codex.q1?.status,
     codexIntel: result.platforms.codex.resetIntel,
     agyIntel: result.platforms.antigravity.resetIntel,
+    mainModel: mainSession?.modelFamily ?? null,
+    mainAgent: mainSession?.agent ?? null,
     recommendationVersion,
     recommendation,
     latestRecHistoryId: latestRec?.id ?? null,
@@ -1066,7 +1085,7 @@ function projectLiveEvalView(result, at = Date.now(), intelSource = null) {
   };
 }
 
-function toCompactMonitor(result, recommendation, recommendationVersion, recommendationHistory, platformFilter = null, at = Date.now(), intelSource = null) {
+function toCompactMonitor(result, recommendation, recommendationVersion, recommendationHistory, platformFilter = null, at = Date.now(), intelSource = null, mainSession = null) {
   const view = projectLiveEvalView(result, at, intelSource);
   const platforms = platformFilter
     ? { [platformFilter]: view.platforms[platformFilter] }
@@ -1078,6 +1097,7 @@ function toCompactMonitor(result, recommendation, recommendationVersion, recomme
     health: view.health,
     healthLabel: view.healthLabel,
     highlights: [...view.highlights],
+    mainSession: sanitizeMainSession(mainSession),
     platforms,
     recommendationVersion,
     recommendation: cloneRecommendation(recommendation, recommendationVersion),
@@ -1116,6 +1136,8 @@ export function createPoolMonitor({
   let recommendationHistory = [];
   let observedFlags = null;
   let deliveredFlags = null;
+  let lastObservedMainModel = null;
+  let lastMainSession = null;
   let lastDiskFingerprint = null;
   let nextCheckAt = null;
   let recSeq = 0;
@@ -1182,6 +1204,7 @@ export function createPoolMonitor({
         return storage?.set?.(POLICY_STATE_STORAGE_KEY, {
           health: lastEval.health,
           updatedAt: lastEval.updatedAt,
+          lastObservedMainModel,
           observedFlags: observedSnapshot,
           deliveredFlags: deliveredSnapshot,
           alertFlags: deliveredSnapshot,
@@ -1255,6 +1278,9 @@ export function createPoolMonitor({
             : null);
       deliveredFlags = hydratedDelivered;
       observedFlags = hydratedObserved;
+      lastObservedMainModel = typeof savedState.lastObservedMainModel === 'string' && cleanText(savedState.lastObservedMainModel)
+        ? cleanText(savedState.lastObservedMainModel).slice(0, 40)
+        : null;
     }
     if (Array.isArray(savedLogs)) {
       logs = savedLogs.slice(0, LOGS_LIMIT).map((entry) => {
@@ -1286,10 +1312,10 @@ export function createPoolMonitor({
     if (disposed || !snapshotPath) return;
     const at = now();
     const view = projectLiveEvalView(result, at, intel);
-    const fp = buildDiskFingerprint(view, recommendation, recommendationVersion, recommendationHistory);
+    const fp = buildDiskFingerprint(view, recommendation, recommendationVersion, recommendationHistory, lastMainSession);
     if (fp === lastDiskFingerprint) return;
     try {
-      writePolicySnapshotAtomic(snapshotPath, toCompactMonitor(view, recommendation, recommendationVersion, recommendationHistory, null, at, intel));
+      writePolicySnapshotAtomic(snapshotPath, toCompactMonitor(view, recommendation, recommendationVersion, recommendationHistory, null, at, intel, lastMainSession));
       lastDiskFingerprint = fp;
     } catch (err) {
       appendLog('error', `无法写入监控快照：${cleanRedactedText(err?.message || 'IO_ERR', 120)}`);
@@ -1345,12 +1371,30 @@ export function createPoolMonitor({
       now: evalAt,
     });
     if (disposed || myEvalSeq < lastCommittedEvalSeq) return lastEval;
+
+    let probedMainSession = lastMainSession;
+    if (dispatcher && typeof dispatcher.probeMainSessionModel === 'function') {
+      try {
+        probedMainSession = sanitizeMainSession(await dispatcher.probeMainSessionModel(config));
+      } catch {
+        probedMainSession = null;
+      }
+      if (disposed || myEvalSeq < lastCommittedEvalSeq) return lastEval;
+      lastMainSession = probedMainSession;
+    }
+    const probedModelFamily = probedMainSession?.modelFamily || null;
+
     lastCommittedEvalSeq = myEvalSeq;
     lastEval = nextEval;
     maybePersistSnapshot(nextEval);
 
     // Observation-only calls (read(), getCompactMonitor(), setConfig(), boot) MUST NOT consume or mutate alert flags.
     if (!allowDispatch || disposed) {
+      // Cold-start baseline: silently record first ever observed model without waking aux or consuming a switch.
+      if (!lastObservedMainModel && probedModelFamily && !disposed) {
+        lastObservedMainModel = probedModelFamily;
+        await persistState();
+      }
       if (!disposed) onChanged();
       return nextEval;
     }
@@ -1366,8 +1410,12 @@ export function createPoolMonitor({
 
     const auxGateEnabled = isAuxAutoGateEnabled(config);
     let stateDirty = false;
+    let mainModelChangedAlert = null;
     if (!deliveredFlags) {
-      // First dispatch-capable baseline: capture state without boot spam.
+      // First dispatch-capable baseline: capture state and initial main model without boot spam.
+      if (!lastObservedMainModel && probedModelFamily) {
+        lastObservedMainModel = probedModelFamily;
+      }
       const deliveredIntelMap = {};
       const codexHasSignal = auxGateEnabled
         ? isAuxEscalationAlertResetSignal(codexPool.resetIntel, evalAt)
@@ -1386,6 +1434,24 @@ export function createPoolMonitor({
       observedFlags = nextObserved;
       await persistState();
     } else {
+      if (probedModelFamily) {
+        if (!lastObservedMainModel) {
+          lastObservedMainModel = probedModelFamily;
+          stateDirty = true;
+        } else if (probedModelFamily !== lastObservedMainModel) {
+          const prevMainModel = lastObservedMainModel;
+          lastObservedMainModel = probedModelFamily;
+          stateDirty = true;
+          if (dispatcher && config.enabled && auxGateEnabled) {
+            mainModelChangedAlert = {
+              eventKey: 'main_model_changed',
+              severity: 'info',
+              headline: `主会话模型已切换：${prevMainModel} → ${probedMainSession.label}（${probedModelFamily}）`,
+              commitDelivered: () => {},
+            };
+          }
+        }
+      }
       const obsChanged = JSON.stringify(observedFlags) !== JSON.stringify(nextObserved);
       observedFlags = nextObserved;
       if (obsChanged) stateDirty = true;
@@ -1412,6 +1478,9 @@ export function createPoolMonitor({
         const liveFactsLine = buildFactsLine(liveView.platforms.codex, liveView.platforms.antigravity);
 
         const validAlerts = [];
+        if (mainModelChangedAlert) {
+          validAlerts.push({ alert: mainModelChangedAlert, headline: mainModelChangedAlert.headline, factsLine: liveFactsLine });
+        }
         for (const alert of pendingAuxAlerts) {
           if (alert.intelPlatform && intel && typeof intel.getEffectiveIntelForPlatform === 'function') {
             const liveRaw = intel.getEffectiveIntelForPlatform(alert.intelPlatform, auxAt);
@@ -1450,6 +1519,7 @@ export function createPoolMonitor({
             reason: `二次判定：${reasonParts.join(' + ')}`,
             controlPort: getControlPort(),
             clearGeneration: currentClearGen,
+            mainSession: lastMainSession,
             manual: false,
           });
           if (!disposed && wakeRes?.sent) {
@@ -1542,7 +1612,7 @@ export function createPoolMonitor({
         ? intel.getRecentBaselineEvents(3)
         : [];
       const currentClearGen = intel?.snapshot?.().clearGeneration ?? null;
-      await dispatcher.maybeRunScheduledAuxSweep({ controlPort: getControlPort(), baselineEvents, clearGeneration: currentClearGen, at: now() });
+      await dispatcher.maybeRunScheduledAuxSweep({ controlPort: getControlPort(), baselineEvents, clearGeneration: currentClearGen, mainSession: lastMainSession, at: now() });
     }
 
     if (!disposed) onChanged();
@@ -1567,6 +1637,7 @@ export function createPoolMonitor({
       health: view.health,
       healthLabel: view.healthLabel,
       highlights: [...view.highlights],
+      mainSession: sanitizeMainSession(lastMainSession),
       platforms: {
         codex: { ...view.platforms.codex },
         antigravity: { ...view.platforms.antigravity },
@@ -1616,7 +1687,7 @@ export function createPoolMonitor({
     if (isEvalStale(at)) {
       await evaluate({ allowDispatch: false });
     }
-    return toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory, platform, now(), intel);
+    return toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory, platform, now(), intel, lastMainSession);
   }
 
   async function refreshIntel() {
@@ -1903,6 +1974,7 @@ export function createPoolMonitor({
           reason,
           updatedBy,
           controlPort: getControlPort(),
+          mainSession: lastMainSession,
         });
         if (disposed) {
           return {
@@ -2065,7 +2137,7 @@ export function createPoolMonitor({
     return {
       success: true,
       cleared: res.cleared,
-      monitor: toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory, null, now(), intel),
+      monitor: toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory, null, now(), intel, lastMainSession),
       snapshot: snapshot(),
     };
   }
@@ -2091,6 +2163,7 @@ export function createPoolMonitor({
       reason: '手动派发辅会话情报研判',
       controlPort: getControlPort(),
       clearGeneration: intel?.snapshot?.().clearGeneration ?? null,
+      mainSession: lastMainSession,
       manual: true,
     });
     if (!disposed && res.sent && res.eventIds?.length && intel) {

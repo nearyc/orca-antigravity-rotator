@@ -1,3 +1,6 @@
+import { closeSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { runOrca } from '../clients/orca-cli.mjs';
 import { cleanRedactedText, mapOrcaCliError, sanitizeSafeUrl } from './redact.mjs';
 import { cleanText } from './switch-history.mjs';
@@ -5,6 +8,10 @@ import { cleanText } from './switch-history.mjs';
 const MINUTE_MS = 60_000;
 const LIST_CONCURRENCY = 4;
 const LIST_CACHE_TTL_MS = 60_000;
+const MAIN_MODEL_CACHE_TTL_MS = 60_000;
+const MAIN_MODEL_SHOW_TIMEOUT_MS = 8_000;
+const AGY_TRANSCRIPT_TAIL_BYTES = 16 * 1024;
+const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9_-]{8,128}$/;
 const DISPATCHED_IDS_LIMIT = 100;
 const AUX_REDISPATCH_BACKOFF_MS = 60 * MINUTE_MS;
 const DEFAULT_MAX_DAILY_AUTO_AUX_WAKES = 6;
@@ -81,12 +88,109 @@ export function formatAlertPushBody({ headline, factsLine }) {
   ].join('\n');
 }
 
+export function mapAgentToModelInfo(agent, agySubModel = null) {
+  const normalized = cleanText(agent).toLowerCase();
+  if (!normalized || normalized === 'unknown') return null;
+  if (normalized === 'codex') {
+    return { modelFamily: 'astra', pool: 'codex', label: 'Astra', equivalentSlots: 2 };
+  }
+  if (normalized === 'antigravity') {
+    const sub = cleanText(agySubModel).toLowerCase();
+    if (sub.includes('helium')) {
+      return { modelFamily: 'helium', pool: 'antigravity', label: 'Helium', equivalentSlots: 2 };
+    }
+    return { modelFamily: 'neon', pool: 'antigravity', label: 'Neon', equivalentSlots: 2 };
+  }
+  if (normalized === 'dsh') {
+    return { modelFamily: 'webNeon', pool: 'web', label: 'Web Neon', equivalentSlots: 2 };
+  }
+  return { modelFamily: 'external', pool: 'external', label: '外部 API', equivalentSlots: 0 };
+}
+
+export function formatMainSessionWakeLine(mainSession) {
+  if (!mainSession || typeof mainSession !== 'object' || !mainSession.modelFamily) return '';
+  const label = singleLine(mainSession.label || mainSession.modelFamily, 40);
+  const slots = Number.isFinite(mainSession.equivalentSlots) ? Math.max(0, Math.round(mainSession.equivalentSlots)) : 0;
+  if (slots === 0) {
+    return `主会话当前：${label}（不占双池），下方外派推荐不含主会话`;
+  }
+  return `主会话当前：${label}（另占对应池 ~${slots} 槽），下方外派推荐不含主会话；主会话所在池应保守少派 ~${slots} 槽，释放出的另一池可适当放宽`;
+}
+
+function defaultAgySessionsRoot() {
+  if (process.platform === 'win32' && process.env.APPDATA) {
+    return join(process.env.APPDATA, 'orca', 'agy-sessions');
+  }
+  return join(homedir(), '.config', 'orca', 'agy-sessions');
+}
+
+function extractSafeSessionHash(paneKey) {
+  const raw = cleanText(paneKey);
+  if (!raw) return '';
+  const tokens = raw.split(/[:/\\]+/).map((s) => s.trim()).filter(Boolean);
+  for (const token of tokens) {
+    if (SAFE_SESSION_ID_RE.test(token)) return token;
+  }
+  return '';
+}
+
+function defaultResolveAgySubModel({ paneKey } = {}) {
+  const sessionHash = extractSafeSessionHash(paneKey);
+  if (!sessionHash) return null;
+  let fd = null;
+  try {
+    const brainDir = join(defaultAgySessionsRoot(), sessionHash, 'brain');
+    const entries = readdirSync(brainDir, { withFileTypes: true }).filter((d) => d.isDirectory()).slice(0, 20);
+    let bestPath = null;
+    let bestMtime = -1;
+    for (const entry of entries) {
+      if (!SAFE_SESSION_ID_RE.test(entry.name)) continue;
+      const logPath = join(brainDir, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
+      try {
+        const st = statSync(logPath);
+        if (st.isFile() && st.mtimeMs > bestMtime) {
+          bestMtime = st.mtimeMs;
+          bestPath = logPath;
+        }
+      } catch { /* ignore missing transcript */ }
+    }
+    if (!bestPath) return null;
+    const st = statSync(bestPath);
+    const readLen = Math.min(st.size, AGY_TRANSCRIPT_TAIL_BYTES);
+    if (readLen <= 0) return null;
+    fd = openSync(bestPath, 'r');
+    const buf = Buffer.allocUnsafe(readLen);
+    const bytesRead = readSync(fd, buf, 0, readLen, st.size - readLen);
+    const tail = buf.subarray(0, bytesRead).toString('utf8');
+    const lines = tail.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i].trim();
+      if (!line || !line.includes('PLANNER_RESPONSE')) continue;
+      try {
+        const obj = JSON.parse(line);
+        const model = String(obj?.model ?? obj?.data?.model ?? obj?.plannerResponse?.model ?? '').toLowerCase();
+        if (model) return model.includes('helium') ? 'helium' : 'neon';
+      } catch {
+        const m = line.match(/"model"\s*:\s*"([^"]+)"/);
+        if (m) return m[1].toLowerCase().includes('helium') ? 'helium' : 'neon';
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
 export function formatManualOverridePushBody({ prev, next, reason, updatedBy }) {
   return [
     `变更：Astra ${formatSlot(prev?.astra)}→${formatSlot(next?.astra)} · Helium ${formatSlot(prev?.helium)}→${formatSlot(next?.helium)} · Neon ${formatSlot(prev?.neon)}→${formatSlot(next?.neon)} · Web ${formatSlot(prev?.webNeon)}→${formatSlot(next?.webNeon)}`,
     `操作：${singleLine(updatedBy || '手动覆盖', 60)}`,
-    `备注：${singleLine(reason || '手动调整软推荐并发', 160)}`,
-    '囊括对应模型的 Bot、worker 与子代理；仅为软推荐非卡死上限，请据此调整后续调度并回写策略记录。',
+    `备注：${singleLine(reason || '手动调整外派软推荐并发', 160)}`,
+    '仅计外派 Bot / worker，不含主会话（主会话另按 ~2 槽消耗计）；仅软推荐非卡死上限，请据此调整后续调度并回写策略记录。',
   ].join('\n');
 }
 
@@ -114,7 +218,7 @@ export function formatAuxEscalationPushBody({ title, summary, reason, factsLine 
   ].join('\n');
 }
 
-export function formatAuxWakeBody({ events, alerts = [], baselineEvents, reason, controlPort, clearGeneration = null, nowMs = Date.now() }) {
+export function formatAuxWakeBody({ events, alerts = [], baselineEvents, reason, controlPort, clearGeneration = null, mainSession = null, nowMs = Date.now() }) {
   const intelEndpoint = Number.isFinite(controlPort) && controlPort > 0
     ? `POST http://127.0.0.1:${controlPort}/intel`
     : 'MCP rotator_intel_report';
@@ -125,9 +229,11 @@ export function formatAuxWakeBody({ events, alerts = [], baselineEvents, reason,
     (Number.isInteger(clearGeneration.codex) && clearGeneration.codex >= 0) ||
     (Number.isInteger(clearGeneration.antigravity) && clearGeneration.antigravity >= 0)
   );
+  const mainModelLine = formatMainSessionWakeLine(mainSession);
   const lines = [
     `当前本地时间：${formatLocalStamp(nowMs)}`,
     `触发原因：${singleLine(reason || '重置情报与号池波动二次判定')}`,
+    ...(mainModelLine ? [mainModelLine] : []),
     ...(hasClearGen ? [`当前清除代次：codex=${Number.isInteger(clearGeneration.codex) && clearGeneration.codex >= 0 ? clearGeneration.codex : 0}, antigravity=${Number.isInteger(clearGeneration.antigravity) && clearGeneration.antigravity >= 0 ? clearGeneration.antigravity : 0}（上报时请透传对应平台的 expectedClearGeneration）`] : []),
     '',
     '任务约束（严格遵守）：',
@@ -204,6 +310,8 @@ export function createSessionDispatcher({
   getConfig = () => DEFAULT_DISPATCH_CONFIG,
   onLog = () => {},
   listCacheTtlMs = LIST_CACHE_TTL_MS,
+  mainModelCacheTtlMs = MAIN_MODEL_CACHE_TTL_MS,
+  resolveAgySubModel = defaultResolveAgySubModel,
   maxDailyAutoAuxWakes = DEFAULT_MAX_DAILY_AUTO_AUX_WAKES,
 } = {}) {
   let state = {
@@ -224,6 +332,7 @@ export function createSessionDispatcher({
 
   let cachedList = null;
   let cachedListAt = null;
+  let mainModelCache = null; // { key, at, value }
   let disposed = false;
   let auxDispatchInFlight = false;
   const inFlightAuxEventIds = new Set();
@@ -380,6 +489,98 @@ export function createSessionDispatcher({
     }
   }
 
+  async function probeMainSessionModel(cfgOverride = undefined, { force = false } = {}) {
+    if (disposed) return null;
+    const cfg = { ...DEFAULT_DISPATCH_CONFIG, ...(cfgOverride ?? getConfig() ?? {}) };
+    const mainBotName = cleanText(cfg.mainBotName);
+    const mainChatId = cleanText(cfg.mainChatId);
+    if (!mainBotName && (!mainChatId || mainChatId === 'new')) return null;
+
+    const at = now();
+    const cacheKey = `${mainBotName}::${mainChatId}`;
+    if (!force && mainModelCache && mainModelCache.key === cacheKey && (at - mainModelCache.at) < mainModelCacheTtlMs) {
+      return mainModelCache.value;
+    }
+
+    let resolved = null;
+    if (mainChatId && mainChatId !== 'new') {
+      try {
+        const showRes = unwrapOrcaResult(await execOrca(['agent', 'show', mainChatId, '--json'], { timeoutMs: MAIN_MODEL_SHOW_TIMEOUT_MS }));
+        if (disposed) return null;
+        const place = Array.isArray(showRes?.places) ? showRes.places[0] : null;
+        const agent = cleanText(place?.agent || '');
+        const paneKey = cleanText(place?.paneKey || '');
+        if (agent) {
+          let subModel = null;
+          if (agent.toLowerCase() === 'antigravity' && typeof resolveAgySubModel === 'function') {
+            try {
+              subModel = await Promise.resolve(resolveAgySubModel({ paneKey, chatId: mainChatId, botName: mainBotName }));
+            } catch {
+              subModel = null;
+            }
+          }
+          const mapped = mapAgentToModelInfo(agent, subModel);
+          if (mapped) {
+            resolved = {
+              botName: mainBotName || null,
+              chatId: mainChatId || null,
+              agent: agent.toLowerCase(),
+              modelFamily: mapped.modelFamily,
+              pool: mapped.pool,
+              label: mapped.label,
+              equivalentSlots: mapped.equivalentSlots,
+              detectedAt: at,
+              source: 'agent_show',
+            };
+          }
+        }
+      } catch {
+        resolved = null;
+      }
+    }
+
+    if (!resolved && mainBotName && !disposed) {
+      try {
+        const listRes = await listOrcaBotsAndChats({ force });
+        if (disposed) return null;
+        const bot = Array.isArray(listRes?.bots)
+          ? listRes.bots.find((b) => cleanText(b?.name) === mainBotName)
+          : null;
+        const agent = cleanText(bot?.agent || '');
+        if (agent) {
+          let subModel = null;
+          if (agent.toLowerCase() === 'antigravity' && typeof resolveAgySubModel === 'function') {
+            try {
+              subModel = await Promise.resolve(resolveAgySubModel({ paneKey: '', chatId: mainChatId, botName: mainBotName }));
+            } catch {
+              subModel = null;
+            }
+          }
+          const mapped = mapAgentToModelInfo(agent, subModel);
+          if (mapped) {
+            resolved = {
+              botName: mainBotName,
+              chatId: mainChatId || null,
+              agent: agent.toLowerCase(),
+              modelFamily: mapped.modelFamily,
+              pool: mapped.pool,
+              label: mapped.label,
+              equivalentSlots: mapped.equivalentSlots,
+              detectedAt: at,
+              source: 'bot_list',
+            };
+          }
+        }
+      } catch {
+        resolved = null;
+      }
+    }
+
+    if (disposed) return null;
+    mainModelCache = { key: cacheKey, at, value: resolved };
+    return resolved;
+  }
+
   async function sendWithStdin({ to, chatId, subject, body }) {
     if (disposed) return { sent: false, skipped: 'disposed' };
     const safeSubject = singleLine(subject, 120);
@@ -508,7 +709,7 @@ export function createSessionDispatcher({
     }
   }
 
-  async function pushManualOverrideToAuxSession({ prev, next, reason, updatedBy, controlPort = null } = {}) {
+  async function pushManualOverrideToAuxSession({ prev, next, reason, updatedBy, controlPort = null, mainSession = null } = {}) {
     await ready;
     if (disposed) return { sent: false, skipped: 'disposed' };
     const at = now();
@@ -521,9 +722,11 @@ export function createSessionDispatcher({
     const notifyEndpoint = Number.isFinite(controlPort) && controlPort > 0
       ? `POST http://127.0.0.1:${controlPort}/notify-main`
       : 'MCP rotator_notify_main';
+    const mainModelLine = formatMainSessionWakeLine(mainSession);
     const subject = `[号池手动覆盖·辅判整理] Astra ${formatSlot(next?.astra)} / Helium ${formatSlot(next?.helium)} / Neon ${formatSlot(next?.neon)} / Web ${formatSlot(next?.webNeon)}`;
     const body = [
-      '主人刚在面板手动覆盖推荐并发（旧值 → 新值 + 原因），推荐数值已立即落盘生效：',
+      '主人刚在面板手动覆盖外派并发（不含主会话，旧值 → 新值 + 原因），推荐数值已立即落盘生效：',
+      ...(mainModelLine ? [mainModelLine] : []),
       formatManualOverridePushBody({ prev, next, reason, updatedBy }),
       `请结合当前双池水位（rotator_monitor）做二次整理：若需主会话立刻调整调度，请调用 MCP rotator_notify_main（或 ${notifyEndpoint}）递交 3 行卡；若仅小幅微调无需打断主会话，原地整理留档即可。`,
     ].join('\n');
@@ -625,7 +828,7 @@ export function createSessionDispatcher({
     }
   }
 
-  async function wakeAuxSession({ events = [], alerts = [], baselineEvents = [], reason = '情报核验', controlPort = null, clearGeneration = null, manual = false } = {}) {
+  async function wakeAuxSession({ events = [], alerts = [], baselineEvents = [], reason = '情报核验', controlPort = null, clearGeneration = null, mainSession = null, manual = false } = {}) {
     await ready;
     if (disposed) return { sent: false, skipped: 'disposed' };
     const at = now();
@@ -667,7 +870,7 @@ export function createSessionDispatcher({
 
     try {
       if (disposed) return { sent: false, skipped: 'disposed' };
-      const body = formatAuxWakeBody({ events: includedEvents, alerts: eligibleAlerts, baselineEvents, reason, controlPort, clearGeneration, nowMs: at });
+      const body = formatAuxWakeBody({ events: includedEvents, alerts: eligibleAlerts, baselineEvents, reason, controlPort, clearGeneration, mainSession, nowMs: at });
       const subject = `[号池情报研判] ${singleLine(reason || '例行核验', 40)}`;
       const sendRes = await sendWithStdin({ to: `bot:${auxBotName}`, chatId: auxChatId, subject, body });
       if (disposed) return { sent: false, skipped: 'disposed' };
@@ -699,7 +902,7 @@ export function createSessionDispatcher({
     }
   }
 
-  async function maybeRunScheduledAuxSweep({ controlPort = null, baselineEvents = [], clearGeneration = null, at = now() } = {}) {
+  async function maybeRunScheduledAuxSweep({ controlPort = null, baselineEvents = [], clearGeneration = null, mainSession = null, at = now() } = {}) {
     await ready;
     if (disposed) return { sent: false, skipped: 'disposed' };
     ensureToday(at);
@@ -724,6 +927,7 @@ export function createSessionDispatcher({
         reason: `每日定时情报巡检（${String(dueSlot).padStart(2, '0')}:00）`,
         controlPort,
         clearGeneration,
+        mainSession,
         manual: false,
       });
       if (res.sent && !disposed) {
@@ -764,6 +968,7 @@ export function createSessionDispatcher({
     ready,
     dispose,
     listOrcaBotsAndChats,
+    probeMainSessionModel,
     pushAlertToMainSession,
     pushAuxEscalationToMainSession,
     pushManualOverrideToAuxSession,
