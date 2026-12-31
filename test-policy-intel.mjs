@@ -3836,7 +3836,7 @@ test('intel-sprint-fix 5: q1 near_miss stays healthy (never q1_near_miss/有重�
 
   // Aux wake prompt carries the explicit L3/L1/L0 semantic contract
   const auxBody = formatAuxWakeBody({ events: [], baselineEvents: [], reason: '核验', controlPort: 18472, nowMs: BASE_NOW });
-  assert.match(auxBody, /务必传回对应的 basedOnEventId 与 basedOnEventAt|必填 basedOnEventAt|请务必传入 basedOnEventAt/);
+  assert.match(auxBody, /务必传回对应的 basedOnEventId 与(?:精确 ISO )?basedOnEventAt|必填 basedOnEventAt|请务必传入 basedOnEventAt/);
   assert.match(auxBody, /L3 \+ mode:"sprint" \+ 必填 windowEndAt/);
   assert.match(auxBody, /L1 \+ mode:"none"/);
   assert.match(auxBody, /ttlHours<=12/);
@@ -5006,5 +5006,344 @@ test('cold-start guard: unloaded/empty/stale pools never report exhausted or fir
       assert.ok(mainSends.some((s) => /q1 降智已熔断/.test(s)));
     }
     mon.dispose();
+  }
+});
+
+test('R2 P1-1..P1-5: earlier-post review decoupled, strict no cross-post, mid-loop aux-gate abort, mixed-batch sync commit, and sent_aux/failed_aux persistence', async () => {
+  // ① R1-P1-1: 08:00 and 09:23 posts — reviewing 08:00 BEFORE or AFTER 09:23 persists eventReviews without overwriting 09:23 or re-queuing; prompt prints ISO seconds
+  const t0800 = Date.parse('2026-12-31T08:00:05.000+08:00');
+  const t0923 = Date.parse('2026-12-31T09:23:12.000+08:00');
+  const tNow = Date.parse('2026-12-31T09:30:00.000+08:00');
+  const wakeTxt = formatAuxWakeBody({
+    events: [{ provider: 'codex', eventId: 'codex-reset-cn:e-0800', kind: 'note', publishedAt: t0800, at: t0800, title: '早帖动态' }],
+    baselineEvents: [{ provider: 'codex', eventId: 'codex-reset-cn:e-0923', kind: 'note', level: 'L2', publishedAt: t0923, at: t0923, title: '新帖动态' }],
+    reason: '核验',
+    controlPort: 18472,
+    nowMs: tNow,
+  });
+  assert.ok(wakeTxt.includes(new Date(t0800).toISOString()), 'wake prompt must include exact ISO seconds for pending event');
+  assert.ok(wakeTxt.includes(new Date(t0923).toISOString()), 'wake prompt must include exact ISO seconds for baseline event');
+
+  const makeTwoPostIntel = () => createResetIntel({
+    storage: makeMemoryStorage(),
+    now: () => tNow,
+    fetchFn: async (url) => (url.includes('codex-reset.com.cn')
+      ? {
+          ok: true,
+          json: async () => [
+            { id: 'e-0800', type: 'note', title: '08:00 早期动态', createdAt: new Date(t0800).toISOString() },
+            { id: 'e-0923', type: 'note', title: '09:23 最新动态', createdAt: new Date(t0923).toISOString() },
+          ],
+        }
+      : { ok: true, json: async () => ({ events: [], providers: {} }) }),
+  });
+
+  // Case A: review 08:00 FIRST
+  const intelA = makeTwoPostIntel();
+  await intelA.refresh();
+  const revEarlyFirst = await intelA.reportIntel({
+    provider: 'codex',
+    basedOnEventId: 'codex-reset-cn:e-0800',
+    basedOnEventAt: new Date(t0800).toISOString(),
+    level: 'L1',
+    mode: 'none',
+    confidence: 88,
+    summary: '早帖仅普通公告，无下轮预告。',
+  });
+  assert.equal(revEarlyFirst.accepted, true);
+  assert.equal(revEarlyFirst.applied, true);
+  assert.equal(revEarlyFirst.eventReviewApplied, true);
+  assert.equal(revEarlyFirst.platformActiveUpdated, false);
+  assert.equal(intelA.snapshot().activeReports.codex, null);
+  assert.equal(intelA.snapshot().events.find((e) => e.eventId === 'codex-reset-cn:e-0800')?.auxReview?.confidence, 88);
+  assert.equal(intelA.snapshot().events.find((e) => e.eventId === 'codex-reset-cn:e-0800')?.expired, false);
+  assert.deepEqual(
+    intelA.getUnreviewedAuxEvents(tNow + 61 * MINUTE, { includeAllFresh: true }).map((e) => e.eventId),
+    ['codex-reset-cn:e-0923'],
+  );
+
+  // Case B: review 09:23 FIRST, then 08:00
+  const intelB = makeTwoPostIntel();
+  await intelB.refresh();
+  const revNew = await intelB.reportIntel({
+    provider: 'codex',
+    basedOnEventId: 'codex-reset-cn:e-0923',
+    basedOnEventAt: new Date(t0923).toISOString(),
+    level: 'L0',
+    mode: 'cooldown',
+    confidence: 95,
+    ttlHours: 12,
+    summary: '最新 09:23 官方收口。',
+  });
+  assert.equal(revNew.platformActiveUpdated, true);
+  const revEarlyAfter = await intelB.reportIntel({
+    provider: 'codex',
+    basedOnEventId: 'codex-reset-cn:e-0800',
+    basedOnEventAt: new Date(t0800).toISOString(),
+    level: 'L1',
+    mode: 'none',
+    confidence: 87,
+    summary: '早帖补评不覆写新主态。',
+  });
+  assert.equal(revEarlyAfter.accepted, true);
+  assert.equal(revEarlyAfter.applied, true);
+  assert.equal(revEarlyAfter.eventReviewApplied, true);
+  assert.equal(revEarlyAfter.platformActiveUpdated, false);
+  assert.equal(intelB.snapshot().activeReports.codex?.eventId, 'codex-reset-cn:e-0923');
+  assert.equal(intelB.snapshot().activeReports.codex?.confidence, 95);
+  assert.equal(intelB.snapshot().events.find((e) => e.eventId === 'codex-reset-cn:e-0800')?.auxReview?.confidence, 87);
+  assert.deepEqual(
+    intelB.getUnreviewedAuxEvents(tNow + 61 * MINUTE, { includeAllFresh: true }),
+    [],
+  );
+
+  // ② R1-P1-2: explicit unmatched basedOnEventId never cross-posts; ambiguous same-timestamp or conflicting URL never cross-posts
+  const tSame = Date.parse('2026-12-31T09:00:00.000+08:00');
+  const tSolo = Date.parse('2026-12-31T09:10:00.000+08:00');
+  const crossIntel = createResetIntel({
+    storage: makeMemoryStorage(),
+    now: () => tNow,
+    fetchFn: async (url) => (url.includes('codex-reset.com.cn')
+      ? {
+          ok: true,
+          json: async () => [
+            { id: 'post-a', type: 'note', title: '同刻帖 A', url: 'https://x.com/tibo/status/a', createdAt: new Date(tSame).toISOString() },
+            { id: 'post-b', type: 'note', title: '同刻帖 B', url: 'https://x.com/tibo/status/b', createdAt: new Date(tSame).toISOString() },
+            { id: 'post-solo', type: 'note', title: '单刻帖', url: 'https://x.com/tibo/status/solo', createdAt: new Date(tSolo).toISOString() },
+          ],
+        }
+      : { ok: true, json: async () => ({ events: [], providers: {} }) }),
+  });
+  await crossIntel.refresh();
+  const missIdRes = await crossIntel.reportIntel({
+    provider: 'codex',
+    basedOnEventId: 'codex-reset-cn:non-existent',
+    basedOnEventAt: new Date(tSolo).toISOString(),
+    sourceUrl: 'https://x.com/tibo/status/solo',
+    level: 'L1',
+    mode: 'none',
+    summary: '失配 ID 绝不能串挂',
+  });
+  assert.equal(missIdRes.accepted, true);
+  assert.equal(missIdRes.eventReviewApplied, false);
+  assert.equal(crossIntel.snapshot().events.find((e) => e.eventId === 'codex-reset-cn:post-solo')?.auxReview, null);
+
+  const dupTimeRes = await crossIntel.reportIntel({
+    provider: 'codex',
+    basedOnEventAt: new Date(tSame).toISOString(),
+    level: 'L1',
+    mode: 'none',
+    summary: '同时间无 ID 不串挂',
+  });
+  assert.equal(dupTimeRes.accepted, false);
+  assert.equal(dupTimeRes.reason, 'superseded_by_newer_evidence');
+  assert.equal(crossIntel.snapshot().events.find((e) => e.eventId === 'codex-reset-cn:post-a')?.auxReview, null);
+  assert.equal(crossIntel.snapshot().events.find((e) => e.eventId === 'codex-reset-cn:post-b')?.auxReview, null);
+
+  const conflictUrlRes = await crossIntel.reportIntel({
+    provider: 'codex',
+    basedOnEventAt: new Date(tSolo).toISOString(),
+    sourceUrl: 'https://x.com/tibo/status/other',
+    level: 'L1',
+    mode: 'none',
+    summary: 'URL 冲突不串挂',
+  });
+  assert.equal(conflictUrlRes.eventReviewApplied, false);
+  assert.equal(crossIntel.snapshot().events.find((e) => e.eventId === 'codex-reset-cn:post-solo')?.auxReview, null);
+
+  // ③ R1-P1-3: mid-loop switch to aux auto-gate immediately stops remaining direct main pushes without swallowing alert
+  {
+    const store = makeMemoryStorage({
+      'rotator-policy-config': {
+        enabled: true,
+        pushEnabled: true,
+        mainBotName: 'leader',
+        mainChatId: 'chat-main',
+        auxAutoWake: false,
+        auxBotName: 'aux',
+        auxChatId: 'chat-a',
+        auxDailySweepCount: 0,
+        pushCooldownMinutes: 5,
+        maxDailyPushes: 10,
+        maxDailyAutoAuxWakes: 10,
+      },
+      'rotator-policy-state': {
+        health: 'healthy',
+        updatedAt: tNow - MINUTE,
+        observedFlags: { codexExhausted: false, agyExhausted: false, q1Blocked: false },
+        deliveredFlags: { codexExhausted: false, agyExhausted: false, q1Blocked: false, deliveredIntelMap: {} },
+      },
+    });
+    const mainSends = [];
+    const auxSends = [];
+    let mon = null;
+    const disp = createSessionDispatcher({
+      storage: store,
+      now: () => tNow,
+      getConfig: () => mon.getConfig(),
+      execOrca: async (args, opts) => {
+        const to = args[args.indexOf('--to') + 1];
+        const body = opts?.stdin ?? '';
+        if (to === 'bot:leader') {
+          mainSends.push(body);
+          if (mainSends.length === 1) {
+            await mon.setConfig({ auxAutoWake: true, auxBotName: 'aux', auxChatId: 'chat-a' });
+          }
+        } else if (to === 'bot:aux') {
+          auxSends.push(body);
+        }
+        return { delivered: true };
+      },
+    });
+    mon = createPoolMonitor({
+      storage: store,
+      codex: { read: async () => makeState([makeAccount('c0', 0, 0, { planType: 'plus', updatedAt: tNow })], { at: tNow }) },
+      antigravity: { read: async () => makeState([makeAccount('g0', 0, 0, { planType: 'Google AI Pro', updatedAt: tNow })], { at: tNow }) },
+      dispatcher: disp,
+      snapshotPath: null,
+      now: () => tNow,
+    });
+    await mon.ready;
+    await mon.evaluate({ allowDispatch: true });
+    assert.equal(mainSends.length, 1, 'second direct push must abort once aux auto-gate turns on mid-loop');
+    assert.equal(auxSends.length, 0);
+    // AGY exhaustion was NOT swallowed -> next evaluate delivers AGY exhaustion to aux!
+    await mon.evaluate({ allowDispatch: true });
+    assert.equal(mainSends.length, 1);
+    assert.equal(auxSends.length, 1);
+    assert.match(auxSends[0], /agy_exhausted/);
+    mon.dispose();
+  }
+
+  // ④ R1-P1-4: mixed batch (alert + unreviewed event) commits alert flags synchronously before slow markAuxDispatched
+  {
+    const store = makeMemoryStorage({
+      'rotator-policy-config': {
+        enabled: true,
+        pushEnabled: true,
+        mainBotName: 'leader',
+        mainChatId: 'chat-main',
+        auxAutoWake: true,
+        auxBotName: 'aux',
+        auxChatId: 'chat-a',
+        auxDailySweepCount: 0,
+        maxDailyAutoAuxWakes: 10,
+      },
+      'rotator-policy-state': {
+        health: 'healthy',
+        updatedAt: tNow - MINUTE,
+        observedFlags: { codexExhausted: false, agyExhausted: false, q1Blocked: false },
+        deliveredFlags: { codexExhausted: false, agyExhausted: false, q1Blocked: false, deliveredIntelMap: {} },
+      },
+    });
+    const baseIntel = createResetIntel({
+      storage: store,
+      now: () => tNow,
+      fetchFn: async (url) => (url.includes('codex-reset.com.cn')
+        ? { ok: true, json: async () => [{ id: 'mix-ev', type: 'note', title: '混合批次新帖', createdAt: new Date(t0923).toISOString() }] }
+        : { ok: true, json: async () => ({ events: [], providers: {} }) }),
+    });
+    await baseIntel.refresh();
+    let markStartedResolve;
+    let releaseMark;
+    const markStarted = new Promise((r) => { markStartedResolve = r; });
+    const markGate = new Promise((r) => { releaseMark = r; });
+    const wrappedIntel = {
+      ...baseIntel,
+      markAuxDispatched: async (...args) => {
+        markStartedResolve();
+        await markGate;
+        return baseIntel.markAuxDispatched(...args);
+      },
+    };
+    const auxSends = [];
+    let mon = null;
+    const disp = createSessionDispatcher({
+      storage: store,
+      now: () => tNow,
+      getConfig: () => mon.getConfig(),
+      execOrca: async (args, opts) => {
+        if (args[args.indexOf('--to') + 1] === 'bot:aux') auxSends.push(opts?.stdin ?? '');
+        return { delivered: true };
+      },
+    });
+    mon = createPoolMonitor({
+      storage: store,
+      codex: { read: async () => makeState([makeAccount('c0', 0, 0, { planType: 'plus', updatedAt: tNow })], { at: tNow }) },
+      antigravity: { read: async () => makeState([makeAccount('g1', 80, 80, { planType: 'Google AI Pro', updatedAt: tNow })], { at: tNow }) },
+      intel: wrappedIntel,
+      dispatcher: disp,
+      snapshotPath: null,
+      now: () => tNow,
+    });
+    await mon.ready;
+    const p1 = mon.evaluate({ allowDispatch: true });
+    await markStarted;
+    const p2 = mon.evaluate({ allowDispatch: true });
+    releaseMark();
+    await Promise.all([p1, p2]);
+    assert.equal(auxSends.length, 1, 'concurrent evaluate during slow markAuxDispatched must not double-wake aux');
+    mon.dispose();
+  }
+
+  // ⑤ R1-P1-5: aux-only manual override persists sent_aux and failed_aux across reload + panel copy check
+  {
+    const store = makeMemoryStorage({
+      'rotator-policy-config': {
+        enabled: true,
+        pushEnabled: false,
+        mainBotName: '',
+        mainChatId: '',
+        auxAutoWake: false,
+        auxBotName: 'aux',
+        auxChatId: 'chat-a',
+        auxDailySweepCount: 0,
+      },
+    });
+    let failAux = false;
+    let mon = null;
+    const makeDisp = () => createSessionDispatcher({
+      storage: store,
+      now: () => tNow,
+      getConfig: () => mon.getConfig(),
+      execOrca: async () => {
+        if (failAux) throw new Error('aux_offline');
+        return { delivered: true };
+      },
+    });
+    mon = createPoolMonitor({
+      storage: store,
+      codex: { read: async () => makeState([makeAccount('c1', 80, 80, { planType: 'plus', updatedAt: tNow })], { at: tNow }) },
+      antigravity: { read: async () => makeState([makeAccount('g1', 80, 80, { planType: 'Google AI Pro', updatedAt: tNow })], { at: tNow }) },
+      dispatcher: makeDisp(),
+      snapshotPath: null,
+      now: () => tNow,
+    });
+    await mon.ready;
+    const okRes = await mon.setRecommendation({ astra: 4, reason: 'aux only ok', source: 'manual', notifyMain: true }, { allowManualOverride: true });
+    assert.equal(okRes.pushStatus, 'sent_aux');
+    assert.equal(mon.snapshot().recommendationHistory[0].pushStatus, 'sent_aux');
+    failAux = true;
+    const failRes = await mon.setRecommendation({ astra: 2, reason: 'aux only fail', source: 'manual', notifyMain: true }, { allowManualOverride: true });
+    assert.equal(failRes.pushStatus, 'failed_aux');
+    assert.equal(mon.snapshot().recommendationHistory[0].pushStatus, 'failed_aux');
+    mon.dispose();
+
+    const reloaded = createPoolMonitor({
+      storage: store,
+      codex: { read: async () => makeState([makeAccount('c1', 80, 80, { planType: 'plus', updatedAt: tNow })], { at: tNow }) },
+      antigravity: { read: async () => makeState([makeAccount('g1', 80, 80, { planType: 'Google AI Pro', updatedAt: tNow })], { at: tNow }) },
+      snapshotPath: null,
+      now: () => tNow,
+    });
+    await reloaded.ready;
+    assert.equal(reloaded.snapshot().recommendationHistory[0].pushStatus, 'failed_aux');
+    assert.equal(reloaded.snapshot().recommendationHistory[1].pushStatus, 'sent_aux');
+    reloaded.dispose();
+
+    const panelHtml = readFileSync(new URL('./panel/index.html', import.meta.url), 'utf8');
+    assert.match(panelHtml, /已保存并交辅会话整理/);
+    assert.match(panelHtml, /已保存，但交辅会话整理失败/);
+    assert.match(panelHtml, /交辅会话失败/);
   }
 });

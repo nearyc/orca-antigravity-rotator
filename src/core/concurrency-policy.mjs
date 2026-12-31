@@ -150,8 +150,10 @@ function cloneRecommendation(rec, versionOverride = undefined) {
   };
 }
 
+const ALLOWED_PUSH_STATUSES = new Set(['pending', 'sent', 'failed', 'sent_aux', 'failed_aux', 'skipped']);
+
 function cloneHistoryEntry(entry) {
-  const pushStatus = entry?.pushStatus === 'pending' || entry?.pushStatus === 'sent' || entry?.pushStatus === 'failed' || entry?.pushStatus === 'skipped'
+  const pushStatus = ALLOWED_PUSH_STATUSES.has(entry?.pushStatus)
     ? entry.pushStatus
     : (entry?.pushedToMain ? 'sent' : (entry?.pushError ? 'failed' : 'skipped'));
   return {
@@ -780,8 +782,9 @@ function isAuxEscalationAlertResetSignal(ri, nowMs = null) {
   return ri.localJumpConfirmed === true;
 }
 
-function resolveLiveAlertForDispatch(alert, liveView, prevObserved, delivered) {
+function resolveLiveAlertForDispatch(alert, liveView, prevObserved, delivered, { auxGateEnabled = false, forMainDirectPush = false } = {}) {
   if (!alert || !liveView) return { valid: false, headline: '' };
+  if (forMainDirectPush && auxGateEnabled) return { valid: false, headline: '' };
   if (alert.intelPlatform) return { valid: true, headline: alert.headline };
   const codex = liveView.platforms?.codex;
   const agy = liveView.platforms?.antigravity;
@@ -1450,12 +1453,13 @@ export function createPoolMonitor({
             manual: false,
           });
           if (!disposed && wakeRes?.sent) {
-            if (wakeRes.eventIds?.length && intel) {
-              await intel.markAuxDispatched(wakeRes.eventIds, auxAt);
-            }
+            // Commit delivered alert flags synchronously BEFORE any async persistence to prevent duplicate wakes.
             for (const x of validAlerts) {
               x.alert.commitDelivered(deliveredFlags, auxAt);
               stateDirty = true;
+            }
+            if (wakeRes.eventIds?.length && intel) {
+              await intel.markAuxDispatched(wakeRes.eventIds, auxAt);
             }
             appendLog('aux', `已统一交辅会话二次判定（${reasonParts.join(' + ')}）`);
           }
@@ -1466,6 +1470,11 @@ export function createPoolMonitor({
         for (const alert of pendingAlerts) {
           if (disposed) break;
           const sendAt = now();
+          const liveAuxGate = isAuxAutoGateEnabled(config);
+          if (liveAuxGate) {
+            appendLog('skip', `运行中途已启用辅会话二次判定，中止直推主会话：${alert.eventKey}`);
+            break;
+          }
           const baseEval = myEvalSeq < lastCommittedEvalSeq ? lastEval : nextEval;
           const liveView = projectLiveEvalView(baseEval, sendAt, intel);
           let effectiveHeadline = alert.headline;
@@ -1473,7 +1482,6 @@ export function createPoolMonitor({
             const liveRaw = intel.getEffectiveIntelForPlatform(alert.intelPlatform, sendAt);
             const liveCompact = compactIntelEntry(liveRaw);
             const alreadyDelivered = Boolean(deliveredFlags?.deliveredIntelMap?.[alert.expectedEventId]);
-            const liveAuxGate = isAuxAutoGateEnabled(config);
             const stillMatches = Boolean(
               !alreadyDelivered &&
               liveRaw &&
@@ -1491,12 +1499,19 @@ export function createPoolMonitor({
               continue;
             }
           } else {
-            const resolved = resolveLiveAlertForDispatch(alert, liveView, observedFlags, deliveredFlags);
+            const resolved = resolveLiveAlertForDispatch(alert, liveView, observedFlags, deliveredFlags, {
+              auxGateEnabled: liveAuxGate,
+              forMainDirectPush: true,
+            });
             if (!resolved.valid) {
               appendLog('skip', `跳过条件已解除的过期告警：${alert.eventKey}`);
               continue;
             }
             effectiveHeadline = resolved.headline;
+          }
+          if (isAuxAutoGateEnabled(config)) {
+            appendLog('skip', `运行中途已启用辅会话二次判定，中止直推主会话：${alert.eventKey}`);
+            break;
           }
           const liveFactsLine = buildFactsLine(liveView.platforms.codex, liveView.platforms.antigravity);
           appendLog('alert', `${alert.eventKey}｜${effectiveHeadline}`);
@@ -1905,7 +1920,9 @@ export function createPoolMonitor({
           pushedToMain = false;
           pushStatus = 'sent_aux';
         } else {
-          pushError = cleanRedactedText(auxRes?.error || '派发辅会话整理失败', 160);
+          pushedToMain = false;
+          pushStatus = 'failed_aux';
+          pushError = cleanRedactedText(auxRes?.error || auxRes?.skipped || '派发辅会话整理失败', 160);
         }
       } else if (!dispatcher?.pushManualOverrideToMainSession) {
         pushError = '调度模块未启用';
@@ -2022,6 +2039,8 @@ export function createPoolMonitor({
       success: true,
       accepted: true,
       applied: true,
+      ...(typeof res.eventReviewApplied === 'boolean' ? { eventReviewApplied: res.eventReviewApplied } : {}),
+      ...(typeof res.platformActiveUpdated === 'boolean' ? { platformActiveUpdated: res.platformActiveUpdated } : {}),
       policy: compact,
       monitor: compact,
       snapshot: snapshot(),

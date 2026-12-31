@@ -2957,7 +2957,8 @@
     }
     const frag = document.createDocumentFragment();
     for (const entry of items) {
-      const pushFailed = entry.pushStatus === 'failed' || Boolean(entry.pushError);
+      const pushFailedAux = entry.pushStatus === 'failed_aux';
+      const pushFailed = pushFailedAux || entry.pushStatus === 'failed' || Boolean(entry.pushError);
       const li = node('li', null, `history-item${pushFailed ? ' failed' : ''}`);
       const head = node('div', null, 'history-head');
       const badges = node('div', null, 'badges');
@@ -2966,8 +2967,8 @@
       if (entry.updatedBy) srcBadge.title = entry.updatedBy;
       badges.append(srcBadge);
       if (pushFailed) {
-        const errB = node('span', '推送失败', 'badge danger');
-        errB.title = String(entry.pushError || '推送失败');
+        const errB = node('span', pushFailedAux ? '交辅会话失败' : '推送失败', 'badge danger');
+        errB.title = String(entry.pushError || (pushFailedAux ? '交辅会话整理失败' : '推送失败'));
         badges.append(errB);
       } else if (entry.pushStatus === 'sent_aux') {
         badges.append(node('span', '已交辅会话整理', 'badge info'));
@@ -3375,8 +3376,12 @@
         policyRecDraft = null;
         policyRecExpectedVersion = null;
         policyRecError = '';
-        if (res?.pushStatus === 'failed' || res?.pushError) {
+        if (res?.pushStatus === 'failed_aux') {
+          showPolicyMessage(`已保存，但交辅会话整理失败：${res.pushError || '未知原因'}`, true);
+        } else if (res?.pushStatus === 'failed' || res?.pushError) {
           showPolicyMessage(`已落盘覆盖，但主会话推送失败：${res.pushError || '未知原因'}`, true);
+        } else if (res?.pushStatus === 'sent_aux') {
+          showPolicyMessage('已保存并交辅会话整理。');
         } else if (res?.pushedToMain === true) {
           showPolicyMessage('已覆盖推荐并发并通知主会话。');
         } else if (!policyState?.config?.mainBotName) {

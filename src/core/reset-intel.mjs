@@ -1136,11 +1136,12 @@ async function fetchJsonWithTimeout(url, fetchFn, timeoutMs = FETCH_TIMEOUT_MS, 
   }
 }
 
-function resolveBoundSourceWindowEnd(provider, eventId, evidenceAt, eventList = []) {
+function resolveBoundSourceWindowEnd(provider, eventId, evidenceAt, eventList = [], { strictEventId = false } = {}) {
   if (!provider || !Array.isArray(eventList) || eventList.length === 0) return null;
   let matched = [];
   if (eventId) {
-    matched = eventList.filter((ev) => ev?.provider === provider && ev?.eventId === eventId);
+    matched = eventList.filter((ev) => ev?.provider === provider && (ev?.eventId === eventId || ev?.id === eventId));
+    if (strictEventId && matched.length === 0) return null;
   }
   if (matched.length === 0 && Number.isFinite(evidenceAt)) {
     matched = eventList.filter((ev) => {
@@ -1397,22 +1398,28 @@ export function createResetIntel({
 
   function findMatchingEventForReview(provider, { eventId = '', sourceUrl = null, basedOnEventAt = null } = {}, eventList = events) {
     if (!Array.isArray(eventList) || eventList.length === 0) return null;
-    if (eventId) {
-      const byId = eventList.find((ev) => ev?.provider === provider && (ev.eventId === eventId || ev.id === eventId));
-      if (byId) return byId;
+    const explicitId = cleanText(eventId);
+    if (explicitId) {
+      const byId = eventList.find((ev) => ev?.provider === provider && (ev.eventId === explicitId || ev.id === explicitId));
+      return byId || null;
     }
     const safeUrl = sanitizeSafeUrl(sourceUrl);
     if (safeUrl) {
-      const byUrl = eventList.find((ev) => ev?.provider === provider && sanitizeSafeUrl(ev.url) === safeUrl);
-      if (byUrl) return byUrl;
+      const byUrl = eventList.filter((ev) => ev?.provider === provider && sanitizeSafeUrl(ev.url) === safeUrl);
+      if (byUrl.length === 1) return byUrl[0];
+      if (byUrl.length > 1) return null;
     }
     if (Number.isFinite(basedOnEventAt)) {
-      const byTime = eventList.find((ev) => {
+      const byTime = eventList.filter((ev) => {
         if (ev?.provider !== provider) return false;
         const pubAt = parseTimestamp(ev.publishedAt ?? ev.at);
         return Number.isFinite(pubAt) && pubAt === basedOnEventAt;
       });
-      if (byTime) return byTime;
+      if (byTime.length === 1) {
+        const candidateUrl = sanitizeSafeUrl(byTime[0].url);
+        if (safeUrl && candidateUrl && candidateUrl !== safeUrl) return null;
+        return byTime[0];
+      }
     }
     return null;
   }
@@ -1666,8 +1673,9 @@ export function createResetIntel({
         const mappedEventId = srcRep.eventId
           ? (eventIdMap.get(srcRep.eventId) ?? sanitizeSafeExternalId(srcRep.eventId, 'aux'))
           : '';
+        const matchEventId = mappedEventId && !mappedEventId.startsWith('aux:') ? mappedEventId : '';
         const matched = findMatchingEventForReview(p, {
-          eventId: mappedEventId,
+          eventId: matchEventId,
           sourceUrl: srcRep.sourceUrl,
           basedOnEventAt: parseTimestamp(srcRep.basedOnEventAt),
         }, events);
@@ -2011,6 +2019,7 @@ export function createResetIntel({
         }
       }
 
+      const sourceUrl = sanitizeSafeUrl(input.sourceUrl);
       const rawEventId = cleanText(input.basedOnEventId || input.eventId);
       let matchedEvent = null;
       if (rawEventId) {
@@ -2057,8 +2066,18 @@ export function createResetIntel({
         ? (Number.isFinite(explicitBasedOn) ? Math.min(explicitBasedOn, matchedAt) : matchedAt)
         : (Number.isFinite(explicitBasedOn) ? explicitBasedOn : null);
 
-      // Unified source window binding (with OR without eventId) & 48h evidence age cap.
-      const boundWindowEndAt = resolveBoundSourceWindowEnd(provider, rawEventId || null, evidenceAt, events);
+      const reviewTargetEvent = rawEventId
+        ? matchedEvent
+        : findMatchingEventForReview(provider, { eventId: '', sourceUrl, basedOnEventAt: evidenceAt }, events);
+
+      // Unified source window binding (never fall back across explicit unmatched eventId) & 48h evidence age cap.
+      const boundWindowEndAt = resolveBoundSourceWindowEnd(
+        provider,
+        rawEventId || null,
+        evidenceAt,
+        events,
+        { strictEventId: Boolean(rawEventId) },
+      );
       if (boundWindowEndAt !== null && boundWindowEndAt <= at) {
         onLog(`辅会话研判被拒（匹配原事件窗口已截止）：${provider}`);
         return { success: false, accepted: false, applied: false, reason: 'expired_or_invalid_evidence' };
@@ -2107,18 +2126,19 @@ export function createResetIntel({
       }
 
       // Compare against latest raw 3-source event & active local_jump baseline.
+      // Per-event review on a valid matched post is decoupled from platform-level activeReports override.
       const latestBaselineAt = latestPlatformBaselineAt(provider, at);
       if (evidenceAt === null && latestBaselineAt !== null) {
         onLog(`辅会话研判被拒（缺少依据时间基线）：${provider}`);
         return { success: false, accepted: false, applied: false, reason: 'missing_evidence_baseline' };
       }
-      if (Number.isFinite(evidenceAt) && Number.isFinite(latestBaselineAt) && evidenceAt < latestBaselineAt) {
-        onLog(`辅会话研判被拒（旧报覆新）：${provider}`);
-        return { success: false, accepted: false, applied: false, reason: 'superseded_by_newer_evidence' };
-      }
+      const supersededByNewerEvidence = Boolean(
+        Number.isFinite(evidenceAt) && Number.isFinite(latestBaselineAt) && evidenceAt < latestBaselineAt,
+      );
 
       // Compare against currently active unexpired aux report.
       const existing = liveActiveReports[provider];
+      let supersededByActiveReport = false;
       if (existing && (!Number.isFinite(existing.expiresAt) || existing.expiresAt > at)) {
         const existingAt = Number.isFinite(existing.basedOnEventAt)
           ? existing.basedOnEventAt
@@ -2129,9 +2149,14 @@ export function createResetIntel({
         }
         const incomingAt = Number.isFinite(evidenceAt) ? evidenceAt : at;
         if (existingAt !== null && incomingAt < existingAt) {
-          onLog(`辅会话研判被拒（晚到旧辅报）：${provider}`);
-          return { success: false, accepted: false, applied: false, reason: 'superseded_by_newer_evidence' };
+          supersededByActiveReport = true;
         }
+      }
+
+      const platformActiveUpdated = !(supersededByNewerEvidence || supersededByActiveReport);
+      if (!platformActiveUpdated && !reviewTargetEvent) {
+        onLog(`辅会话研判被拒（${supersededByNewerEvidence ? '旧报覆新' : '晚到旧辅报'}）：${provider}`);
+        return { success: false, accepted: false, applied: false, reason: 'superseded_by_newer_evidence' };
       }
 
       const ttlAnchorAt = Number.isFinite(evidenceAt) ? evidenceAt : at;
@@ -2155,52 +2180,53 @@ export function createResetIntel({
         return { success: false, accepted: false, applied: false, reason: 'expired_window' };
       }
       const summary = truncateText(input.summary || `${level} 研判（${mode}）`, SUMMARY_MAX_LEN);
-      const sourceUrl = sanitizeSafeUrl(input.sourceUrl);
       const eventId = rawEventId ? sanitizeSafeExternalId(rawEventId, 'aux') : `aux:${provider}:${at}`;
       const targetResetAt = (level === 'L3' && mode === 'sprint')
         ? (Number.isFinite(parsedWindowEnd) ? parsedWindowEnd : (Number.isFinite(matchedEvent?.targetResetAt) ? matchedEvent.targetResetAt : null))
         : null;
 
-      const report = {
-        eventId,
-        provider,
-        level,
-        confidence,
-        mode,
-        summary,
-        sourceUrl,
-        basedOnEventAt: evidenceAt,
-        windowEndAt: Number.isFinite(parsedWindowEnd) ? parsedWindowEnd : null,
-        boundWindowEndAt: Number.isFinite(boundWindowEndAt) ? boundWindowEndAt : null,
-        targetResetAt,
-        ttlHours,
-        reportedAt: at,
-        expiresAt,
-        judgedBy: 'aux',
-      };
+      const report = platformActiveUpdated
+        ? {
+            eventId,
+            provider,
+            level,
+            confidence,
+            mode,
+            summary,
+            sourceUrl,
+            basedOnEventAt: evidenceAt,
+            windowEndAt: Number.isFinite(parsedWindowEnd) ? parsedWindowEnd : null,
+            boundWindowEndAt: Number.isFinite(boundWindowEndAt) ? boundWindowEndAt : null,
+            targetResetAt,
+            ttlHours,
+            reportedAt: at,
+            expiresAt,
+            judgedBy: 'aux',
+          }
+        : null;
 
       // Persist local copies FIRST without mutating memory; NEVER mutate events[].
       if (disposed) return { success: false, accepted: false, applied: false, code: 'disposed', reason: '已停止' };
-      const nextActiveReports = { ...liveActiveReports, [provider]: report };
-      const reviewTargetEvent = matchedEvent || findMatchingEventForReview(provider, {
-        eventId: rawEventId,
-        sourceUrl,
-        basedOnEventAt: evidenceAt,
-      }, events);
+      const nextActiveReports = platformActiveUpdated
+        ? { ...liveActiveReports, [provider]: report }
+        : { ...liveActiveReports };
       const reviewKey = reviewTargetEvent?.eventId || '';
+      const eventReviewEntry = reviewKey
+        ? {
+            level,
+            mode,
+            confidence,
+            summary,
+            sourceUrl,
+            judgedAt: at,
+            expiresAt: (level === 'L1' && ttlHours === 0) ? null : (Number.isFinite(expiresAt) ? expiresAt : null),
+            targetResetAt: Number.isFinite(targetResetAt) ? targetResetAt : null,
+          }
+        : null;
       const nextEventReviews = reviewKey
         ? pruneEventReviewsObject({
             ...eventReviews,
-            [reviewKey]: {
-              level,
-              mode,
-              confidence,
-              summary,
-              sourceUrl,
-              judgedAt: at,
-              expiresAt: Number.isFinite(expiresAt) ? expiresAt : null,
-              targetResetAt: Number.isFinite(targetResetAt) ? targetResetAt : null,
-            },
+            [reviewKey]: eventReviewEntry,
           })
         : eventReviews;
       const reviewIdsToAdd = [eventId, reviewKey].filter(Boolean);
@@ -2227,9 +2253,21 @@ export function createResetIntel({
       activeReports = nextActiveReports;
       reviewedEventIds = nextReviewedEventIds;
       eventReviews = nextEventReviews;
-      onLog(`辅会话研判落盘：${provider} → ${level}/${mode}（${confidence}分）`);
+      if (platformActiveUpdated) {
+        onLog(`辅会话研判落盘：${provider} → ${level}/${mode}（${confidence}分）`);
+      } else {
+        onLog(`辅会话单帖留评落盘（不覆盖平台主态）：${provider} ${reviewKey} → ${level}/${mode}（${confidence}分）`);
+      }
       onChanged();
-      return { success: true, accepted: true, applied: true, report };
+      return {
+        success: true,
+        accepted: true,
+        applied: true,
+        eventReviewApplied: Boolean(reviewKey),
+        platformActiveUpdated,
+        report,
+        ...(eventReviewEntry ? { eventReview: eventReviewEntry } : {}),
+      };
     }, { success: false, accepted: false, applied: false, code: 'disposed', reason: '已停止' });
   }
 

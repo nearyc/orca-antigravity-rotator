@@ -708,7 +708,14 @@ export function createControlServer({
             result: {
               content: [{
                 type: 'text',
-                text: stringifyRedacted({ success: true, accepted: true, applied: true, policy: res.policy }),
+                text: stringifyRedacted({
+                  success: true,
+                  accepted: true,
+                  applied: true,
+                  ...(typeof res.eventReviewApplied === 'boolean' ? { eventReviewApplied: res.eventReviewApplied } : {}),
+                  ...(typeof res.platformActiveUpdated === 'boolean' ? { platformActiveUpdated: res.platformActiveUpdated } : {}),
+                  policy: res.policy,
+                }),
               }],
             },
           };
@@ -966,7 +973,14 @@ export function createControlServer({
           });
           return;
         }
-        writeJson(res, 200, { success: true, accepted: true, applied: true, policy: resIntel.policy });
+        writeJson(res, 200, {
+          success: true,
+          accepted: true,
+          applied: true,
+          ...(typeof resIntel.eventReviewApplied === 'boolean' ? { eventReviewApplied: resIntel.eventReviewApplied } : {}),
+          ...(typeof resIntel.platformActiveUpdated === 'boolean' ? { platformActiveUpdated: resIntel.platformActiveUpdated } : {}),
+          policy: resIntel.policy,
+        });
       } catch (err) {
         writeJson(res, 500, { error: safeErrorText(err, 'Intel report failed.') });
       }
