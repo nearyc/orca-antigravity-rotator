@@ -54,6 +54,7 @@
   },
   "capabilities": [
     { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
     { "kind": "agent:read" },
     { "kind": "notifications:show" },
     { "kind": "storage:own" }
