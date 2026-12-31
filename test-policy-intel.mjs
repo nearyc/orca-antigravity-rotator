@@ -8,7 +8,7 @@ import { createCockpitCodexSource, createCockpitSource, normalizeCockpitCodexQuo
 import { cleanRedactedText, mapOrcaCliError, redactSensitiveText, redactValue, sanitizeSafeExternalId, sanitizeSafeUrl } from './src/core/redact.mjs';
 import { hasHealthyQ1Fallback } from './src/core/concurrency-policy.mjs';
 import { applyTimeAndSupersedeState, evaluateOriginalClassification, resolveScheduledResetAt } from './src/core/reset-intel.mjs';
-import { defaultResolveAgySubModel, extractSafeSessionHash, formatAuxWakeBody } from './src/core/session-dispatcher.mjs';
+import { defaultResolveAgySubModel, extractSafeSessionHash, formatAuxWakeBody, resolveBoundBot } from './src/core/session-dispatcher.mjs';
 import {
   classifyIntelEvent,
   computeEstimatedDaysLeft,
@@ -5657,4 +5657,179 @@ test('main-session-model: probe mapping/fallback/cache, cold-start silence, mode
     assert.equal(auxSends.length, 1, 'rebinding main session must reset baseline without firing main_model_changed');
     mon.dispose();
   }
+});
+
+test('bot-id-pin: legacy rename auto-heals botId+name, routes to bot:<uuid>, rename never triggers model switch, aux rename stays pinned, ambiguous/offline fail closed, and panel saves botId', async () => {
+  const tNow = Date.parse('2026-12-31T12:15:00+08:00');
+  const MAIN_ID = 'bot-uuid-main-001';
+  const AUX_ID = 'bot-uuid-aux-002';
+  const MAIN_CHAT = '11ab-home-chat';
+  const AUX_CHAT = '22cd-aux-chat';
+
+  // ① + ② + ③: legacy config with old names + no botIds -> live bots renamed -> auto-heal + route by immutable UUID + no false main_model_changed
+  {
+    const store = makeMemoryStorage({
+      'rotator-policy-config': {
+        enabled: true,
+        pushEnabled: true,
+        mainBotName: '带头大哥 neon',
+        mainChatId: MAIN_CHAT,
+        auxAutoWake: true,
+        auxBotName: '外交官 helium',
+        auxChatId: AUX_CHAT,
+        auxDailySweepCount: 0,
+        maxDailyAutoAuxWakes: 10,
+      },
+    });
+    let mainName = '带头大哥 astra';
+    let auxName = '外交官 helium';
+    let mainAgent = 'codex';
+    const sendTargets = [];
+    let mon = null;
+    const disp = createSessionDispatcher({
+      storage: store,
+      now: () => tNow,
+      getConfig: () => mon.getConfig(),
+      resolveAgySubModel: async () => null,
+      execOrca: async (args) => {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return {
+            ok: true,
+            result: {
+              bots: [
+                { id: MAIN_ID, name: mainName, agent: mainAgent, paused: false },
+                { id: AUX_ID, name: auxName, agent: 'antigravity', paused: false },
+              ],
+            },
+          };
+        }
+        if (args[0] === 'bot' && args[1] === 'chats') {
+          const b = args[args.indexOf('--bot') + 1];
+          if (b === mainName) {
+            return { ok: true, result: { chats: [{ id: MAIN_CHAT, title: 'Home', home: true }] } };
+          }
+          if (b === auxName) {
+            return { ok: true, result: { chats: [{ id: AUX_CHAT, title: 'Aux', home: false }] } };
+          }
+          return { ok: true, result: { chats: [] } };
+        }
+        if (args[0] === 'agent' && args[1] === 'show') {
+          return { ok: true, result: { places: [{ agent: mainAgent, paneKey: '' }] } };
+        }
+        if (args[0] === 'orchestration' && args[1] === 'send') {
+          const to = args[args.indexOf('--to') + 1];
+          if (to === 'bot:带头大哥 neon') throw new Error('bot not found');
+          sendTargets.push(to);
+          return { delivered: true };
+        }
+        return { ok: true, result: {} };
+      },
+    });
+    mon = createPoolMonitor({
+      storage: store,
+      codex: { read: async () => makeState([makeAccount('c1', 80, 80, { planType: 'plus', updatedAt: tNow })], { at: tNow }) },
+      antigravity: { read: async () => makeState([makeAccount('g1', 80, 80, { planType: 'Google AI Pro', updatedAt: tNow })], { at: tNow }) },
+      dispatcher: disp,
+      snapshotPath: null,
+      now: () => tNow,
+    });
+    await mon.ready;
+    await mon.evaluate({ allowDispatch: true }); // baseline astra
+
+    // Legacy send BEFORE listOrcaSessions retries via bot list and reaches bot:<MAIN_ID>
+    const pushBeforeList = await mon.testMainPush();
+    assert.equal(pushBeforeList.success, true);
+    assert.equal(sendTargets[sendTargets.length - 1], `bot:${MAIN_ID}`);
+
+    // listOrcaSessions auto-heals both mainBotId/mainBotName and auxBotId
+    const sess = await mon.listOrcaSessions({ force: true });
+    assert.equal(sess.ok, true);
+    assert.equal(mon.getConfig().mainBotId, MAIN_ID);
+    assert.equal(mon.getConfig().mainBotName, '带头大哥 astra');
+    assert.equal(mon.getConfig().auxBotId, AUX_ID);
+    assert.equal(mon.getConfig().auxBotName, '外交官 helium');
+    const savedCfg = await store.get('rotator-policy-config');
+    assert.equal(savedCfg.mainBotId, MAIN_ID);
+    assert.equal(savedCfg.mainBotName, '带头大哥 astra');
+    assert.equal(savedCfg.auxBotId, AUX_ID);
+
+    // Same botId renamed again via setConfig + live list -> MUST NOT trigger main_model_changed wake
+    const prevSends = sendTargets.length;
+    mainName = '带头大哥 astra v2';
+    await mon.setConfig({ mainBotId: MAIN_ID, mainBotName: '带头大哥 astra v2' });
+    await mon.listOrcaSessions({ force: true });
+    await mon.evaluate({ allowDispatch: true });
+    assert.equal(sendTargets.length, prevSends, 'renaming same botId must not trigger main_model_changed wake');
+    assert.equal(mon.getConfig().mainBotName, '带头大哥 astra v2');
+    assert.equal((await mon.getCompactMonitor()).mainSession?.botId, MAIN_ID);
+    assert.equal((await mon.getCompactMonitor()).mainSession?.botName, '带头大哥 astra v2');
+
+    // Aux bot renamed -> continues sending to immutable bot:<AUX_ID> and syncs auxBotName
+    auxName = '外交官 neon';
+    await mon.listOrcaSessions({ force: true });
+    assert.equal(mon.getConfig().auxBotId, AUX_ID);
+    assert.equal(mon.getConfig().auxBotName, '外交官 neon');
+    const wakeRes = await mon.wakeAuxNow();
+    assert.equal(wakeRes.success, true);
+    assert.equal(sendTargets[sendTargets.length - 1], `bot:${AUX_ID}`);
+    mon.dispose();
+  }
+
+  // ④ Ambiguous multi-bot & truly offline botId strictly Fail-Closed
+  const dupBots = [
+    { id: 'b1', name: '同名', chats: [{ id: 'shared-chat', home: true }] },
+    { id: 'b2', name: '同名', chats: [{ id: 'shared-chat', home: true }] },
+  ];
+  assert.equal(resolveBoundBot({ botId: '', botName: '同名', chatId: '' }, dupBots), null);
+  assert.equal(resolveBoundBot({ botId: '', botName: '旧名', chatId: 'shared-chat' }, dupBots), null);
+  assert.equal(
+    resolveBoundBot({ botId: 'deleted-uuid', botName: '同名', chatId: 'shared-chat' }, [
+      { id: 'other-uuid', name: '同名', chats: [{ id: 'shared-chat', home: true }] },
+    ]),
+    null,
+  );
+  // Offline pinned botId MUST NOT get overwritten by reconcileBotBindings
+  {
+    const offStore = makeMemoryStorage({
+      'rotator-policy-config': {
+        enabled: true,
+        mainBotId: 'deleted-uuid',
+        mainBotName: '已删总控',
+        mainChatId: 'shared-chat',
+      },
+    });
+    const offMon = createPoolMonitor({
+      storage: offStore,
+      codex: { read: async () => makeState([makeAccount('c1', 80, 80, { planType: 'plus', updatedAt: tNow })], { at: tNow }) },
+      antigravity: { read: async () => makeState([makeAccount('g1', 80, 80, { planType: 'Google AI Pro', updatedAt: tNow })], { at: tNow }) },
+      dispatcher: createSessionDispatcher({
+        storage: offStore,
+        now: () => tNow,
+        execOrca: async (args) => {
+          if (args[0] === 'bot' && args[1] === 'list') {
+            return { ok: true, result: { bots: [{ id: 'other-uuid', name: '已删总控', agent: 'codex' }] } };
+          }
+          if (args[0] === 'bot' && args[1] === 'chats') {
+            return { ok: true, result: { chats: [{ id: 'shared-chat', title: 'Home', home: true }] } };
+          }
+          return { ok: true, result: {} };
+        },
+      }),
+      snapshotPath: null,
+      now: () => tNow,
+    });
+    await offMon.ready;
+    await offMon.listOrcaSessions({ force: true });
+    assert.equal(offMon.getConfig().mainBotId, 'deleted-uuid');
+    offMon.dispose();
+  }
+
+  // ⑤ Panel HTML/JS guards for botId-pinned dropdown binding & save payload
+  const panelHtml = readFileSync(new URL('./panel/index.html', import.meta.url), 'utf8');
+  assert.match(panelHtml, /function findPolicyBot\(/);
+  assert.match(panelHtml, /opt\.dataset\.botId = String\(bot\?\.id \|\| ''\)\.trim\(\)/);
+  assert.match(panelHtml, /mainBotId: mainOpt \? \(mainOpt\.dataset\.botId \|\| ''\)\.trim\(\) : ''/);
+  assert.match(panelHtml, /auxBotId: auxOpt \? \(auxOpt\.dataset\.botId \|\| ''\)\.trim\(\) : ''/);
+  assert.match(panelHtml, /function populatePolicyBotSelect\(sel, preferredId, preferredName, preferredChatId\)/);
+  assert.match(panelHtml, /function populatePolicyChatSelect\(sel, selectedBotVal, preferredChatId, isAux, fallbackBotName = ''\)/);
 });

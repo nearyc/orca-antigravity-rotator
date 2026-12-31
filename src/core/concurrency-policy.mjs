@@ -2,6 +2,7 @@ import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { cleanRedactedText, redactSensitiveText, redactValue, sanitizeSafeUrl } from './redact.mjs';
+import { resolveBoundBot } from './session-dispatcher.mjs';
 import { cleanText } from './switch-history.mjs';
 import {
   computeEstimatedDaysLeft,
@@ -27,6 +28,7 @@ function sanitizeMainSession(ms) {
   const modelFamily = cleanText(ms.modelFamily || '');
   if (!modelFamily) return null;
   return {
+    ...(ms.botId ? { botId: cleanRedactedText(String(ms.botId), 120) } : {}),
     botName: ms.botName ? cleanRedactedText(String(ms.botName), 80) : null,
     chatId: ms.chatId ? cleanRedactedText(String(ms.chatId), 120) : null,
     agent: ms.agent ? cleanRedactedText(String(ms.agent), 40) : null,
@@ -98,8 +100,10 @@ export const DEFAULT_POLICY_CONFIG = Object.freeze({
   maxDailyAutoAuxWakes: 6,
   pushCooldownMinutes: 45,
   maxDailyPushes: 3,
+  mainBotId: '',
   mainBotName: '',
   mainChatId: '',
+  auxBotId: '',
   auxBotName: '',
   auxChatId: 'new',
   quotaCalibration: DEFAULT_QUOTA_CALIBRATION,
@@ -226,9 +230,11 @@ export function sanitizePolicyConfig(input, prev = DEFAULT_POLICY_CONFIG) {
   }
   if (input.staleMinutes !== undefined) next.staleMinutes = clampInt(input.staleMinutes, 2, 120, next.staleMinutes);
   if (typeof input.pushEnabled === 'boolean') next.pushEnabled = input.pushEnabled;
+  if (typeof input.mainBotId === 'string') next.mainBotId = cleanText(input.mainBotId).slice(0, 120);
   if (typeof input.mainBotName === 'string') next.mainBotName = cleanText(input.mainBotName).slice(0, 120);
   if (typeof input.mainChatId === 'string') next.mainChatId = cleanText(input.mainChatId).slice(0, 120);
   if (typeof input.auxAutoWake === 'boolean') next.auxAutoWake = input.auxAutoWake;
+  if (typeof input.auxBotId === 'string') next.auxBotId = cleanText(input.auxBotId).slice(0, 120);
   if (typeof input.auxBotName === 'string') next.auxBotName = cleanText(input.auxBotName).slice(0, 120);
   if (typeof input.auxChatId === 'string') next.auxChatId = cleanText(input.auxChatId).slice(0, 120);
   if (input.auxDailySweepCount !== undefined) {
@@ -781,7 +787,7 @@ function buildPoolHeadline(label, pool, kind, q1Summary) {
 }
 
 function isAuxAutoGateEnabled(cfg) {
-  return Boolean(cfg?.auxAutoWake && cleanText(cfg?.auxBotName) && cleanText(cfg?.auxChatId));
+  return Boolean(cfg?.auxAutoWake && (cleanText(cfg?.auxBotId) || cleanText(cfg?.auxBotName)) && cleanText(cfg?.auxChatId));
 }
 
 function isMainPushEligibleResetSignal(ri, auxGateEnabled, nowMs = null) {
@@ -1381,6 +1387,10 @@ export function createPoolMonitor({
       }
       if (disposed || myEvalSeq < lastCommittedEvalSeq) return lastEval;
       lastMainSession = probedMainSession;
+      if (typeof dispatcher.getCachedBots === 'function') {
+        const cachedBots = dispatcher.getCachedBots();
+        if (cachedBots.length > 0) await reconcileBotBindings(cachedBots);
+      }
     }
     const probedModelFamily = probedMainSession?.modelFamily || null;
 
@@ -1778,13 +1788,33 @@ export function createPoolMonitor({
         snapshot: snapshot(),
       };
     }
-    const mainBindingChanged = nextConfig.mainBotName !== config.mainBotName
-      || nextConfig.mainChatId !== config.mainChatId;
+    const prevMainId = cleanText(config.mainBotId);
+    const nextMainId = cleanText(nextConfig.mainBotId);
+    const prevMainName = cleanText(config.mainBotName);
+    const nextMainName = cleanText(nextConfig.mainBotName);
+    const prevChatId = cleanText(config.mainChatId);
+    const nextChatId = cleanText(nextConfig.mainChatId);
+    let mainBindingChanged;
+    if (prevChatId !== nextChatId) {
+      mainBindingChanged = true;
+    } else if (prevMainId && nextMainId) {
+      mainBindingChanged = prevMainId !== nextMainId;
+    } else if (!prevMainId && nextMainId && prevChatId && prevChatId === nextChatId) {
+      mainBindingChanged = false;
+    } else {
+      mainBindingChanged = prevMainId !== nextMainId || prevMainName !== nextMainName;
+    }
     config = nextConfig;
     if (mainBindingChanged) {
       lastObservedMainModel = null;
       lastMainSession = null;
       await persistState();
+    } else if (lastMainSession && (cleanText(nextConfig.mainBotName) !== prevMainName || cleanText(nextConfig.mainBotId) !== prevMainId)) {
+      lastMainSession = sanitizeMainSession({
+        ...lastMainSession,
+        ...(cleanText(nextConfig.mainBotId) ? { botId: cleanText(nextConfig.mainBotId) } : {}),
+        ...(cleanText(nextConfig.mainBotName) ? { botName: cleanText(nextConfig.mainBotName) } : {}),
+      });
     }
     appendLog('config', '已更新监控台与配额校准配置');
     await evaluate({ allowDispatch: false, forceMainModel: mainBindingChanged });
@@ -1973,7 +2003,7 @@ export function createPoolMonitor({
     let pushStatus = shouldPush ? 'failed' : 'skipped';
 
     if (shouldPush) {
-      const auxBound = Boolean(cleanText(config.auxBotName) && cleanText(config.auxChatId) && dispatcher?.pushManualOverrideToAuxSession);
+      const auxBound = Boolean((cleanText(config.auxBotId) || cleanText(config.auxBotName)) && cleanText(config.auxChatId) && dispatcher?.pushManualOverrideToAuxSession);
       if (auxBound) {
         const auxRes = await dispatcher.pushManualOverrideToAuxSession({
           prev: prevSlots,
@@ -2149,10 +2179,77 @@ export function createPoolMonitor({
     };
   }
 
+  async function reconcileBotBindings(bots) {
+    if (disposed || !Array.isArray(bots) || bots.length === 0) return false;
+    const patch = {};
+    const healNotes = [];
+    const hasMainRef = Boolean(cleanText(config.mainBotId) || cleanText(config.mainBotName));
+    if (hasMainRef) {
+      const matchedMain = resolveBoundBot(
+        { botId: config.mainBotId, botName: config.mainBotName, chatId: config.mainChatId },
+        bots,
+      );
+      if (matchedMain && cleanText(matchedMain.id)) {
+        const liveId = cleanText(matchedMain.id);
+        const liveName = cleanText(matchedMain.name);
+        if (!cleanText(config.mainBotId)) {
+          patch.mainBotId = liveId;
+          healNotes.push(`主 botId=${liveId}`);
+        }
+        if (liveName && liveName !== cleanText(config.mainBotName)) {
+          patch.mainBotName = liveName;
+          healNotes.push(`主名 ${config.mainBotName || '—'}→${liveName}`);
+        }
+      }
+    }
+    const hasAuxRef = Boolean(cleanText(config.auxBotId) || cleanText(config.auxBotName));
+    if (hasAuxRef) {
+      const matchedAux = resolveBoundBot(
+        { botId: config.auxBotId, botName: config.auxBotName, chatId: config.auxChatId },
+        bots,
+      );
+      if (matchedAux && cleanText(matchedAux.id)) {
+        const liveId = cleanText(matchedAux.id);
+        const liveName = cleanText(matchedAux.name);
+        if (!cleanText(config.auxBotId)) {
+          patch.auxBotId = liveId;
+          healNotes.push(`辅 botId=${liveId}`);
+        }
+        if (liveName && liveName !== cleanText(config.auxBotName)) {
+          patch.auxBotName = liveName;
+          healNotes.push(`辅名 ${config.auxBotName || '—'}→${liveName}`);
+        }
+      }
+    }
+    if (Object.keys(patch).length === 0) return false;
+    const nextConfig = sanitizePolicyConfig(patch, config);
+    try {
+      const persisted = await persistConfigStrict(nextConfig);
+      if (!persisted || disposed) return false;
+    } catch {
+      return false;
+    }
+    config = nextConfig;
+    if (lastMainSession && (patch.mainBotId || patch.mainBotName)) {
+      lastMainSession = sanitizeMainSession({
+        ...lastMainSession,
+        ...(patch.mainBotId ? { botId: patch.mainBotId } : {}),
+        ...(patch.mainBotName ? { botName: patch.mainBotName } : {}),
+      });
+    }
+    appendLog('config', `已按 botId 自动自愈绑定：${healNotes.join('，')}`);
+    if (!disposed) onChanged();
+    return true;
+  }
+
   async function listOrcaSessions(options = {}) {
     await ready;
     if (!dispatcher) return { ok: false, checkedAt: now(), bots: [], error: '调度模块未启用' };
-    return dispatcher.listOrcaBotsAndChats({ force: Boolean(options?.force) });
+    const res = await dispatcher.listOrcaBotsAndChats({ force: Boolean(options?.force) });
+    if (res?.ok && Array.isArray(res.bots) && res.bots.length > 0) {
+      await reconcileBotBindings(res.bots);
+    }
+    return res;
   }
 
   async function wakeAuxNow() {
@@ -2201,7 +2298,7 @@ export function createPoolMonitor({
     if (!config.pushEnabled) {
       return { success: false, sent: false, code: 'push_disabled', reason: '未开启允许推送主会话开关（pushEnabled=false）' };
     }
-    if (!cleanText(config.mainBotName)) {
+    if (!cleanText(config.mainBotId) && !cleanText(config.mainBotName)) {
       return { success: false, sent: false, code: 'no_main_bot', reason: '未绑定主会话 Bot' };
     }
     const title = cleanRedactedText(String(input?.title ?? '').trim(), 120);

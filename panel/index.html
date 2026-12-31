@@ -2667,33 +2667,69 @@
     renderMonitorIntelStrip(intelEl, pool.resetIntel, now, 'antigravity');
   }
 
-  function populatePolicyBotSelect(sel, preferredName) {
+  function findPolicyBot(bots, botId, botName, chatId) {
+    if (!Array.isArray(bots) || !bots.length) return null;
+    const id = String(botId || '').trim();
+    if (id) {
+      return bots.find((b) => String(b?.id || '').trim() === id) || null;
+    }
+    const name = String(botName || '').trim();
+    if (name) {
+      const byName = bots.filter((b) => String(b?.name || '').trim() === name);
+      if (byName.length === 1) return byName[0];
+      if (byName.length > 1) return null;
+    }
+    const chat = String(chatId || '').trim();
+    if (chat && chat !== 'new') {
+      const byChat = bots.filter((b) => Array.isArray(b?.chats) && b.chats.some((c) => String(c?.id || '').trim() === chat));
+      if (byChat.length === 1) return byChat[0];
+    }
+    return null;
+  }
+
+  function populatePolicyBotSelect(sel, preferredId, preferredName, preferredChatId) {
     const bots = Array.isArray(policySessions?.bots) ? policySessions.bots : [];
+    const prefId = String(preferredId || '').trim();
+    const prefName = String(preferredName || '').trim();
+    const matched = findPolicyBot(bots, prefId, prefName, preferredChatId);
     const seen = new Set();
     const opts = [];
     const emptyOpt = node('option', '不绑定 / 解绑');
     emptyOpt.value = '';
+    emptyOpt.dataset.botId = '';
+    emptyOpt.dataset.botName = '';
     opts.push(emptyOpt);
     for (const bot of bots) {
-      if (!bot?.name || seen.has(bot.name)) continue;
-      seen.add(bot.name);
+      const val = String(bot?.id || bot?.name || '').trim();
+      if (!val || !bot?.name || seen.has(val)) continue;
+      seen.add(val);
       const opt = node('option', `${bot.name}${bot.paused ? ' (已暂停)' : ''}`);
-      opt.value = bot.name;
+      opt.value = val;
+      opt.dataset.botId = String(bot?.id || '').trim();
+      opt.dataset.botName = String(bot.name || '').trim();
       opts.push(opt);
     }
-    if (preferredName && !seen.has(preferredName)) {
-      const opt = node('option', `${preferredName}${bots.length ? ' (未在线)' : ''}`);
-      opt.value = preferredName;
+    let targetVal = matched ? String(matched.id || matched.name || '').trim() : (prefId || prefName);
+    if (targetVal && !seen.has(targetVal)) {
+      const label = prefName || prefId;
+      const opt = node('option', `${label}${bots.length ? ' (未在线)' : ''}`);
+      opt.value = targetVal;
+      opt.dataset.botId = prefId;
+      opt.dataset.botName = prefName;
       opts.push(opt);
     }
     sel.replaceChildren(...opts);
-    sel.value = preferredName || '';
+    sel.value = targetVal || '';
   }
 
-  function populatePolicyChatSelect(sel, botName, preferredChatId, isAux) {
+  function populatePolicyChatSelect(sel, selectedBotVal, preferredChatId, isAux, fallbackBotName = '') {
     const now = Date.now();
     const bots = Array.isArray(policySessions?.bots) ? policySessions.bots : [];
-    const bot = bots.find((b) => b?.name === botName);
+    const val = String(selectedBotVal || '').trim();
+    const bot = val
+      ? (bots.find((b) => String(b?.id || b?.name || '').trim() === val)
+          || (!fallbackBotName ? null : findPolicyBot(bots, '', fallbackBotName, preferredChatId)))
+      : null;
     const chats = Array.isArray(bot?.chats) ? bot.chats : [];
     const seen = new Set();
     const opts = [];
@@ -2739,14 +2775,18 @@
 
   function syncPolicySessionSelects() {
     const cfg = policyState?.config || {};
-    const curMainBot = policyConfigDirty ? $('policy-main-bot').value : (cfg.mainBotName ?? '');
+    const mainOpt = $('policy-main-bot').selectedOptions?.[0];
+    const auxOpt = $('policy-aux-bot').selectedOptions?.[0];
+    const curMainId = policyConfigDirty ? (mainOpt?.dataset?.botId ?? '') : (cfg.mainBotId ?? '');
+    const curMainName = policyConfigDirty ? (mainOpt?.dataset?.botName ?? '') : (cfg.mainBotName ?? '');
     const curMainChat = policyConfigDirty ? $('policy-main-chat').value : (cfg.mainChatId ?? '');
-    const curAuxBot = policyConfigDirty ? $('policy-aux-bot').value : (cfg.auxBotName ?? '');
+    const curAuxId = policyConfigDirty ? (auxOpt?.dataset?.botId ?? '') : (cfg.auxBotId ?? '');
+    const curAuxName = policyConfigDirty ? (auxOpt?.dataset?.botName ?? '') : (cfg.auxBotName ?? '');
     const curAuxChat = policyConfigDirty ? $('policy-aux-chat').value : (cfg.auxChatId ?? '');
-    populatePolicyBotSelect($('policy-main-bot'), curMainBot);
-    populatePolicyChatSelect($('policy-main-chat'), $('policy-main-bot').value, curMainChat, false);
-    populatePolicyBotSelect($('policy-aux-bot'), curAuxBot);
-    populatePolicyChatSelect($('policy-aux-chat'), $('policy-aux-bot').value, curAuxChat, true);
+    populatePolicyBotSelect($('policy-main-bot'), curMainId, curMainName, curMainChat);
+    populatePolicyChatSelect($('policy-main-chat'), $('policy-main-bot').value, curMainChat, false, curMainId ? '' : curMainName);
+    populatePolicyBotSelect($('policy-aux-bot'), curAuxId, curAuxName, curAuxChat);
+    populatePolicyChatSelect($('policy-aux-chat'), $('policy-aux-bot').value, curAuxChat, true, curAuxId ? '' : curAuxName);
   }
 
   function renderPolicySessionsStatus() {
@@ -2815,10 +2855,14 @@
     const cfg = state?.config || {};
     testPushBtn.disabled = blocked || !state || policyConfigDirty;
     testPushBtn.textContent = policyPending === 'policy.testMainPush' ? '发送中…' : '发测试 3 行卡';
+    const liveMainBot = findPolicyBot(policySessions?.bots, cfg.mainBotId, cfg.mainBotName, cfg.mainChatId);
+    const liveAuxBot = findPolicyBot(policySessions?.bots, cfg.auxBotId, cfg.auxBotName, cfg.auxChatId);
+    const mainLabel = liveMainBot?.name || cfg.mainBotName || cfg.mainBotId || '';
+    const auxLabel = liveAuxBot?.name || cfg.auxBotName || cfg.auxBotId || '';
     if (policyConfigDirty) {
       testPushBtn.title = '有未保存的会话修改，请先保存配置后再发测试';
-    } else if (cfg.mainBotName) {
-      testPushBtn.title = `将发送至 ${cfg.mainBotName}${cfg.mainChatId ? `（${cfg.mainChatId}）` : '（默认 Home 会话）'}`;
+    } else if (mainLabel) {
+      testPushBtn.title = `将发送至 ${mainLabel}${cfg.mainChatId ? `（${cfg.mainChatId}）` : '（默认 Home 会话）'}`;
     } else {
       testPushBtn.title = '尚未绑定主会话 Bot';
     }
@@ -2828,9 +2872,9 @@
       wakeAuxBtn.textContent = policyPending === 'policy.wakeAuxNow' ? '唤醒中…' : '派辅会话研判';
       if (policyConfigDirty) {
         wakeAuxBtn.title = '有未保存的会话修改，请先保存配置后再派辅会话';
-      } else if (cfg.auxBotName && cfg.auxChatId) {
-        wakeAuxBtn.title = `将派发至 ${cfg.auxBotName}（${cfg.auxChatId === 'new' ? '每次新建独立会话' : cfg.auxChatId}）`;
-      } else if (cfg.auxBotName) {
+      } else if (auxLabel && cfg.auxChatId) {
+        wakeAuxBtn.title = `将派发至 ${auxLabel}（${cfg.auxChatId === 'new' ? '每次新建独立会话' : cfg.auxChatId}）`;
+      } else if (auxLabel) {
         wakeAuxBtn.title = '辅会话目标会话未绑定（已选停发）';
       } else {
         wakeAuxBtn.title = '尚未绑定辅会话 Bot';
@@ -2943,7 +2987,7 @@
     }
     const submitBtn = $('policy-rec-submit');
     submitBtn.disabled = blocked;
-    const auxBound = Boolean(String(state?.config?.auxBotName || '').trim() && String(state?.config?.auxChatId || '').trim());
+    const auxBound = Boolean((String(state?.config?.auxBotId || '').trim() || String(state?.config?.auxBotName || '').trim()) && String(state?.config?.auxChatId || '').trim());
     submitBtn.textContent = policyPending === 'policy.setRecommendation'
       ? '提交中…'
       : '保存并交辅会话整理';
@@ -2954,8 +2998,10 @@
       const cReason = $('policy-rec-confirm-reason');
       cReason.hidden = !policyRecDraft.reason;
       cReason.textContent = policyRecDraft.reason ? `覆盖原因：${policyRecDraft.reason}` : '';
-      const mainBot = String(state?.config?.mainBotName || '').trim();
-      const auxBot = String(state?.config?.auxBotName || '').trim();
+      const liveMain = findPolicyBot(policySessions?.bots, state?.config?.mainBotId, state?.config?.mainBotName, state?.config?.mainChatId);
+      const liveAux = findPolicyBot(policySessions?.bots, state?.config?.auxBotId, state?.config?.auxBotName, state?.config?.auxChatId);
+      const mainBot = liveMain?.name || String(state?.config?.mainBotName || state?.config?.mainBotId || '').trim();
+      const auxBot = liveAux?.name || String(state?.config?.auxBotName || state?.config?.auxBotId || '').trim();
       $('policy-rec-confirm-target').textContent = auxBound
         ? `保存并交辅会话整理（${auxBot}），未绑辅会话时直推主会话。`
         : (mainBot
@@ -3310,7 +3356,7 @@
     }
     const auxFunnelHint = $('policy-aux-funnel-hint');
     if (auxFunnelHint) {
-      auxFunnelHint.hidden = !(cfg.auxAutoWake && String(cfg.auxBotName || '').trim() && String(cfg.auxChatId || '').trim());
+      auxFunnelHint.hidden = !(cfg.auxAutoWake && (String(cfg.auxBotId || '').trim() || String(cfg.auxBotName || '').trim()) && String(cfg.auxChatId || '').trim());
     }
     $('policy-cfg-dirty-hint').hidden = !policyConfigDirty;
 
@@ -3322,10 +3368,10 @@
       if (document.activeElement !== $('policy-cfg-poll-min')) $('policy-cfg-poll-min').value = String(cfg.intelPollMinutes ?? 15);
       if (document.activeElement !== $('policy-cfg-cooldown-min')) $('policy-cfg-cooldown-min').value = String(cfg.pushCooldownMinutes ?? 45);
       if (document.activeElement !== $('policy-cfg-max-pushes')) $('policy-cfg-max-pushes').value = String(cfg.maxDailyPushes ?? 3);
-      populatePolicyBotSelect($('policy-main-bot'), cfg.mainBotName || '');
-      populatePolicyChatSelect($('policy-main-chat'), $('policy-main-bot').value, cfg.mainChatId ?? '', false);
-      populatePolicyBotSelect($('policy-aux-bot'), cfg.auxBotName || '');
-      populatePolicyChatSelect($('policy-aux-chat'), $('policy-aux-bot').value, cfg.auxChatId ?? '', true);
+      populatePolicyBotSelect($('policy-main-bot'), cfg.mainBotId || '', cfg.mainBotName || '', cfg.mainChatId ?? '');
+      populatePolicyChatSelect($('policy-main-chat'), $('policy-main-bot').value, cfg.mainChatId ?? '', false, cfg.mainBotId ? '' : (cfg.mainBotName || ''));
+      populatePolicyBotSelect($('policy-aux-bot'), cfg.auxBotId || '', cfg.auxBotName || '', cfg.auxChatId ?? '');
+      populatePolicyChatSelect($('policy-aux-chat'), $('policy-aux-bot').value, cfg.auxChatId ?? '', true, cfg.auxBotId ? '' : (cfg.auxBotName || ''));
     }
 
     // Logs
@@ -3423,7 +3469,7 @@
           showPolicyMessage('已保存并交辅会话整理。');
         } else if (res?.pushedToMain === true) {
           showPolicyMessage('已覆盖推荐并发并通知主会话。');
-        } else if (!policyState?.config?.mainBotName) {
+        } else if (!policyState?.config?.mainBotId && !policyState?.config?.mainBotName) {
           showPolicyMessage('已覆盖推荐并发并写入变更记录（未绑定主会话，仅落盘不发通知）。');
         } else {
           showPolicyMessage(res?.message || successMsg || '已覆盖推荐并发并写入变更记录。');
@@ -5223,6 +5269,8 @@
     $('policy-cfg-poll-min').value = String(intelPollMinutes);
     $('policy-cfg-cooldown-min').value = String(pushCooldownMinutes);
     $('policy-cfg-max-pushes').value = String(maxDailyPushes);
+    const mainOpt = $('policy-main-bot').selectedOptions?.[0];
+    const auxOpt = $('policy-aux-bot').selectedOptions?.[0];
     void policyAction('policy.setConfig', {
       enabled: $('policy-cfg-enabled').checked,
       intelPollMinutes,
@@ -5231,9 +5279,11 @@
       auxDailySweepCount,
       pushCooldownMinutes,
       maxDailyPushes,
-      mainBotName: $('policy-main-bot').value.trim(),
+      mainBotId: mainOpt ? (mainOpt.dataset.botId || '').trim() : '',
+      mainBotName: mainOpt ? (mainOpt.dataset.botName || '').trim() : '',
       mainChatId: $('policy-main-chat').value.trim(),
-      auxBotName: $('policy-aux-bot').value.trim(),
+      auxBotId: auxOpt ? (auxOpt.dataset.botId || '').trim() : '',
+      auxBotName: auxOpt ? (auxOpt.dataset.botName || '').trim() : '',
       auxChatId: $('policy-aux-chat').value.trim(),
     }, '监控与提醒配置已保存。', { pendingTag: 'policy.setConfig:routing', clearFlag: 'routing' });
   });

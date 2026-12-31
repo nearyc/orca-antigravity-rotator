@@ -23,9 +23,11 @@ export const DISPATCH_STORAGE_KEY = 'rotator-policy-dispatch-state';
 
 export const DEFAULT_DISPATCH_CONFIG = Object.freeze({
   pushEnabled: false,
+  mainBotId: '',
   mainBotName: '',
   mainChatId: '',
   auxAutoWake: false,
+  auxBotId: '',
   auxBotName: '',
   auxChatId: 'new',
   auxDailySweepCount: 1,
@@ -33,6 +35,28 @@ export const DEFAULT_DISPATCH_CONFIG = Object.freeze({
   pushCooldownMinutes: 45,
   maxDailyPushes: 3,
 });
+
+export function resolveBoundBot({ botId = '', botName = '', chatId = '' } = {}, bots = []) {
+  if (!Array.isArray(bots) || bots.length === 0) return null;
+  const id = cleanText(botId);
+  if (id) {
+    return bots.find((b) => cleanText(b?.id) === id) || null;
+  }
+  const name = cleanText(botName);
+  if (name) {
+    const byName = bots.filter((b) => cleanText(b?.name) === name);
+    if (byName.length === 1) return byName[0];
+    if (byName.length > 1) return null;
+  }
+  const chat = cleanText(chatId);
+  if (chat && chat !== 'new') {
+    const byChat = bots.filter(
+      (b) => Array.isArray(b?.chats) && b.chats.some((c) => cleanText(c?.id) === chat),
+    );
+    if (byChat.length === 1) return byChat[0];
+  }
+  return null;
+}
 
 function localDateKey(ms) {
   const d = new Date(ms);
@@ -521,13 +545,29 @@ export function createSessionDispatcher({
   async function probeMainSessionModel(cfgOverride = undefined, { force = false } = {}) {
     if (disposed) return null;
     const cfg = { ...DEFAULT_DISPATCH_CONFIG, ...(cfgOverride ?? getConfig() ?? {}) };
+    const mainBotId = cleanText(cfg.mainBotId);
     const mainBotName = cleanText(cfg.mainBotName);
     const mainChatId = cleanText(cfg.mainChatId);
-    if (!mainBotName && (!mainChatId || mainChatId === 'new')) return null;
+    if (!mainBotId && !mainBotName && (!mainChatId || mainChatId === 'new')) return null;
 
     const at = now();
-    const cacheKey = `${mainBotName}::${mainChatId}`;
+    const cacheKey = mainBotId ? `id:${mainBotId}::${mainChatId}` : `name:${mainBotName}::${mainChatId}`;
+    const cachedMatchedBot = cachedList?.ok && Array.isArray(cachedList.bots)
+      ? resolveBoundBot({ botId: mainBotId, botName: mainBotName, chatId: mainChatId }, cachedList.bots)
+      : null;
+
     if (!force && mainModelCache && mainModelCache.key === cacheKey && (at - mainModelCache.at) < mainModelCacheTtlMs) {
+      if (mainModelCache.value) {
+        const liveId = cleanText(cachedMatchedBot?.id) || mainBotId || mainModelCache.value.botId || null;
+        const liveName = cleanText(cachedMatchedBot?.name) || mainBotName || mainModelCache.value.botName || null;
+        if (liveName !== mainModelCache.value.botName || liveId !== (mainModelCache.value.botId || null)) {
+          mainModelCache.value = {
+            ...mainModelCache.value,
+            ...(liveId ? { botId: liveId } : {}),
+            botName: liveName,
+          };
+        }
+      }
       return mainModelCache.value;
     }
 
@@ -540,10 +580,12 @@ export function createSessionDispatcher({
         const agent = cleanText(place?.agent || '');
         const paneKey = cleanText(place?.paneKey || '');
         if (agent) {
+          const liveBotId = cleanText(cachedMatchedBot?.id) || mainBotId || null;
+          const liveBotName = cleanText(cachedMatchedBot?.name) || mainBotName || null;
           let subModel = null;
           if (agent.toLowerCase() === 'antigravity' && typeof resolveAgySubModel === 'function') {
             try {
-              subModel = await Promise.resolve(resolveAgySubModel({ paneKey, chatId: mainChatId, botName: mainBotName }));
+              subModel = await Promise.resolve(resolveAgySubModel({ paneKey, chatId: mainChatId, botName: liveBotName || '' }));
             } catch {
               subModel = null;
             }
@@ -551,7 +593,8 @@ export function createSessionDispatcher({
           const mapped = mapAgentToModelInfo(agent, subModel);
           if (mapped) {
             resolved = {
-              botName: mainBotName || null,
+              ...(liveBotId ? { botId: liveBotId } : {}),
+              botName: liveBotName,
               chatId: mainChatId || null,
               agent: agent.toLowerCase(),
               modelFamily: mapped.modelFamily,
@@ -568,19 +611,22 @@ export function createSessionDispatcher({
       }
     }
 
-    if (!resolved && mainBotName && !disposed) {
+    if (!resolved && (mainBotId || mainBotName || (mainChatId && mainChatId !== 'new')) && !disposed) {
       try {
         const listRes = await listOrcaBotsAndChats({ force });
         if (disposed) return null;
-        const bot = Array.isArray(listRes?.bots)
-          ? listRes.bots.find((b) => cleanText(b?.name) === mainBotName)
-          : null;
+        const bot = resolveBoundBot(
+          { botId: mainBotId, botName: mainBotName, chatId: mainChatId },
+          listRes?.bots,
+        );
         const agent = cleanText(bot?.agent || '');
         if (agent) {
+          const liveBotId = cleanText(bot?.id) || mainBotId || null;
+          const liveBotName = cleanText(bot?.name) || mainBotName || null;
           let subModel = null;
           if (agent.toLowerCase() === 'antigravity' && typeof resolveAgySubModel === 'function') {
             try {
-              subModel = await Promise.resolve(resolveAgySubModel({ paneKey: '', chatId: mainChatId, botName: mainBotName }));
+              subModel = await Promise.resolve(resolveAgySubModel({ paneKey: '', chatId: mainChatId, botName: liveBotName || '' }));
             } catch {
               subModel = null;
             }
@@ -588,7 +634,8 @@ export function createSessionDispatcher({
           const mapped = mapAgentToModelInfo(agent, subModel);
           if (mapped) {
             resolved = {
-              botName: mainBotName,
+              ...(liveBotId ? { botId: liveBotId } : {}),
+              botName: liveBotName,
               chatId: mainChatId || null,
               agent: agent.toLowerCase(),
               modelFamily: mapped.modelFamily,
@@ -608,6 +655,40 @@ export function createSessionDispatcher({
     if (disposed) return null;
     mainModelCache = { key: cacheKey, at, value: resolved };
     return resolved;
+  }
+
+  function getCachedBots() {
+    return cachedList?.ok && Array.isArray(cachedList.bots) ? cachedList.bots : [];
+  }
+
+  async function sendToTarget({ botId, botName, chatId, subject, body }) {
+    const id = cleanText(botId);
+    const name = cleanText(botName);
+    const chat = cleanText(chatId);
+    if (id) {
+      return sendWithStdin({ to: `bot:${id}`, chatId: chat, subject, body });
+    }
+    const cachedBots = getCachedBots();
+    if (cachedBots.length > 0) {
+      const matched = resolveBoundBot({ botId: '', botName: name, chatId: chat }, cachedBots);
+      if (matched && cleanText(matched.id)) {
+        return sendWithStdin({ to: `bot:${cleanText(matched.id)}`, chatId: chat, subject, body });
+      }
+    }
+    const firstRes = await sendWithStdin({ to: `bot:${name}`, chatId: chat, subject, body });
+    if (firstRes.sent || firstRes.skipped === 'disposed' || disposed) return firstRes;
+    // Legacy config without botId failed (e.g. bot renamed before listOrcaSessions refreshed): retry once via fresh bot lookup.
+    if (name || (chat && chat !== 'new')) {
+      const listRes = await listOrcaBotsAndChats({ force: true });
+      if (disposed) return { sent: false, skipped: 'disposed' };
+      const matched = listRes?.ok
+        ? resolveBoundBot({ botId: '', botName: name, chatId: chat }, listRes.bots)
+        : null;
+      if (matched && cleanText(matched.id)) {
+        return sendWithStdin({ to: `bot:${cleanText(matched.id)}`, chatId: chat, subject, body });
+      }
+    }
+    return firstRes;
   }
 
   async function sendWithStdin({ to, chatId, subject, body }) {
@@ -640,12 +721,13 @@ export function createSessionDispatcher({
 
   async function sendToMain({ subject, body }) {
     const cfg = { ...DEFAULT_DISPATCH_CONFIG, ...(getConfig() || {}) };
+    const mainBotId = cleanText(cfg.mainBotId);
     const mainBotName = cleanText(cfg.mainBotName);
     const mainChatId = cleanText(cfg.mainChatId);
-    if (!mainBotName) {
+    if (!mainBotId && !mainBotName) {
       return { sent: false, skipped: 'no_main_bot', error: '未绑定主会话 Bot，请先在设置中绑定' };
     }
-    return sendWithStdin({ to: `bot:${mainBotName}`, chatId: mainChatId, subject, body });
+    return sendToTarget({ botId: mainBotId, botName: mainBotName, chatId: mainChatId, subject, body });
   }
 
   async function pushAlertToMainSession({ eventKey = 'status_alert', severity = 'info', headline, factsLine, manual = false } = {}) {
@@ -654,8 +736,7 @@ export function createSessionDispatcher({
     const at = now();
     ensureToday(at);
     const cfg = { ...DEFAULT_DISPATCH_CONFIG, ...(getConfig() || {}) };
-    const mainBotName = cleanText(cfg.mainBotName);
-    if (!mainBotName) return { sent: false, skipped: 'no_main_bot' };
+    if (!cleanText(cfg.mainBotId) && !cleanText(cfg.mainBotName)) return { sent: false, skipped: 'no_main_bot' };
 
     const normalizedKey = cleanText(eventKey || '') || 'status_alert';
     const isCritical = severity === 'critical';
@@ -744,9 +825,10 @@ export function createSessionDispatcher({
     const at = now();
     ensureToday(at);
     const cfg = { ...DEFAULT_DISPATCH_CONFIG, ...(getConfig() || {}) };
+    const auxBotId = cleanText(cfg.auxBotId);
     const auxBotName = cleanText(cfg.auxBotName);
     const auxChatId = cleanText(cfg.auxChatId);
-    if (!auxBotName) return { sent: false, skipped: 'no_aux_bot' };
+    if (!auxBotId && !auxBotName) return { sent: false, skipped: 'no_aux_bot' };
     if (!auxChatId) return { sent: false, skipped: 'no_aux_chat' };
     const notifyEndpoint = Number.isFinite(controlPort) && controlPort > 0
       ? `POST http://127.0.0.1:${controlPort}/notify-main`
@@ -760,7 +842,7 @@ export function createSessionDispatcher({
       `请结合当前双池水位（rotator_monitor）做二次整理：若需主会话立刻调整调度，请调用 MCP rotator_notify_main（或 ${notifyEndpoint}）递交 3 行卡；若仅小幅微调无需打断主会话，原地整理留档即可。`,
     ].join('\n');
     // Owner-triggered manual override ALWAYS bypasses the 60m auto event backoff and auto daily cap.
-    const res = await sendWithStdin({ to: `bot:${auxBotName}`, chatId: auxChatId, subject, body });
+    const res = await sendToTarget({ botId: auxBotId, botName: auxBotName, chatId: auxChatId, subject, body });
     if (disposed) return { sent: false, skipped: 'disposed' };
     if (!res.sent) {
       if (res.skipped === 'disposed') return res;
@@ -807,8 +889,7 @@ export function createSessionDispatcher({
     ensureToday(at);
     const cfg = { ...DEFAULT_DISPATCH_CONFIG, ...(getConfig() || {}) };
     if (!cfg.pushEnabled) return { sent: false, skipped: 'push_disabled' };
-    const mainBotName = cleanText(cfg.mainBotName);
-    if (!mainBotName) return { sent: false, skipped: 'no_main_bot' };
+    if (!cleanText(cfg.mainBotId) && !cleanText(cfg.mainBotName)) return { sent: false, skipped: 'no_main_bot' };
 
     const safeKind = cleanRedactedText(String(alertKind || '').trim(), 40).replace(/[^a-zA-Z0-9:_-]+/g, '_');
     const normalizedKey = safeKind ? `aux_notify:${safeKind}` : 'aux_notify';
@@ -863,12 +944,13 @@ export function createSessionDispatcher({
     const at = now();
     ensureToday(at);
     const cfg = { ...DEFAULT_DISPATCH_CONFIG, ...(getConfig() || {}) };
+    const auxBotId = cleanText(cfg.auxBotId);
     const auxBotName = cleanText(cfg.auxBotName);
     // Distinguish '' (unbound -> refuse) from 'new' (explicit new session) and specific chatId.
     const auxChatId = cleanText(cfg.auxChatId);
     const dailyCap = Math.max(1, Math.min(20, Math.floor(Number(cfg.maxDailyAutoAuxWakes ?? maxDailyAutoAuxWakes) || DEFAULT_MAX_DAILY_AUTO_AUX_WAKES)));
 
-    if (!auxBotName) return { sent: false, skipped: 'no_aux_bot' };
+    if (!auxBotId && !auxBotName) return { sent: false, skipped: 'no_aux_bot' };
     if (!auxChatId) return { sent: false, skipped: 'no_aux_chat' };
     if (!manual && !cfg.auxAutoWake) return { sent: false, skipped: 'aux_auto_wake_disabled' };
     if (!manual && state.todayAutoAuxWakeCount >= dailyCap) return { sent: false, skipped: 'aux_daily_cap' };
@@ -901,7 +983,7 @@ export function createSessionDispatcher({
       if (disposed) return { sent: false, skipped: 'disposed' };
       const body = formatAuxWakeBody({ events: includedEvents, alerts: eligibleAlerts, baselineEvents, reason, controlPort, clearGeneration, mainSession, nowMs: at });
       const subject = `[号池情报研判] ${singleLine(reason || '例行核验', 40)}`;
-      const sendRes = await sendWithStdin({ to: `bot:${auxBotName}`, chatId: auxChatId, subject, body });
+      const sendRes = await sendToTarget({ botId: auxBotId, botName: auxBotName, chatId: auxChatId, subject, body });
       if (disposed) return { sent: false, skipped: 'disposed' };
       if (!sendRes.sent) {
         if (sendRes.skipped === 'disposed') return sendRes;
@@ -937,7 +1019,7 @@ export function createSessionDispatcher({
     ensureToday(at);
     const cfg = { ...DEFAULT_DISPATCH_CONFIG, ...(getConfig() || {}) };
     const sweepCount = Math.max(0, Math.min(2, Math.floor(Number(cfg.auxDailySweepCount) || 0)));
-    if (!cfg.auxAutoWake || !cleanText(cfg.auxBotName) || !cleanText(cfg.auxChatId) || sweepCount === 0) {
+    if (!cfg.auxAutoWake || (!cleanText(cfg.auxBotId) && !cleanText(cfg.auxBotName)) || !cleanText(cfg.auxChatId) || sweepCount === 0) {
       return { sent: false, skipped: 'sweep_disabled' };
     }
     const hour = new Date(at).getHours();
@@ -996,6 +1078,7 @@ export function createSessionDispatcher({
   return {
     ready,
     dispose,
+    getCachedBots,
     listOrcaBotsAndChats,
     probeMainSessionModel,
     pushAlertToMainSession,
