@@ -540,6 +540,8 @@ function buildHighlights(codex, agy) {
     lines.push(
       `Codex 5h 均余 ${codex.avgFiveHour ?? '—'}%（周剩余约 ${formatYi(codex.capacity.remainingWeeklyTokens)} 亿 Astra）`,
     );
+  } else if (codex.eligibleCount === 0 || !Number.isFinite(codex.snapshotAt)) {
+    lines.push('Codex 账号列表加载中（或未配置）');
   } else {
     lines.push('Codex 当前无可用账号');
   }
@@ -551,6 +553,8 @@ function buildHighlights(codex, agy) {
     lines.push(
       `AGY 5h 均余 ${agy.avgFiveHour ?? '—'}%（周剩余约 ${formatYi(agy.capacity.remainingWeeklyNeonTokens)} 亿 Neon / ${formatYi(agy.capacity.remainingWeeklyHeliumTokens)} 亿 Helium）`,
     );
+  } else if (agy.eligibleCount === 0 || !Number.isFinite(agy.snapshotAt)) {
+    lines.push('AGY 账号列表加载中（或未配置）');
   } else {
     lines.push('AGY 当前无可用账号');
   }
@@ -579,7 +583,17 @@ function buildHighlights(codex, agy) {
   return lines;
 }
 
+function isPoolLoaded(pool) {
+  return Boolean(
+    pool &&
+    pool.stale !== true &&
+    Number.isFinite(pool.snapshotAt) &&
+    Number(pool.eligibleCount) > 0,
+  );
+}
+
 function isPoolExhausted(pool) {
+  if (!isPoolLoaded(pool)) return false;
   if (pool.usableCount === 0) return true;
   if (pool.hasHealthyUsableAccount === true) return false;
   const eff = pool.avgEffectiveRaw ?? pool.avgEffectiveRemaining;
@@ -591,6 +605,7 @@ function isPoolExhausted(pool) {
 }
 
 function isPoolLow(pool) {
+  if (!isPoolLoaded(pool)) return false;
   if (isPoolExhausted(pool)) return true;
   const eff = pool.avgEffectiveRaw ?? pool.avgEffectiveRemaining ?? pool.avgFiveHourRaw ?? pool.avgFiveHour;
   const wk = pool.avgWeeklyRaw ?? pool.avgWeekly;
@@ -601,18 +616,20 @@ function isPoolLow(pool) {
 }
 
 function resolveHealth(codex, agy, nowMs = null) {
+  const codexLoaded = isPoolLoaded(codex);
   const codexQ1Fallback = hasHealthyQ1Fallback(codex.q1);
   const codexLow = isPoolLow(codex);
   const codexExhausted = isPoolExhausted(codex);
   const codexEffectiveLow = codexLow && !codexQ1Fallback;
   const codexEffectiveExhausted = codexExhausted && !codexQ1Fallback;
-  const codexEffectiveZero = codex.usableCount === 0 && !codexQ1Fallback;
+  const codexEffectiveZero = codexLoaded && codex.usableCount === 0 && !codexQ1Fallback;
 
+  const agyLoaded = isPoolLoaded(agy);
   const agyLow = isPoolLow(agy);
   const agyExhausted = isPoolExhausted(agy);
-  const agyZero = agy.usableCount === 0;
+  const agyZero = agyLoaded && agy.usableCount === 0;
 
-  if (codexEffectiveZero || (codexEffectiveExhausted && agyExhausted) || (codex.usableCount === 0 && agyZero)) {
+  if (codexEffectiveZero || (codexEffectiveExhausted && agyExhausted) || (codexLoaded && codex.usableCount === 0 && agyZero)) {
     return 'critical';
   }
   if (codexEffectiveLow || agyLow) {
@@ -692,6 +709,7 @@ export function evaluatePoolMonitor({
 }
 
 function nextExhaustedHysteresis(wasExhausted, pool) {
+  if (!isPoolLoaded(pool)) return Boolean(wasExhausted);
   const enteredExhausted = isPoolExhausted(pool);
   const recoveryMetric = pool.avgEffectiveRaw ?? pool.avgEffectiveRemaining
     ?? pool.avgFiveHourRaw ?? pool.avgFiveHour
@@ -749,13 +767,17 @@ function isAuxAutoGateEnabled(cfg) {
 
 function isMainPushEligibleResetSignal(ri, auxGateEnabled, nowMs = null) {
   if (!isActiveResetSignal(ri, nowMs)) return false;
+  if (auxGateEnabled) return false; // When aux session is enabled, ALL automatic alerts/intel route to aux first.
   if (ri.localJumpConfirmed === true) return true;
   const isL3Sprint = ri.level === 'L3' && (ri.signal === 'sprint' || ri.mode === 'sprint');
   if (!isL3Sprint) return false; // Never push L2 (rule or aux) directly to main session.
-  if (auxGateEnabled) {
-    return ri.judgedBy === 'aux';
-  }
   return ri.judgedBy === 'aux' || (Number.isFinite(ri.targetResetAt) && (!Number.isFinite(nowMs) || ri.targetResetAt > nowMs));
+}
+
+function isAuxEscalationAlertResetSignal(ri, nowMs = null) {
+  // Only local_jump needs an explicit alert entry for aux wake; external L2/rule-L3 come via getUnreviewedAuxEvents.
+  if (!isActiveResetSignal(ri, nowMs)) return false;
+  return ri.localJumpConfirmed === true;
 }
 
 function resolveLiveAlertForDispatch(alert, liveView, prevObserved, delivered) {
@@ -771,13 +793,13 @@ function resolveLiveAlertForDispatch(alert, liveView, prevObserved, delivered) {
   const q1Summary = codex?.q1?.summary || '未检/样本不足';
   switch (alert.eventKey) {
     case 'codex_exhausted':
-      return { valid: !d.codexExhausted && codexExhausted, headline: buildPoolHeadline('Codex', codex, 'exhausted', q1Summary) };
+      return { valid: isPoolLoaded(codex) && !d.codexExhausted && codexExhausted, headline: buildPoolHeadline('Codex', codex, 'exhausted', q1Summary) };
     case 'codex_recovered':
-      return { valid: Boolean(d.codexExhausted) && !codexExhausted, headline: buildPoolHeadline('Codex', codex, 'recovered', q1Summary) };
+      return { valid: isPoolLoaded(codex) && Boolean(d.codexExhausted) && !codexExhausted, headline: buildPoolHeadline('Codex', codex, 'recovered', q1Summary) };
     case 'agy_exhausted':
-      return { valid: !d.agyExhausted && agyExhausted, headline: buildPoolHeadline('AGY', agy, 'exhausted', q1Summary) };
+      return { valid: isPoolLoaded(agy) && !d.agyExhausted && agyExhausted, headline: buildPoolHeadline('AGY', agy, 'exhausted', q1Summary) };
     case 'agy_recovered':
-      return { valid: Boolean(d.agyExhausted) && !agyExhausted, headline: buildPoolHeadline('AGY', agy, 'recovered', q1Summary) };
+      return { valid: isPoolLoaded(agy) && Boolean(d.agyExhausted) && !agyExhausted, headline: buildPoolHeadline('AGY', agy, 'recovered', q1Summary) };
     case 'q1_blocked':
       return { valid: !d.q1Blocked && q1Blocked && codexLow, headline: `公司 q1 降智已熔断 · Codex 5h ${codex?.avgFiveHour ?? '—'}%` };
     case 'q1_recovered':
@@ -787,26 +809,32 @@ function resolveLiveAlertForDispatch(alert, liveView, prevObserved, delivered) {
   }
 }
 
-function buildPendingAlerts(observed, delivered, evalResult, { auxGateEnabled = false, nowMs = null } = {}) {
+function buildPendingAlerts(observed, delivered, evalResult, { auxGateEnabled = false, forAuxReview = false, nowMs = null } = {}) {
   const codex = evalResult.platforms.codex;
   const agy = evalResult.platforms.antigravity;
+  const codexLoaded = isPoolLoaded(codex);
+  const agyLoaded = isPoolLoaded(agy);
   const codexLow = isPoolLow(codex);
   const q1Summary = codex.q1?.summary || '未检/样本不足';
   const codexEventId = evalResult._intelEventIds?.codex ?? null;
   const agyEventId = evalResult._intelEventIds?.antigravity ?? null;
-  const codexHasSignal = isMainPushEligibleResetSignal(codex.resetIntel, auxGateEnabled, nowMs);
-  const agyHasSignal = isMainPushEligibleResetSignal(agy.resetIntel, auxGateEnabled, nowMs);
+  const codexHasSignal = forAuxReview
+    ? isAuxEscalationAlertResetSignal(codex.resetIntel, nowMs)
+    : isMainPushEligibleResetSignal(codex.resetIntel, auxGateEnabled, nowMs);
+  const agyHasSignal = forAuxReview
+    ? isAuxEscalationAlertResetSignal(agy.resetIntel, nowMs)
+    : isMainPushEligibleResetSignal(agy.resetIntel, auxGateEnabled, nowMs);
   const deliveredMap = delivered.deliveredIntelMap || {};
 
   const alerts = [];
-  if (observed.codexExhausted && !delivered.codexExhausted) {
+  if (codexLoaded && observed.codexExhausted && !delivered.codexExhausted) {
     alerts.push({
       eventKey: 'codex_exhausted',
       severity: 'critical',
       headline: buildPoolHeadline('Codex', codex, 'exhausted', q1Summary),
       commitDelivered: (d) => { d.codexExhausted = true; },
     });
-  } else if (!observed.codexExhausted && delivered.codexExhausted) {
+  } else if (codexLoaded && !observed.codexExhausted && delivered.codexExhausted) {
     alerts.push({
       eventKey: 'codex_recovered',
       severity: 'info',
@@ -815,14 +843,14 @@ function buildPendingAlerts(observed, delivered, evalResult, { auxGateEnabled = 
     });
   }
 
-  if (observed.agyExhausted && !delivered.agyExhausted) {
+  if (agyLoaded && observed.agyExhausted && !delivered.agyExhausted) {
     alerts.push({
       eventKey: 'agy_exhausted',
       severity: 'critical',
       headline: buildPoolHeadline('AGY', agy, 'exhausted', q1Summary),
       commitDelivered: (d) => { d.agyExhausted = true; },
     });
-  } else if (!observed.agyExhausted && delivered.agyExhausted) {
+  } else if (agyLoaded && !observed.agyExhausted && delivered.agyExhausted) {
     alerts.push({
       eventKey: 'agy_recovered',
       severity: 'info',
@@ -1338,8 +1366,12 @@ export function createPoolMonitor({
     if (!deliveredFlags) {
       // First dispatch-capable baseline: capture state without boot spam.
       const deliveredIntelMap = {};
-      const codexHasSignal = isMainPushEligibleResetSignal(codexPool.resetIntel, auxGateEnabled, evalAt);
-      const agyHasSignal = isMainPushEligibleResetSignal(agyPool.resetIntel, auxGateEnabled, evalAt);
+      const codexHasSignal = auxGateEnabled
+        ? isAuxEscalationAlertResetSignal(codexPool.resetIntel, evalAt)
+        : isMainPushEligibleResetSignal(codexPool.resetIntel, false, evalAt);
+      const agyHasSignal = auxGateEnabled
+        ? isAuxEscalationAlertResetSignal(agyPool.resetIntel, evalAt)
+        : isMainPushEligibleResetSignal(agyPool.resetIntel, false, evalAt);
       if (codexHasSignal && nextEval._intelEventIds?.codex) deliveredIntelMap[nextEval._intelEventIds.codex] = evalAt;
       if (agyHasSignal && nextEval._intelEventIds?.antigravity) deliveredIntelMap[nextEval._intelEventIds.antigravity] = evalAt;
       deliveredFlags = {
@@ -1362,9 +1394,75 @@ export function createPoolMonitor({
       }
 
       deliveredFlags.deliveredIntelMap = pruneDeliveredIntelMap(deliveredFlags.deliveredIntelMap, evalAt);
-      const pendingAlerts = buildPendingAlerts(observedFlags, deliveredFlags, nextEval, { auxGateEnabled, nowMs: evalAt });
 
-      if (dispatcher && config.enabled && pendingAlerts.length > 0) {
+      if (dispatcher && config.enabled && auxGateEnabled) {
+        // Unified aux funnel: NEVER auto-push main session; route all valid alerts + unreviewed intel to aux session.
+        const auxAt = now();
+        const pendingAuxAlerts = buildPendingAlerts(observedFlags, deliveredFlags, nextEval, { forAuxReview: true, nowMs: auxAt });
+        const pendingAuxIntel = intel ? intel.getUnreviewedAuxEvents(auxAt, { includeAllFresh: true }) : [];
+        const baselineEvents = intel && typeof intel.getRecentBaselineEvents === 'function'
+          ? intel.getRecentBaselineEvents(3)
+          : [];
+        const currentClearGen = intel?.snapshot?.().clearGeneration ?? null;
+        const baseEval = myEvalSeq < lastCommittedEvalSeq ? lastEval : nextEval;
+        const liveView = projectLiveEvalView(baseEval, auxAt, intel);
+        const liveFactsLine = buildFactsLine(liveView.platforms.codex, liveView.platforms.antigravity);
+
+        const validAlerts = [];
+        for (const alert of pendingAuxAlerts) {
+          if (alert.intelPlatform && intel && typeof intel.getEffectiveIntelForPlatform === 'function') {
+            const liveRaw = intel.getEffectiveIntelForPlatform(alert.intelPlatform, auxAt);
+            const liveCompact = compactIntelEntry(liveRaw);
+            const alreadyDelivered = Boolean(deliveredFlags?.deliveredIntelMap?.[alert.expectedEventId]);
+            if (
+              !alreadyDelivered &&
+              liveRaw &&
+              liveCompact &&
+              isAuxEscalationAlertResetSignal(liveCompact, auxAt) &&
+              liveRaw.eventId === alert.expectedEventId
+            ) {
+              validAlerts.push({ alert, headline: alert.headline, factsLine: liveFactsLine });
+            }
+          } else {
+            const resolved = resolveLiveAlertForDispatch(alert, liveView, observedFlags, deliveredFlags);
+            if (resolved.valid) {
+              validAlerts.push({ alert, headline: resolved.headline, factsLine: liveFactsLine });
+            }
+          }
+        }
+
+        if (validAlerts.length > 0 || pendingAuxIntel.length > 0) {
+          const reasonParts = [];
+          if (validAlerts.length > 0) reasonParts.push(`${validAlerts.length} 项波动/实锤`);
+          if (pendingAuxIntel.length > 0) reasonParts.push(`${pendingAuxIntel.length} 条待核线索`);
+          const wakeRes = await dispatcher.wakeAuxSession({
+            events: pendingAuxIntel,
+            alerts: validAlerts.map((x) => ({
+              eventKey: x.alert.eventKey,
+              severity: x.alert.severity,
+              headline: x.headline,
+              factsLine: x.factsLine,
+            })),
+            baselineEvents,
+            reason: `二次判定：${reasonParts.join(' + ')}`,
+            controlPort: getControlPort(),
+            clearGeneration: currentClearGen,
+            manual: false,
+          });
+          if (!disposed && wakeRes?.sent) {
+            if (wakeRes.eventIds?.length && intel) {
+              await intel.markAuxDispatched(wakeRes.eventIds, auxAt);
+            }
+            for (const x of validAlerts) {
+              x.alert.commitDelivered(deliveredFlags, auxAt);
+              stateDirty = true;
+            }
+            appendLog('aux', `已统一交辅会话二次判定（${reasonParts.join(' + ')}）`);
+          }
+        }
+      } else if (dispatcher && config.enabled) {
+        // Fallback direct push when aux session is disabled or unbound (strictly NO L2 and NO healthy-pool q1_blocked).
+        const pendingAlerts = buildPendingAlerts(observedFlags, deliveredFlags, nextEval, { auxGateEnabled: false, nowMs: evalAt });
         for (const alert of pendingAlerts) {
           if (disposed) break;
           const sendAt = now();
@@ -1424,30 +1522,12 @@ export function createPoolMonitor({
       }
     }
 
-    if (!disposed && dispatcher && intel && config.enabled) {
-      const auxAt = now();
-      const baselineEvents = typeof intel.getRecentBaselineEvents === 'function'
+    if (!disposed && dispatcher && config.enabled && auxGateEnabled) {
+      const baselineEvents = intel && typeof intel.getRecentBaselineEvents === 'function'
         ? intel.getRecentBaselineEvents(3)
         : [];
-      const currentClearGen = intel.snapshot?.().clearGeneration ?? null;
-      const pendingAux = intel.getUnreviewedAuxEvents(auxAt, { includeRuleL3: auxGateEnabled });
-      if (pendingAux.length > 0 && auxGateEnabled) {
-        const wakeRes = await dispatcher.wakeAuxSession({
-          events: pendingAux,
-          baselineEvents,
-          reason: `发现 ${pendingAux.length} 条待复核重置线索`,
-          controlPort: getControlPort(),
-          clearGeneration: currentClearGen,
-          manual: false,
-        });
-        if (!disposed && wakeRes?.sent && wakeRes.eventIds?.length) {
-          await intel.markAuxDispatched(wakeRes.eventIds, auxAt);
-          appendLog('aux', `已唤醒辅会话复核 ${wakeRes.eventIds.length} 条线索`);
-        }
-      }
-      if (!disposed) {
-        await dispatcher.maybeRunScheduledAuxSweep({ controlPort: getControlPort(), baselineEvents, clearGeneration: currentClearGen, at: now() });
-      }
+      const currentClearGen = intel?.snapshot?.().clearGeneration ?? null;
+      await dispatcher.maybeRunScheduledAuxSweep({ controlPort: getControlPort(), baselineEvents, clearGeneration: currentClearGen, at: now() });
     }
 
     if (!disposed) onChanged();
@@ -1800,7 +1880,34 @@ export function createPoolMonitor({
     let pushStatus = shouldPush ? 'failed' : 'skipped';
 
     if (shouldPush) {
-      if (!dispatcher?.pushManualOverrideToMainSession) {
+      const auxBound = Boolean(cleanText(config.auxBotName) && cleanText(config.auxChatId) && dispatcher?.pushManualOverrideToAuxSession);
+      if (auxBound) {
+        const auxRes = await dispatcher.pushManualOverrideToAuxSession({
+          prev: prevSlots,
+          next: nextSlots,
+          reason,
+          updatedBy,
+          controlPort: getControlPort(),
+        });
+        if (disposed) {
+          return {
+            success: false,
+            code: 'disposed',
+            pushedToMain: false,
+            pushError: '监控引擎已停止',
+            reason: '监控引擎已停止',
+            currentVersion: recommendationVersion,
+            recommendation: cloneRecommendation(recommendation, recommendationVersion),
+            snapshot: snapshot(),
+          };
+        }
+        if (auxRes?.sent) {
+          pushedToMain = false;
+          pushStatus = 'sent_aux';
+        } else {
+          pushError = cleanRedactedText(auxRes?.error || '派发辅会话整理失败', 160);
+        }
+      } else if (!dispatcher?.pushManualOverrideToMainSession) {
         pushError = '调度模块未启用';
       } else {
         const pushRes = await dispatcher.pushManualOverrideToMainSession({
@@ -1955,7 +2062,7 @@ export function createPoolMonitor({
     if (disposed) return { success: false, error: '监控引擎已停止', snapshot: snapshot() };
     if (!dispatcher) return { success: false, error: '调度模块未启用', snapshot: snapshot() };
     const at = now();
-    const pending = intel ? intel.getUnreviewedAuxEvents(at, { includeRuleL3: true }) : [];
+    const pending = intel ? intel.getUnreviewedAuxEvents(at, { includeAllFresh: true }) : [];
     const baselineEvents = intel && typeof intel.getRecentBaselineEvents === 'function'
       ? intel.getRecentBaselineEvents(3)
       : [];
@@ -1983,6 +2090,54 @@ export function createPoolMonitor({
             ),
           }),
       snapshot: snapshot(),
+    };
+  }
+
+  async function notifyMain(input = {}) {
+    await ready;
+    if (disposed) return { success: false, sent: false, code: 'disposed', reason: '监控引擎已停止' };
+    if (!dispatcher || typeof dispatcher.pushAuxEscalationToMainSession !== 'function') {
+      return { success: false, sent: false, code: 'dispatcher_disabled', reason: '调度模块未启用' };
+    }
+    if (!config.pushEnabled) {
+      return { success: false, sent: false, code: 'push_disabled', reason: '未开启允许推送主会话开关（pushEnabled=false）' };
+    }
+    if (!cleanText(config.mainBotName)) {
+      return { success: false, sent: false, code: 'no_main_bot', reason: '未绑定主会话 Bot' };
+    }
+    const title = cleanRedactedText(String(input?.title ?? '').trim(), 120);
+    const summary = cleanRedactedText(String(input?.summary ?? '').trim(), 180);
+    const reason = input?.reason !== undefined ? cleanRedactedText(String(input.reason ?? '').trim(), 120) : '';
+    const alertKind = input?.alertKind !== undefined ? cleanRedactedText(String(input.alertKind ?? '').trim(), 40) : '';
+    if (!title) return { success: false, sent: false, code: 'invalid_payload', reason: 'title 不能为空' };
+    if (!summary) return { success: false, sent: false, code: 'invalid_payload', reason: 'summary 不能为空' };
+
+    const view = projectLiveEvalView(lastEval, now(), intel);
+    const factsLine = buildFactsLine(view.platforms.codex, view.platforms.antigravity);
+    const res = await dispatcher.pushAuxEscalationToMainSession({ title, summary, reason, alertKind, factsLine });
+    if (!res?.sent) {
+      const code = res?.skipped || 'send_failed';
+      const fallbackMsg = code === 'cooldown'
+        ? '主会话推送冷却中'
+        : (code === 'daily_cap'
+            ? '已达今日主会话推送上限'
+            : (code === 'push_disabled'
+                ? '未开启允许推送主会话开关（pushEnabled=false）'
+                : (code === 'in_flight' ? '同类型递交正在发送中' : '推送主会话失败')));
+      return {
+        success: false,
+        sent: false,
+        code,
+        reason: cleanRedactedText(res?.error || fallbackMsg, 160),
+      };
+    }
+    appendLog('push', `辅判递交主会话：${res.subject}`);
+    if (!disposed) onChanged();
+    return {
+      success: true,
+      sent: true,
+      subject: res.subject,
+      eventKey: res.eventKey,
     };
   }
 
@@ -2037,6 +2192,7 @@ export function createPoolMonitor({
     clearAuxIntel,
     listOrcaSessions,
     wakeAuxNow,
+    notifyMain,
     testMainPush,
     clearLogs,
     getConfig: () => ({ ...config, quotaCalibration: sanitizeQuotaCalibration(config.quotaCalibration) }),

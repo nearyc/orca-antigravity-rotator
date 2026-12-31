@@ -122,9 +122,25 @@ export const MCP_TOOLS = [
         summary: { type: 'string' },
         sourceUrl: { type: 'string' },
         eventId: { type: 'string' },
+        basedOnEventId: { type: 'string' },
         expectedClearGeneration: { type: ['integer', 'null'], minimum: 0 },
       },
       required: ['provider', 'level', 'summary'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'rotator_notify_main',
+    description: 'Escalate a verified alert or reset signal from auxiliary session to the bound main session using configured push quotas and cooldown.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        summary: { type: 'string' },
+        reason: { type: 'string' },
+        alertKind: { type: 'string' },
+      },
+      required: ['title', 'summary'],
       additionalProperties: false,
     },
   },
@@ -142,9 +158,11 @@ const INTEL_ALLOWED_KEYS = new Set([
   'summary',
   'sourceUrl',
   'eventId',
+  'basedOnEventId',
   'expectedClearGeneration',
 ]);
 const INTEL_CLEAR_ALLOWED_KEYS = new Set(['platform', 'provider']);
+const NOTIFY_MAIN_ALLOWED_KEYS = new Set(['title', 'summary', 'reason', 'alertKind']);
 const INTEL_CONFLICT_REASONS = new Set([
   'superseded_by_newer_evidence',
   'stale_after_clear',
@@ -191,6 +209,33 @@ function validateIntelPayload(raw) {
     }
   }
   return validated;
+}
+
+function validateNotifyMainPayload(raw) {
+  const validated = validateAndPickObject(raw, NOTIFY_MAIN_ALLOWED_KEYS);
+  if (!validated.ok) return validated;
+  const { title, summary, reason, alertKind } = validated.value;
+  if (typeof title !== 'string' || !cleanRedactedText(title.trim(), 120)) {
+    return { ok: false, error: 'title 必须为非空字符串' };
+  }
+  if (typeof summary !== 'string' || !cleanRedactedText(summary.trim(), 180)) {
+    return { ok: false, error: 'summary 必须为非空字符串' };
+  }
+  if (reason !== undefined && typeof reason !== 'string') {
+    return { ok: false, error: 'reason 必须为字符串' };
+  }
+  if (alertKind !== undefined && typeof alertKind !== 'string') {
+    return { ok: false, error: 'alertKind 必须为字符串' };
+  }
+  return {
+    ok: true,
+    value: {
+      title: cleanRedactedText(title.trim(), 120),
+      summary: cleanRedactedText(summary.trim(), 180),
+      ...(reason !== undefined ? { reason: cleanRedactedText(reason.trim(), 120) } : {}),
+      ...(alertKind !== undefined ? { alertKind: cleanRedactedText(alertKind.trim(), 40) } : {}),
+    },
+  };
 }
 
 function safeErrorText(err, fallback = 'Internal error') {
@@ -668,6 +713,49 @@ export function createControlServer({
             },
           };
         }
+        if (toolName === 'rotator_notify_main' && policyEngine && typeof policyEngine.notifyMain === 'function') {
+          const validated = validateNotifyMainPayload(args);
+          if (!validated.ok) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: stringifyRedacted({ success: false, sent: false, code: 'invalid_payload', reason: validated.error }) }],
+              },
+            };
+          }
+          const res = await policyEngine.notifyMain(validated.value);
+          if (!res?.success) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [{
+                  type: 'text',
+                  text: stringifyRedacted({
+                    success: false,
+                    sent: false,
+                    code: res?.code ?? 'notify_rejected',
+                    reason: cleanRedactedText(res?.reason || 'Notify main rejected.', 180),
+                    error: cleanRedactedText(res?.reason || 'Notify main rejected.', 180),
+                  }),
+                }],
+              },
+            };
+          }
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{
+                type: 'text',
+                text: stringifyRedacted({ success: true, sent: true, subject: res.subject, eventKey: res.eventKey }),
+              }],
+            },
+          };
+        }
         return jsonRpcError(id, -32601, `Unknown tool: ${cleanRedactedText(toolName, 64)}`);
       } catch (err) {
         return {
@@ -805,6 +893,41 @@ export function createControlServer({
         });
       } catch (err) {
         writeJson(res, 500, { error: safeErrorText(err, 'Recommendation update failed.') });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/notify-main') {
+      if (!policyEngine || typeof policyEngine.notifyMain !== 'function') {
+        writeJson(res, 503, { error: 'Monitor engine is not enabled.' });
+        return;
+      }
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        writeJson(res, 400, { error: safeErrorText(err, 'Invalid JSON body.') });
+        return;
+      }
+      const validated = validateNotifyMainPayload(body);
+      if (!validated.ok) {
+        writeJson(res, 400, { success: false, sent: false, code: 'invalid_payload', reason: validated.error, error: validated.error });
+        return;
+      }
+      try {
+        const resNotify = await policyEngine.notifyMain(validated.value);
+        if (!resNotify?.success) {
+          const code = resNotify?.code ?? 'notify_rejected';
+          const statusCode = code === 'push_disabled'
+            ? 403
+            : ((code === 'cooldown' || code === 'daily_cap' || code === 'in_flight') ? 429 : 400);
+          const safeReason = cleanRedactedText(resNotify?.reason || 'Notify main rejected.', 180);
+          writeJson(res, statusCode, { success: false, sent: false, code, reason: safeReason, error: safeReason });
+          return;
+        }
+        writeJson(res, 200, { success: true, sent: true, subject: resNotify.subject, eventKey: resNotify.eventKey });
+      } catch (err) {
+        writeJson(res, 500, { error: safeErrorText(err, 'Notify main failed.') });
       }
       return;
     }

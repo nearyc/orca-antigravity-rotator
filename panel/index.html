@@ -354,6 +354,11 @@
   .policy-event { display: grid; gap: 4px; padding: 7px 9px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); min-width: 0; overflow-wrap: anywhere; }
   .policy-event.expired { opacity: .62; background: color-mix(in srgb, var(--muted) 42%, var(--bg)); }
   .policy-event.expired .policy-event-title { color: var(--quiet); }
+  .policy-aux-review { display: grid; gap: 2px; margin-top: 2px; padding: 5px 8px; border-radius: 6px; border-left: 2.5px solid var(--info); background: color-mix(in srgb, var(--info) 6%, var(--card)); font-size: 11px; line-height: 1.4; }
+  .policy-aux-review.cooldown { border-left-color: var(--warning); background: color-mix(in srgb, var(--warning) 7%, var(--card)); }
+  .policy-aux-review.sprint { border-left-color: var(--healthy); background: color-mix(in srgb, var(--healthy) 7%, var(--card)); }
+  .policy-aux-review-head { font-size: 10.5px; font-weight: 600; color: var(--quiet); }
+  .policy-aux-review-body { color: var(--fg); overflow-wrap: anywhere; white-space: pre-wrap; }
   .policy-event-title { font-size: 12px; font-weight: 600; color: var(--fg); line-height: 1.35; }
   .policy-event-summary { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; cursor: pointer; line-height: 1.38; }
   .policy-event-summary.expanded { display: block; overflow: visible; }
@@ -1130,7 +1135,7 @@
         <p id="policy-rec-confirm-error" class="message error" role="alert" hidden></p>
         <div class="rec-actions">
           <button id="policy-rec-back" class="compact" type="button">返回修改</button>
-          <button id="policy-rec-submit" class="primary compact" type="button">确认覆盖并通知主会话</button>
+          <button id="policy-rec-submit" class="primary compact" type="button">保存并交辅会话整理</button>
         </div>
       </div>
     </section>
@@ -1316,6 +1321,7 @@
           <label class="toggle"><input id="policy-cfg-push-enabled" type="checkbox" disabled><span>允许重大波动推送主会话</span></label>
           <label class="toggle"><input id="policy-cfg-aux-auto" type="checkbox" disabled><span>允许自动唤醒辅会话研判</span></label>
         </div>
+        <p id="policy-aux-funnel-hint" class="quiet" hidden>波动与情报先交辅会话二次判定，确认必要再递交主会话</p>
 
         <div class="policy-route-grid">
           <div class="policy-route-card main">
@@ -2898,7 +2904,11 @@
     }
     const submitBtn = $('policy-rec-submit');
     submitBtn.disabled = blocked;
-    submitBtn.textContent = policyPending === 'policy.setRecommendation' ? '提交中…' : '确认覆盖并通知主会话';
+    const auxBound = Boolean(String(state?.config?.auxBotName || '').trim() && String(state?.config?.auxChatId || '').trim());
+    submitBtn.textContent = policyPending === 'policy.setRecommendation'
+      ? '提交中…'
+      : '保存并交辅会话整理';
+    submitBtn.title = '保存并交辅会话整理（未绑辅会话时直推主会话）';
 
     if (policyRecStep === 'confirm' && policyRecDraft) {
       $('policy-rec-diff').textContent = formatRecDiffLine(rec, policyRecDraft, ' ｜ ');
@@ -2906,9 +2916,12 @@
       cReason.hidden = !policyRecDraft.reason;
       cReason.textContent = policyRecDraft.reason ? `覆盖原因：${policyRecDraft.reason}` : '';
       const mainBot = String(state?.config?.mainBotName || '').trim();
-      $('policy-rec-confirm-target').textContent = mainBot
-        ? `确认后将写入策略变更记录，并立即向主会话（${mainBot}）发送通知。`
-        : '确认后将写入策略变更记录（尚未绑定主会话，仅落盘记录不发通知）。';
+      const auxBot = String(state?.config?.auxBotName || '').trim();
+      $('policy-rec-confirm-target').textContent = auxBound
+        ? `保存并交辅会话整理（${auxBot}），未绑辅会话时直推主会话。`
+        : (mainBot
+            ? `未绑定辅会话，确认后将写入记录并直推主会话（${mainBot}）。`
+            : '确认后将写入策略变更记录（尚未绑定辅/主会话，仅落盘记录不发通知）。');
       const cErr = $('policy-rec-confirm-error');
       cErr.hidden = !policyRecError;
       cErr.textContent = policyRecError || '';
@@ -2956,6 +2969,8 @@
         const errB = node('span', '推送失败', 'badge danger');
         errB.title = String(entry.pushError || '推送失败');
         badges.append(errB);
+      } else if (entry.pushStatus === 'sent_aux') {
+        badges.append(node('span', '已交辅会话整理', 'badge info'));
       } else if (entry.pushedToMain === true) {
         badges.append(node('span', '已通知主会话', 'badge good'));
       }
@@ -3098,15 +3113,21 @@
     if (visibleEvents.length) {
       const frag = document.createDocumentFragment();
       for (const ev of visibleEvents) {
+        const rev = ev.auxReview && typeof ev.auxReview === 'object' ? ev.auxReview : null;
+        const revLvl = rev?.level || '';
+        const revConf = rev && Number.isFinite(rev.confidence) ? `${Math.round(rev.confidence)}分` : '';
+        const revMode = rev?.mode || '';
         const origLvl = ev.originalLevel || ev.level || 'L1';
         const origConf = Number.isFinite(ev.originalConfidence)
           ? `${Math.round(ev.originalConfidence)}分`
           : (Number.isFinite(ev.confidence) ? `${Math.round(ev.confidence)}分` : '');
         const origMode = ev.originalMode || ev.mode || 'none';
-        const hasLiveTarget = Number.isFinite(ev.targetResetAt) && ev.targetResetAt > now;
+        const displayTarget = rev && Number.isFinite(rev.targetResetAt) ? rev.targetResetAt : ev.targetResetAt;
+        const displayExpires = rev && Number.isFinite(rev.expiresAt) ? rev.expiresAt : ev.expiresAt;
+        const hasLiveTarget = Number.isFinite(displayTarget) && displayTarget > now;
         const isExpiredEv = ev.expired === true
-          || (origLvl !== 'L1' && Number.isFinite(ev.expiresAt) && ev.expiresAt <= now)
-          || (origLvl === 'L3' && Number.isFinite(ev.targetResetAt) && ev.targetResetAt <= now);
+          || ((revLvl || origLvl) !== 'L1' && Number.isFinite(displayExpires) && displayExpires <= now)
+          || ((revLvl || origLvl) === 'L3' && Number.isFinite(displayTarget) && displayTarget <= now);
 
         const li = node('li', null, `policy-event${isExpiredEv ? ' expired' : ''}`);
         const head = node('div', null, 'history-head');
@@ -3115,18 +3136,21 @@
           const expBadge = node('span', '已过期', 'badge');
           expBadge.title = expiredReasonLabel(ev.expiredReason);
           badges.append(expBadge);
-          const origBadge = node('span', `${origLvl}${origConf ? ` ${origConf}` : ''}`, 'badge outline');
-          origBadge.title = '发帖时原始评级';
+          const histLvl = revLvl || origLvl;
+          const histConf = revLvl ? revConf : origConf;
+          const origBadge = node('span', `${histLvl}${histConf ? ` ${histConf}` : ''}`, 'badge outline');
+          origBadge.title = revLvl ? '辅会话当时评级' : '发帖时原始评级';
           badges.append(origBadge);
         } else {
-          const lvl = ev.level || origLvl || 'L1';
-          const conf = Number.isFinite(ev.confidence) ? `${Math.round(ev.confidence)}分` : origConf;
+          const lvl = revLvl || ev.level || origLvl || 'L1';
+          const conf = revLvl ? revConf : (Number.isFinite(ev.confidence) ? `${Math.round(ev.confidence)}分` : origConf);
+          const modeVal = revLvl ? revMode : ev.mode;
           const lvlTone = lvl === 'L3' ? 'good' : (lvl === 'L2' || lvl === 'L0') ? 'warn' : '';
           let lvlText;
           if (lvl === 'L0') {
-            lvlText = `L0 收口${conf ? ` ${conf}` : ''}${Number.isFinite(ev.expiresAt) ? ` · 至 ${formatExpiryClock(ev.expiresAt, now)}` : ''}`;
-          } else if (lvl === 'L3' && ev.source !== 'local_jump' && hasLiveTarget && (ev.mode === 'sprint' || origMode === 'sprint')) {
-            lvlText = `L3 即将重置${conf ? ` ${conf}` : ''} · 剩 ${resetCountdown(ev.targetResetAt, now)}`;
+            lvlText = `L0 收口${conf ? ` ${conf}` : ''}${Number.isFinite(displayExpires) && displayExpires > now ? ` · 至 ${formatExpiryClock(displayExpires, now)}` : ''}`;
+          } else if (lvl === 'L3' && ev.source !== 'local_jump' && hasLiveTarget && (modeVal === 'sprint' || origMode === 'sprint')) {
+            lvlText = `L3 即将重置${conf ? ` ${conf}` : ''} · 剩 ${resetCountdown(displayTarget, now)}`;
           } else if (lvl === 'L3' && ev.source === 'local_jump') {
             lvlText = `L3 实锤${conf ? ` ${conf}` : ''}`;
           } else if (lvl === 'L1') {
@@ -3141,9 +3165,10 @@
         }
         const kindLabel = policyIntelKindLabel(ev.kind);
         if (kindLabel) badges.append(node('span', kindLabel, 'badge'));
-        const modeLabel = isExpiredEv ? '' : policyIntelModeLabel(ev.mode);
+        const activeModeVal = revLvl ? revMode : ev.mode;
+        const modeLabel = isExpiredEv ? '' : policyIntelModeLabel(activeModeVal);
         if (modeLabel) {
-          const mTone = ev.mode === 'cooldown' ? 'warn' : ev.mode === 'sprint' ? 'good' : 'info';
+          const mTone = activeModeVal === 'cooldown' ? 'warn' : activeModeVal === 'sprint' ? 'good' : 'info';
           badges.append(node('span', modeLabel, `badge ${mTone}`));
         }
         head.append(badges, node('span', Number.isFinite(ev.at) ? historyStamp.format(ev.at) : '—', 'quiet number'));
@@ -3156,8 +3181,23 @@
           li.append(sumP);
         }
 
+        if (rev && rev.summary) {
+          const revTone = rev.level === 'L0' ? 'cooldown' : (rev.level === 'L3' ? 'sprint' : '');
+          const revBox = node('div', null, `policy-aux-review${revTone ? ` ${revTone}` : ''}`);
+          const revLabel = rev.level === 'L0' ? 'L0 收口' : (rev.level === 'L3' ? 'L3 冲刺' : (rev.level === 'L2' ? 'L2 待察' : 'L1 静默'));
+          const revWhen = Number.isFinite(rev.judgedAt) ? formatExpiryClock(rev.judgedAt, now) : '';
+          const revHeadParts = ['辅会话评判', `${revLabel}${revConf ? ` ${revConf}` : ''}`];
+          if (revWhen) revHeadParts.push(revWhen);
+          revBox.append(
+            node('div', revHeadParts.join(' · '), 'policy-aux-review-head'),
+            node('p', rev.summary, 'policy-aux-review-body'),
+          );
+          li.append(revBox);
+        }
+
         const foot = node('div', null, 'policy-event-foot');
-        const footMeta = [ev.source || '', policyJudgedByLabel(ev.judgedBy)].filter(Boolean).join(' · ');
+        const byText = rev ? '辅会话已评判' : policyJudgedByLabel(ev.judgedBy);
+        const footMeta = [ev.source || '', byText].filter(Boolean).join(' · ');
         foot.append(node('span', footMeta || '—'));
         const safeUrl = safeHttpUrl(ev.url);
         if (safeUrl) {
@@ -3227,6 +3267,10 @@
     } else {
       auxBadge.textContent = '待命';
       auxBadge.className = 'badge';
+    }
+    const auxFunnelHint = $('policy-aux-funnel-hint');
+    if (auxFunnelHint) {
+      auxFunnelHint.hidden = !(cfg.auxAutoWake && String(cfg.auxBotName || '').trim() && String(cfg.auxChatId || '').trim());
     }
     $('policy-cfg-dirty-hint').hidden = !policyConfigDirty;
 

@@ -2055,8 +2055,8 @@ test('R5 P1-1 + P2-1 + P2-5: MCP single/batch tools/list integrity, no double-re
     manual: true,
   });
 
-  // Positive delivery control: confirm both main override and aux wake actually sent with safe markers!
-  assert.ok(capturedCalls.some((c) => c.args.includes('bot:leader') && c.stdin.includes('SAFE_MARKER_MAIN')), 'main override push must actually be sent');
+  // Positive delivery control: with aux bound, manual override routes to bot:aux (preserving safe marker) and aux wake sends to bot:aux!
+  assert.ok(capturedCalls.some((c) => c.args.includes('bot:aux') && c.stdin.includes('SAFE_MARKER_MAIN')), 'manual override must route to bound aux with safe marker');
   assert.ok(capturedCalls.some((c) => c.args.includes('bot:aux') && c.stdin.includes('SAFE_MARKER_AUX')), 'aux wake message must actually be sent');
 
   const httpMonText = await (await fetch(`${base}/monitor`)).text();
@@ -3836,7 +3836,7 @@ test('intel-sprint-fix 5: q1 near_miss stays healthy (never q1_near_miss/有重�
 
   // Aux wake prompt carries the explicit L3/L1/L0 semantic contract
   const auxBody = formatAuxWakeBody({ events: [], baselineEvents: [], reason: '核验', controlPort: 18472, nowMs: BASE_NOW });
-  assert.match(auxBody, /必填 basedOnEventAt|请务必传入 basedOnEventAt/);
+  assert.match(auxBody, /务必传回对应的 basedOnEventId 与 basedOnEventAt|必填 basedOnEventAt|请务必传入 basedOnEventAt/);
   assert.match(auxBody, /L3 \+ mode:"sprint" \+ 必填 windowEndAt/);
   assert.match(auxBody, /L1 \+ mode:"none"/);
   assert.match(auxBody, /ttlHours<=12/);
@@ -3948,11 +3948,11 @@ test('q1-health-matrix: 4-cell truth table for Codex pool vs q1 fallback and ind
   assert.equal(sprintFallback.healthLabel, '有重置信号');
 });
 
-test('aux-gate-main-push: L2 never pushes main, aux gates rule L3, off-aux allows targeted rule L3, local_jump pushes directly, and q1_blocked requires low Codex pool', async () => {
+test('unified-aux-funnel: aux receives L2/L3/local_jump/low-pool with 0 direct main pushes; /notify-main & MCP honor quotas/redaction; fallback & manual routes work', async (t) => {
   const agyOk = makeState([makeAccount('g1', 80, 80, { planType: 'Google AI Pro' })]);
 
   // Helper to build a monitor capturing main vs aux sends separately
-  const makeHarness = async ({ auxAutoWake, feedFn, codex5hRef, q1Ref, clockRef }) => {
+  const makeHarness = async ({ auxAutoWake, auxBound = auxAutoWake, pushEnabled = true, maxDailyPushes = 2, pushCooldownMinutes = 45, feedFn, codex5hRef, q1Ref, clockRef }) => {
     const mainSends = [];
     const auxSends = [];
     const store = makeMemoryStorage();
@@ -3981,126 +3981,78 @@ test('aux-gate-main-push: L2 never pushes main, aux gates rule L3, off-aux allow
     await mon.setConfig({
       mainBotName: 'leader',
       mainChatId: 'chat-main',
-      pushEnabled: true,
-      maxDailyPushes: 10,
-      pushCooldownMinutes: 1,
+      pushEnabled,
+      maxDailyPushes,
+      pushCooldownMinutes,
       auxAutoWake,
       auxDailySweepCount: 0,
-      auxBotName: auxAutoWake ? 'aux' : '',
-      auxChatId: auxAutoWake ? 'new' : '',
+      auxBotName: auxBound ? 'aux' : '',
+      auxChatId: auxBound ? 'new' : '',
       maxDailyAutoAuxWakes: 10,
     });
     await mon.evaluate({ allowDispatch: true }); // baseline
-    return { mon, intel, mainSends, auxSends };
+    return { mon, intel, store, mainSends, auxSends };
   };
 
-  // ① Rule L2 clue wakes aux ONLY (0 main pushes); aux debunk to L0 keeps main pushes at 0
+  // ① With aux enabled: ALL automatic alerts (L2, L3, local_jump, low-pool exhausted) do 0 direct pushes to main and wake aux
   {
     const clk = { now: Date.parse('2026-12-31T09:24:35+08:00') };
-    let hasClue = false;
-    const h = await makeHarness({
-      auxAutoWake: true,
-      codex5hRef: { val: 80 },
-      q1Ref: { val: PASS_Q1 },
-      clockRef: clk,
-      feedFn: async (url) => (url.includes('codex-reset.com.cn')
-        ? { ok: true, json: async () => (hasClue ? [{ id: 'tibo-0810', type: 'note', title: 'Tibo 发帖动态', createdAt: new Date(Date.parse('2026-12-31T08:10:00+08:00')).toISOString() }] : []) }
-        : { ok: true, json: async () => ({ events: [], providers: {} }) }),
-    });
-    hasClue = true;
-    await h.intel.refresh();
-    await h.mon.evaluate({ allowDispatch: true });
-    assert.equal(h.mainSends.length, 0, 'rule L2 must NOT push directly to main');
-    assert.equal(h.auxSends.length, 1, 'rule L2 must wake aux session');
-    assert.match(h.auxSends[0].body, /原地消化不打扰主会话/);
-
-    clk.now += 20_000;
-    const debunk = await h.mon.reportIntel({
-      provider: 'codex',
-      eventId: 'codex-reset-cn:tibo-0810',
-      basedOnEventAt: '2026-12-31T08:10:00+08:00',
-      level: 'L0',
-      mode: 'cooldown',
-      ttlHours: 12,
-      summary: '今天不会重置',
-    });
-    assert.equal(debunk.accepted, true);
-    assert.equal(h.mainSends.length, 0, 'debunked L0 must keep main pushes at 0');
-  }
-
-  // ② With auxAutoWake enabled: rule L3 wakes aux FIRST (0 main pushes); aux confirming L3/sprint delivers to main
-  {
-    const clk = { now: Date.parse('2026-12-31T10:00:00+08:00') };
-    const pub = Date.parse('2026-12-31T09:50:00+08:00');
-    const target = Date.parse('2027-01-01T10:00:00+08:00');
-    let hasL3 = false;
-    const h = await makeHarness({
-      auxAutoWake: true,
-      codex5hRef: { val: 80 },
-      q1Ref: { val: PASS_Q1 },
-      clockRef: clk,
-      feedFn: async (url) => (url.includes('codex-reset.com.cn')
-        ? { ok: true, json: async () => (hasL3 ? [{ id: 'rule-l3-tmr', type: 'promise', title: 'Tibo 预告明天会再次重置额度', createdAt: new Date(pub).toISOString() }] : []) }
-        : { ok: true, json: async () => ({ events: [], providers: {} }) }),
-    });
-    hasL3 = true;
-    await h.intel.refresh();
-    await h.mon.evaluate({ allowDispatch: true });
-    assert.equal(h.mainSends.length, 0, 'unverified rule L3 must wait for aux when auxAutoWake is enabled');
-    assert.equal(h.auxSends.length, 1, 'rule L3 must enter aux review queue when auxAutoWake is enabled');
-
-    clk.now += 30_000;
-    const confirmed = await h.mon.reportIntel({
-      provider: 'codex',
-      eventId: 'codex-reset-cn:rule-l3-tmr',
-      basedOnEventAt: new Date(pub).toISOString(),
-      windowEndAt: new Date(target).toISOString(),
-      level: 'L3',
-      mode: 'sprint',
-      summary: '核实明天 10 点再次重置',
-    });
-    assert.equal(confirmed.accepted, true);
-    assert.equal(h.mainSends.length, 1, 'aux-confirmed L3/sprint must deliver to main');
-    assert.match(h.mainSends[0].subject, /L3/);
-  }
-
-  // ③ With auxAutoWake disabled: targeted rule L3 pushes directly to main, while rule L2 still stays silent
-  {
-    const clk = { now: Date.parse('2026-12-31T10:00:00+08:00') };
-    const pub = Date.parse('2026-12-31T09:55:00+08:00');
+    const codex5hRef = { val: 80 };
+    const q1Ref = { val: PASS_Q1 };
     let rows = [];
     const h = await makeHarness({
-      auxAutoWake: false,
-      codex5hRef: { val: 80 },
-      q1Ref: { val: PASS_Q1 },
+      auxAutoWake: true,
+      codex5hRef,
+      q1Ref,
       clockRef: clk,
       feedFn: async (url) => (url.includes('codex-reset.com.cn')
         ? { ok: true, json: async () => rows }
         : { ok: true, json: async () => ({ events: [], providers: {} }) }),
     });
-    rows = [{ id: 'off-l2', type: 'note', title: '普通动态无目标', createdAt: new Date(pub).toISOString() }];
+    // L2 clue
+    rows = [{ id: 'tibo-0810', type: 'note', title: 'Tibo 发帖动态', createdAt: new Date(Date.parse('2026-12-31T08:10:00+08:00')).toISOString() }];
     await h.intel.refresh();
     await h.mon.evaluate({ allowDispatch: true });
-    assert.equal(h.mainSends.length, 0, 'rule L2 must never push directly even without aux');
+    assert.equal(h.mainSends.length, 0);
+    assert.equal(h.auxSends.length, 1);
+    assert.match(h.auxSends[0].body, /rotator_notify_main/);
+    assert.match(h.auxSends[0].body, /basedOnEventId/);
 
-    clk.now += 2 * MINUTE;
-    rows = [{ id: 'off-l3', type: 'promise', title: 'Tibo 预告明天会再次重置额度', createdAt: new Date(pub + 2 * MINUTE).toISOString() }];
+    // Debunk L2 to L0 -> still 0 main pushes, review attached
+    clk.now += 20_000;
+    assert.equal((await h.mon.reportIntel({
+      provider: 'codex',
+      basedOnEventId: 'codex-reset-cn:tibo-0810',
+      basedOnEventAt: '2026-12-31T08:10:00+08:00',
+      level: 'L0',
+      mode: 'cooldown',
+      confidence: 92,
+      ttlHours: 12,
+      summary: '今天不会重置',
+    })).accepted, true);
+    assert.equal(h.mainSends.length, 0);
+
+    // Rule L3 -> wakes aux, 0 main pushes even after aux confirms L3/sprint (aux decides whether to call rotator_notify_main)
+    clk.now += 60_000;
+    const pubL3 = clk.now - 10_000;
+    rows = [{ id: 'rule-l3-tmr', type: 'promise', title: 'Tibo 预告明天会再次重置额度', createdAt: new Date(pubL3).toISOString() }];
     await h.intel.refresh();
     await h.mon.evaluate({ allowDispatch: true });
-    assert.equal(h.mainSends.length, 1, 'targeted rule L3 may push directly when aux is disabled');
-    assert.match(h.mainSends[0].subject, /L3/);
-  }
+    assert.equal(h.mainSends.length, 0);
+    assert.equal(h.auxSends.length, 2);
+    assert.equal((await h.mon.reportIntel({
+      provider: 'codex',
+      basedOnEventId: 'codex-reset-cn:rule-l3-tmr',
+      basedOnEventAt: new Date(pubL3).toISOString(),
+      windowEndAt: new Date(Date.parse('2027-01-01T10:00:00+08:00')).toISOString(),
+      level: 'L3',
+      mode: 'sprint',
+      confidence: 95,
+      summary: '核实明天 10 点再次重置',
+    })).accepted, true);
+    assert.equal(h.mainSends.length, 0, 'aux-confirmed L3 must wait for explicit rotator_notify_main');
 
-  // ④ Local objective local_jump pushes directly to main even when auxAutoWake is enabled
-  {
-    const clk = { now: Date.parse('2026-12-31T10:00:00+08:00') };
-    const h = await makeHarness({
-      auxAutoWake: true,
-      codex5hRef: { val: 80 },
-      q1Ref: { val: PASS_Q1 },
-      clockRef: clk,
-      feedFn: async () => ({ ok: true, json: async () => ({ events: [], providers: {} }) }),
-    });
+    // local_jump -> wakes aux, 0 direct main pushes
     h.intel.detectLocalPoolJump('codex', [
       makeAccount('j1', 30, 30, { updatedAt: clk.now, weeklyResetsAt: clk.now + 48 * HOUR }),
       makeAccount('j2', 30, 35, { updatedAt: clk.now, weeklyResetsAt: clk.now + 48 * HOUR }),
@@ -4111,14 +4063,108 @@ test('aux-gate-main-push: L2 never pushes main, aux gates rule L3, off-aux allow
       makeAccount('j2', 100, 98, { updatedAt: clk.now, weeklyResetsAt: clk.now + 168 * HOUR }),
     ], clk.now, { managedMode: true })?.source, 'local_jump');
     await h.mon.evaluate({ allowDispatch: true });
-    assert.equal(h.mainSends.length, 1, 'local_jump must push directly to main without waiting for aux');
-    assert.match(h.mainSends[0].subject, /本机回血实锤/);
-    assert.equal(h.auxSends.length, 0);
+    assert.equal(h.mainSends.length, 0, 'local_jump must route to aux when auxAutoWake is enabled');
+    assert.equal(h.auxSends.length, 3);
+    assert.match(h.auxSends[2].body, /本机回血实锤/);
+
+    // Low pool exhausted -> wakes aux, 0 direct main pushes
+    clk.now += 60_000;
+    codex5hRef.val = 5;
+    await h.mon.evaluate({ allowDispatch: true });
+    assert.equal(h.mainSends.length, 0, 'low-pool exhausted must route to aux when auxAutoWake is enabled');
+    assert.equal(h.auxSends.length, 4);
+    assert.match(h.auxSends[3].body, /codex_exhausted/);
+
+    // Manual test 3-line card STILL pushes directly to main!
+    const testRes = await h.mon.testMainPush();
+    assert.equal(testRes.success, true);
+    assert.equal(h.mainSends.length, 1);
   }
 
-  // ⑤ q1_blocked stays silent when Codex pool is healthy (90%), pushes when Codex pool is low (15%), and q1_recovered pushes while low
+  // ② POST /notify-main & MCP rotator_notify_main: redaction, unknown key 400, pushEnabled=false 403, cooldown 429, daily cap 429
   {
-    const clk = { now: Date.parse('2026-12-31T06:14:00+08:00') };
+    const clk = { now: Date.parse('2026-12-31T10:00:00+08:00') };
+    const h = await makeHarness({
+      auxAutoWake: true,
+      pushEnabled: false,
+      maxDailyPushes: 2,
+      pushCooldownMinutes: 30,
+      codex5hRef: { val: 80 },
+      q1Ref: { val: PASS_Q1 },
+      clockRef: clk,
+      feedFn: async () => ({ ok: true, json: async () => ({ events: [], providers: {} }) }),
+    });
+    const stubCtrl = { read: async () => ({ platform: 'codex', accounts: [], poolSummary: {} }) };
+    const srv = createControlServer({ antigravity: stubCtrl, codex: stubCtrl, policyEngine: h.mon, preferredPort: 0 });
+    const started = await srv.start();
+    t.after(() => srv.stop());
+    const base = `http://127.0.0.1:${started.port}`;
+
+    // Unknown key rejected (400)
+    assert.equal((await fetch(`${base}/notify-main`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'hi', summary: 'ok', evil: 1 }),
+    })).status, 400);
+
+    // pushEnabled=false rejected (403)
+    assert.equal((await fetch(`${base}/notify-main`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'hi', summary: 'ok' }),
+    })).status, 403);
+    assert.equal(h.mainSends.length, 0);
+
+    // Enable main push and send HTTP /notify-main with secret -> 200, redacted 3-line card
+    await h.mon.setConfig({ pushEnabled: true });
+    const httpOk = await fetch(`${base}/notify-main`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: '确认明日重置',
+        summary: '建议放量 sk-secret1234567890abcd',
+        reason: '官方已二次确认',
+        alertKind: 'reset_l3',
+      }),
+    });
+    assert.equal(httpOk.status, 200);
+    assert.equal(h.mainSends.length, 1);
+    assert.match(h.mainSends[0].body, /^\[号池监控·辅判递交\] 确认明日重置\n现状：.*\n辅判：.*官方已二次确认/s);
+    assert.equal(h.mainSends[0].body.includes('sk-secret1234567890abcd'), false);
+
+    // Same alertKind inside 30m cooldown -> 429
+    assert.equal((await fetch(`${base}/notify-main`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'dup', summary: 'dup', alertKind: 'reset_l3' }),
+    })).status, 429);
+
+    // MCP rotator_notify_main with different alertKind succeeds (#2 of maxDailyPushes=2)
+    const mcpRes = await (await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 7, method: 'tools/call',
+        params: { name: 'rotator_notify_main', arguments: { title: '低水位预警', summary: '建议缩并发', alertKind: 'pool_low' } },
+      }),
+    })).json();
+    assert.equal(Boolean(mcpRes.result?.isError), false);
+    assert.equal(h.mainSends.length, 2);
+
+    // #3 exceeds maxDailyPushes=2 -> 429 daily_cap
+    assert.equal((await fetch(`${base}/notify-main`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'over', summary: 'cap', alertKind: 'other' }),
+    })).status, 429);
+    assert.equal(h.mainSends.length, 2);
+  }
+
+  // ③ With auxAutoWake disabled: targeted rule L3 & low-pool q1 push main; L2 & healthy-pool q1 stay 0
+  {
+    const clk = { now: Date.parse('2026-12-31T10:00:00+08:00') };
+    const pub = Date.parse('2026-12-31T09:55:00+08:00');
+    let rows = [];
     const codex5hRef = { val: 90 };
     const q1Ref = { val: PASS_Q1 };
     const h = await makeHarness({
@@ -4126,30 +4172,188 @@ test('aux-gate-main-push: L2 never pushes main, aux gates rule L3, off-aux allow
       codex5hRef,
       q1Ref,
       clockRef: clk,
-      feedFn: async () => ({ ok: true, json: async () => ({ events: [], providers: {} }) }),
+      feedFn: async (url) => (url.includes('codex-reset.com.cn')
+        ? { ok: true, json: async () => rows }
+        : { ok: true, json: async () => ({ events: [], providers: {} }) }),
     });
-    const blockedQ1 = { gptBlocked: true, status: 'blocked', lastCheckedAt: clk.now, lastSummary: { outcome: 'fail', totalValid: 10, totalDegraded: 5, hitRate: 0.5 }, routingStatus: { linked: true } };
-
-    // Healthy pool (90%) + q1 blocked -> 0 main pushes
-    q1Ref.val = blockedQ1;
+    rows = [{ id: 'off-l2', type: 'note', title: '普通动态无目标', createdAt: new Date(pub).toISOString() }];
+    await h.intel.refresh();
     await h.mon.evaluate({ allowDispatch: true });
-    assert.equal(h.mainSends.length, 0, 'q1_blocked must NOT push main when Codex pool is healthy');
+    assert.equal(h.mainSends.length, 0);
 
-    // Pool drops to low (15%) while q1 remains blocked -> pushes q1_blocked
+    // Healthy pool (90%) + q1_blocked -> 0 main pushes
+    q1Ref.val = { gptBlocked: true, status: 'blocked', lastCheckedAt: clk.now, lastSummary: { outcome: 'fail', totalValid: 10, totalDegraded: 5, hitRate: 0.5 }, routingStatus: { linked: true } };
+    await h.mon.evaluate({ allowDispatch: true });
+    assert.equal(h.mainSends.length, 0);
+
+    // Low pool (15%) + q1_blocked -> pushes q1_blocked
     clk.now += 2 * MINUTE;
     codex5hRef.val = 15;
     await h.mon.evaluate({ allowDispatch: true });
-    assert.equal(h.mainSends.length, 1, 'q1_blocked MUST push main when Codex pool is low');
+    assert.equal(h.mainSends.length, 1);
     assert.match(h.mainSends[0].subject, /公司 q1 降智已熔断/);
 
-    // q1 recovers while Codex pool is still low -> pushes q1_recovered
-    clk.now += 50 * MINUTE;
-    q1Ref.val = PASS_Q1;
+    // Targeted rule L3 -> pushes directly when aux disabled
+    clk.now += 2 * MINUTE;
+    rows = [{ id: 'off-l3', type: 'promise', title: 'Tibo 预告明天会再次重置额度', createdAt: new Date(pub + 4 * MINUTE).toISOString() }];
+    await h.intel.refresh();
     await h.mon.evaluate({ allowDispatch: true });
-    assert.equal(h.mainSends.length, 2, 'q1_recovered MUST push main when Codex pool is low');
-    assert.match(h.mainSends[1].subject, /公司 q1 恢复正常/);
+    assert.equal(h.mainSends.length, 2);
+    assert.match(h.mainSends[1].subject, /L3/);
+  }
+
+  // ④ Manual override: routes to aux (bypassing 60m auto backoff) when aux bound; falls back to direct main push when unbound
+  {
+    const clk = { now: Date.parse('2026-12-31T10:00:00+08:00') };
+    const hBound = await makeHarness({
+      auxAutoWake: true,
+      auxBound: true,
+      codex5hRef: { val: 80 },
+      q1Ref: { val: PASS_Q1 },
+      clockRef: clk,
+      feedFn: async () => ({ ok: true, json: async () => ({ events: [], providers: {} }) }),
+    });
+    // Simulate a recent auto wake right before manual override (still inside 60m backoff window)
+    await hBound.mon.wakeAuxNow();
+    const prevAux = hBound.auxSends.length;
+    const ovAux = await hBound.mon.setRecommendation(
+      { astra: 3, helium: 2, reason: '手动收紧并发', source: 'manual', notifyMain: true },
+      { allowManualOverride: true },
+    );
+    assert.equal(ovAux.success, true);
+    assert.equal(ovAux.recommendation.astra, 3);
+    assert.equal(ovAux.pushedToMain, false);
+    assert.equal(hBound.mainSends.length, 0, 'bound aux manual override must NOT push main directly');
+    assert.equal(hBound.auxSends.length, prevAux + 1, 'manual override must bypass auto backoff and notify aux');
+    assert.match(hBound.auxSends[hBound.auxSends.length - 1].body, /主人刚在面板手动覆盖推荐并发/);
+    assert.match(hBound.auxSends[hBound.auxSends.length - 1].body, /rotator_notify_main/);
+
+    const hUnbound = await makeHarness({
+      auxAutoWake: false,
+      auxBound: false,
+      codex5hRef: { val: 80 },
+      q1Ref: { val: PASS_Q1 },
+      clockRef: clk,
+      feedFn: async () => ({ ok: true, json: async () => ({ events: [], providers: {} }) }),
+    });
+    const ovMain = await hUnbound.mon.setRecommendation(
+      { astra: 2, reason: '无辅会话直推', source: 'manual', notifyMain: true },
+      { allowManualOverride: true },
+    );
+    assert.equal(ovMain.success, true);
+    assert.equal(ovMain.pushedToMain, true);
+    assert.equal(hUnbound.mainSends.length, 1);
   }
   assert.ok(agyOk);
+});
+
+test('event-reviews: all fresh (<24h, unexpired) events enter aux queue; stale (>24h/expired) skipped; basedOnEventId attaches auxReview and backfills from activeReports', async () => {
+  const now = Date.parse('2026-12-31T10:00:00+08:00');
+  const freshL1At = Date.parse('2026-12-31T08:00:00+08:00');
+  const freshL2At = Date.parse('2026-12-31T09:23:00+08:00');
+  const staleAt = Date.parse('2026-12-30T09:00:00+08:00'); // 25h old (>24h)
+  const store = makeMemoryStorage();
+  const intel = createResetIntel({
+    storage: store,
+    now: () => now,
+    fetchFn: async (url) => (url.includes('codex-reset.com.cn')
+      ? {
+          ok: true,
+          json: async () => [
+            { id: 'fresh-l1', type: 'announcement', title: '常规公告已完成', createdAt: new Date(freshL1At).toISOString() },
+            { id: 'fresh-l2', type: 'note', title: 'Tibo 09:23 辟谣动态', createdAt: new Date(freshL2At).toISOString() },
+            { id: 'old-25h', type: 'announcement', title: '昨日历史公告', createdAt: new Date(staleAt).toISOString() },
+            { id: 'exp-win', type: 'reset', title: '已过窗预告', createdAt: new Date(freshL1At).toISOString(), windowEndAt: new Date(now - 5 * MINUTE).toISOString() },
+          ],
+        }
+      : { ok: true, json: async () => ({ events: [], providers: {} }) }),
+  });
+  await intel.refresh();
+
+  const queue = intel.getUnreviewedAuxEvents(now, { includeAllFresh: true });
+  const ids = queue.map((e) => e.eventId).sort();
+  assert.deepEqual(ids, ['codex-reset-cn:fresh-l1', 'codex-reset-cn:fresh-l2']);
+
+  // Aux submits review with basedOnEventId for fresh-l2 (debunk L0 92分)
+  const revRes = await intel.reportIntel({
+    provider: 'codex',
+    basedOnEventId: 'codex-reset-cn:fresh-l2',
+    basedOnEventAt: new Date(freshL2At).toISOString(),
+    level: 'L0',
+    mode: 'cooldown',
+    confidence: 92,
+    ttlHours: 12,
+    summary: '核实 Tibo 辟谣：今天不会再重置。',
+  });
+  assert.equal(revRes.accepted, true);
+
+  // Event now carries auxReview and is removed from unreviewed queue
+  const snapEv = intel.snapshot().events.find((e) => e.eventId === 'codex-reset-cn:fresh-l2');
+  assert.equal(snapEv.auxReview?.level, 'L0');
+  assert.equal(snapEv.auxReview?.confidence, 92);
+  assert.equal(snapEv.auxReview?.summary, '核实 Tibo 辟谣：今天不会再重置。');
+  assert.equal(snapEv.level, 'L0');
+  assert.equal(snapEv.judgedBy, 'aux');
+  assert.deepEqual(
+    intel.getUnreviewedAuxEvents(now, { includeAllFresh: true }).map((e) => e.eventId),
+    ['codex-reset-cn:fresh-l1'],
+  );
+
+  // Persist reload preserves eventReviews
+  const reloaded = createResetIntel({ storage: store, now: () => now });
+  await reloaded.ready;
+  assert.equal(reloaded.snapshot().events.find((e) => e.eventId === 'codex-reset-cn:fresh-l2')?.auxReview?.confidence, 92);
+
+  // Legacy upgrade: activeReports backfills missing eventReviews on hydrate (even if report is past expiry)
+  const backfillStore = makeMemoryStorage({
+    'rotator-policy-intel-state': {
+      rulesVersion: 4,
+      events: [{
+        eventId: 'codex-reset-cn:legacy-0923',
+        id: 'legacy-0923',
+        source: 'codex-reset-cn',
+        provider: 'codex',
+        kind: 'note',
+        at: freshL2At,
+        publishedAt: freshL2At,
+        title: 'Tibo 09:23 辟谣动态',
+        summary: 'Tibo 09:23 辟谣动态',
+        rulesVersion: 4,
+        originalLevel: 'L2',
+        originalMode: 'soft_sprint',
+        originalConfidence: 70,
+        baseExpiresAt: freshL2At + 8 * HOUR,
+      }],
+      activeReports: {
+        codex: {
+          eventId: 'codex-reset-cn:legacy-0923',
+          provider: 'codex',
+          level: 'L0',
+          mode: 'cooldown',
+          confidence: 92,
+          summary: '旧 activeReport 回填：今天不会重置',
+          basedOnEventAt: freshL2At,
+          reportedAt: freshL2At + MINUTE,
+          expiresAt: freshL2At + 12 * HOUR,
+          judgedBy: 'aux',
+        },
+      },
+      eventReviews: {},
+    },
+  });
+  const migrated = createResetIntel({ storage: backfillStore, now: () => now });
+  await migrated.ready;
+  const backfilled = migrated.snapshot().events.find((e) => e.eventId === 'codex-reset-cn:legacy-0923');
+  assert.equal(backfilled?.auxReview?.level, 'L0');
+  assert.equal(backfilled?.auxReview?.confidence, 92);
+  assert.equal(backfilled?.auxReview?.summary, '旧 activeReport 回填：今天不会重置');
+
+  // Panel HTML renders aux review card section
+  const panelHtml = readFileSync(new URL('./panel/index.html', import.meta.url), 'utf8');
+  assert.match(panelHtml, /policy-aux-review/);
+  assert.match(panelHtml, /辅会话已评判/);
+  assert.match(panelHtml, /保存并交辅会话整理/);
+  assert.match(panelHtml, /波动与情报先交辅会话二次判定/);
 });
 
 test('R2: dual-dimension originalLevel/expired fields + R1-P1-1..P1-6 regressions', async () => {
@@ -4679,4 +4883,128 @@ test('STOP-PATCH: two-phase single-path + Fail-Closed + L2/L3 permanent jump ret
   assert.equal(dualAfter.expired, true);
   assert.equal(dualAfter.originalLevel, 'L3');
   assert.equal(dualAfter.originalConfidence, 90);
+});
+
+test('cold-start guard: unloaded/empty/stale pools never report exhausted or fire main/aux alerts even when q1 is blocked', async () => {
+  const q1Blocked = { gptBlocked: true, status: 'blocked', lastCheckedAt: BASE_NOW, routingStatus: { linked: true } };
+  const emptyCodex = { platform: 'codex', updatedAt: null, accounts: [], q1: q1Blocked };
+  const emptyAgy = { platform: 'antigravity', updatedAt: null, accounts: [] };
+
+  // 1) Pure evaluation: empty snapshot with null updatedAt and blocked q1 stays healthy
+  const resEmpty = evaluatePoolMonitor({
+    codexState: emptyCodex,
+    antigravityState: emptyAgy,
+    now: BASE_NOW,
+  });
+  assert.equal(resEmpty.health, 'healthy');
+  assert.equal(resEmpty.healthLabel, '双池正常');
+  assert.equal(resEmpty.platforms.codex.eligibleCount, 0);
+  assert.equal(resEmpty.platforms.codex.stale, true);
+  assert.ok(resEmpty.highlights.some((h) => h.includes('Codex 账号列表加载中（或未配置）')));
+  assert.ok(resEmpty.highlights.some((h) => h.includes('AGY 账号列表加载中（或未配置）')));
+  assert.equal(resEmpty.highlights.some((h) => h.includes('当前无可用账号')), false);
+
+  // 2) Stale snapshot (even with zero-quota accounts) stays healthy and suppresses alerts
+  const staleZeroCodex = {
+    platform: 'codex',
+    updatedAt: BASE_NOW - 2 * HOUR,
+    accounts: [makeAccount('c-stale', 0, 0, { planType: 'plus', updatedAt: BASE_NOW - 2 * HOUR })],
+    q1: q1Blocked,
+  };
+  const resStale = evaluatePoolMonitor({
+    codexState: staleZeroCodex,
+    antigravityState: emptyAgy,
+    now: BASE_NOW,
+  });
+  assert.equal(resStale.health, 'healthy');
+  assert.equal(resStale.platforms.codex.stale, true);
+
+  // 3) Live alert loop with pre-seeded deliveredFlags: 0 main pushes and 0 aux wakes for empty/stale pools (both aux-gate on and off)
+  for (const auxAutoWake of [true, false]) {
+    const mainSends = [];
+    const auxSends = [];
+    const store = makeMemoryStorage({
+      'rotator-policy-config': {
+        enabled: true,
+        pushEnabled: true,
+        mainBotName: 'main',
+        mainChatId: 'chat-m',
+        auxAutoWake,
+        auxBotName: 'aux',
+        auxChatId: 'chat-a',
+        auxDailySweepCount: 0,
+      },
+      'rotator-policy-state': {
+        health: 'healthy',
+        updatedAt: BASE_NOW - MINUTE,
+        observedFlags: { codexExhausted: false, agyExhausted: false, q1Blocked: false },
+        deliveredFlags: { codexExhausted: false, agyExhausted: false, q1Blocked: false, deliveredIntelMap: {} },
+      },
+    });
+    let codexCur = emptyCodex;
+    let agyCur = emptyAgy;
+    const disp = createSessionDispatcher({
+      storage: store,
+      now: () => BASE_NOW,
+      getConfig: () => ({
+        enabled: true,
+        pushEnabled: true,
+        mainBotName: 'main',
+        mainChatId: 'chat-m',
+        auxAutoWake,
+        auxBotName: 'aux',
+        auxChatId: 'chat-a',
+        auxDailySweepCount: 0,
+        pushCooldownMinutes: 15,
+        maxDailyPushes: 10,
+        maxDailyAutoAuxWakes: 10,
+      }),
+      execOrca: async (args, opts) => {
+        const toIdx = args.indexOf('--to');
+        const to = toIdx >= 0 ? args[toIdx + 1] : '';
+        const body = opts?.stdin ?? '';
+        if (to === 'bot:main') mainSends.push(body);
+        if (to === 'bot:aux') auxSends.push(body);
+        return { delivered: true };
+      },
+    });
+    const mon = createPoolMonitor({
+      storage: store,
+      codex: { read: async () => codexCur },
+      antigravity: { read: async () => agyCur },
+      dispatcher: disp,
+      snapshotPath: null,
+      now: () => BASE_NOW,
+    });
+    await mon.ready;
+
+    // Empty cold-start snapshot
+    await mon.evaluate({ allowDispatch: true });
+    assert.equal(mainSends.length, 0, `auxAutoWake=${auxAutoWake}: empty pool must not push main`);
+    assert.equal(auxSends.length, 0, `auxAutoWake=${auxAutoWake}: empty pool must not wake aux`);
+
+    // Stale zero-quota snapshot
+    codexCur = staleZeroCodex;
+    await mon.evaluate({ allowDispatch: true });
+    assert.equal(mainSends.length, 0, `auxAutoWake=${auxAutoWake}: stale pool must not push main`);
+    assert.equal(auxSends.length, 0, `auxAutoWake=${auxAutoWake}: stale pool must not wake aux`);
+
+    // Real fresh zero-quota snapshot MUST still escalate (aux when gated, main when fallback)
+    codexCur = makeState([makeAccount('c-real', 0, 0, { planType: 'plus', updatedAt: BASE_NOW })], { q1: q1Blocked, at: BASE_NOW });
+    agyCur = makeState([makeAccount('g-real', 80, 80, { planType: 'Google AI Pro', updatedAt: BASE_NOW })], { at: BASE_NOW });
+    const liveEval = await mon.evaluate({ allowDispatch: true });
+    assert.equal(liveEval.health, 'critical');
+    if (auxAutoWake) {
+      assert.equal(mainSends.length, 0);
+      assert.equal(auxSends.length, 1);
+      assert.match(auxSends[0], /codex_exhausted/);
+      assert.match(auxSends[0], /q1_blocked/);
+    } else {
+      assert.equal(auxSends.length, 0);
+      assert.equal(mainSends.length, 2);
+      assert.ok(mainSends.some((s) => /均余降至 0（无可用号）/.test(s)));
+      assert.ok(mainSends.some((s) => /q1 降智已熔断/.test(s)));
+    }
+    mon.dispose();
+  }
 });

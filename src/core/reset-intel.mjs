@@ -14,6 +14,8 @@ const INTEL_RULES_VERSION = 4;
 const INTEL_EVENTS_LIMIT = 25;
 const LOCAL_JUMPS_LIMIT = 10;
 const REVIEWED_IDS_LIMIT = 120;
+const EVENT_REVIEWS_LIMIT = 100;
+const AUX_REVIEW_MAX_AGE_MS = 24 * HOUR_MS;
 const SUMMARY_MAX_LEN = 280;
 const CODEX_SUMMARY_MAX_LEN = 160;
 const SITE_NOTE_RE = /【本站注】[\s\S]*$/;
@@ -1335,6 +1337,7 @@ export function createResetIntel({
   let clearGeneration = { codex: 0, antigravity: 0 };
   let lastSeenAccounts = { codex: {}, antigravity: {} };
   let reviewedEventIds = [];
+  let eventReviews = {}; // { [eventId]: { level, mode, confidence, summary, sourceUrl, judgedAt, expiresAt, targetResetAt } }
   let dispatchedAuxEvents = {}; // { [eventId]: dispatchedAtMs }
   let averages = {};
   let sources = INTEL_SOURCES.map((s) => ({
@@ -1370,6 +1373,50 @@ export function createResetIntel({
     dispatchedAuxEvents = pruneDispatchedObject(dispatchedAuxEvents);
   }
 
+  function pruneEventReviewsObject(map) {
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return {};
+    const entries = Object.entries(map)
+      .filter(([id, rev]) => Boolean(id) && rev && typeof rev === 'object' && normalizeLevel(rev.level))
+      .sort((a, b) => (Number(b[1].judgedAt) || 0) - (Number(a[1].judgedAt) || 0))
+      .slice(0, EVENT_REVIEWS_LIMIT);
+    return Object.fromEntries(entries);
+  }
+
+  function isFreshForAuxReview(ev, at = now()) {
+    if (!ev || typeof ev !== 'object') return false;
+    if (ev.source === 'local_jump') return false;
+    if (ev.expired === true) return false;
+    const pubAt = parseTimestamp(ev.publishedAt ?? ev.at);
+    if (!Number.isFinite(pubAt)) return false;
+    const ageMs = at - pubAt;
+    if (ageMs < -MAX_FUTURE_SKEW_MS || ageMs > AUX_REVIEW_MAX_AGE_MS) return false;
+    if (Number.isFinite(ev.targetResetAt) && ev.targetResetAt <= at) return false;
+    if (Number.isFinite(ev.expiresAt) && ev.expiresAt <= at) return false;
+    return true;
+  }
+
+  function findMatchingEventForReview(provider, { eventId = '', sourceUrl = null, basedOnEventAt = null } = {}, eventList = events) {
+    if (!Array.isArray(eventList) || eventList.length === 0) return null;
+    if (eventId) {
+      const byId = eventList.find((ev) => ev?.provider === provider && (ev.eventId === eventId || ev.id === eventId));
+      if (byId) return byId;
+    }
+    const safeUrl = sanitizeSafeUrl(sourceUrl);
+    if (safeUrl) {
+      const byUrl = eventList.find((ev) => ev?.provider === provider && sanitizeSafeUrl(ev.url) === safeUrl);
+      if (byUrl) return byUrl;
+    }
+    if (Number.isFinite(basedOnEventAt)) {
+      const byTime = eventList.find((ev) => {
+        if (ev?.provider !== provider) return false;
+        const pubAt = parseTimestamp(ev.publishedAt ?? ev.at);
+        return Number.isFinite(pubAt) && pubAt === basedOnEventAt;
+      });
+      if (byTime) return byTime;
+    }
+    return null;
+  }
+
   function buildStoragePayload({
     nextLastFetchedAt = lastFetchedAt,
     nextEvents = events,
@@ -1380,11 +1427,13 @@ export function createResetIntel({
     nextClearGeneration = clearGeneration,
     nextLastSeenAccounts = lastSeenAccounts,
     nextReviewedEventIds = reviewedEventIds,
+    nextEventReviews = eventReviews,
     nextDispatchedAuxEvents = dispatchedAuxEvents,
     nextAverages = averages,
     nextSources = sources,
   } = {}) {
     const prunedDispatched = pruneDispatchedObject(nextDispatchedAuxEvents);
+    const prunedReviews = pruneEventReviewsObject(nextEventReviews);
     return {
       rulesVersion: INTEL_RULES_VERSION,
       lastFetchedAt: nextLastFetchedAt,
@@ -1399,6 +1448,7 @@ export function createResetIntel({
       clearGeneration: nextClearGeneration,
       lastSeenAccounts: nextLastSeenAccounts,
       reviewedEventIds: nextReviewedEventIds.slice(-REVIEWED_IDS_LIMIT),
+      eventReviews: prunedReviews,
       dispatchedAuxEvents: prunedDispatched,
       dispatchedAuxEventIds: Object.keys(prunedDispatched).slice(-REVIEWED_IDS_LIMIT),
       averages: nextAverages,
@@ -1576,6 +1626,65 @@ export function createResetIntel({
         .filter((x) => typeof x === 'string' && x)
         .map((id) => eventIdMap.get(id) ?? sanitizeSafeExternalId(id, 'aux'))
         .slice(-REVIEWED_IDS_LIMIT);
+    }
+    if (saved.eventReviews && typeof saved.eventReviews === 'object' && !Array.isArray(saved.eventReviews)) {
+      const mapped = {};
+      for (const [id, rev] of Object.entries(saved.eventReviews)) {
+        if (!id || !rev || typeof rev !== 'object') continue;
+        const lvl = normalizeLevel(rev.level);
+        if (!lvl) continue;
+        const mappedId = eventIdMap.get(id) ?? id;
+        mapped[mappedId] = {
+          level: lvl,
+          mode: normalizeMode(rev.mode) || defaultModeForLevel(lvl),
+          confidence: clampNumber(rev.confidence, 0, 100, defaultConfidenceForLevel(lvl)),
+          summary: cleanRedactedText(rev.summary || '', SUMMARY_MAX_LEN),
+          sourceUrl: sanitizeSafeUrl(rev.sourceUrl),
+          judgedAt: Number.isFinite(rev.judgedAt) ? rev.judgedAt : bootAt,
+          expiresAt: Number.isFinite(rev.expiresAt) ? rev.expiresAt : null,
+          targetResetAt: Number.isFinite(rev.targetResetAt) ? rev.targetResetAt : null,
+        };
+      }
+      eventReviews = pruneEventReviewsObject(mapped);
+    }
+    // Backfill eventReviews from validated activeReports (or recent rulesVersion>=3 reports that aged out) when matching event lacks a review entry.
+    if (saved.activeReports && typeof saved.activeReports === 'object') {
+      const savedRulesVersion = Number(saved.rulesVersion) || 0;
+      const nextReviews = { ...eventReviews };
+      for (const p of ['codex', 'antigravity']) {
+        const rawRep = saved.activeReports[p];
+        let srcRep = activeReports[p];
+        if (!srcRep && savedRulesVersion >= 3 && rawRep && typeof rawRep === 'object') {
+          const basisAt = parseTimestamp(rawRep.basedOnEventAt ?? rawRep.reportedAt);
+          if (Number.isFinite(basisAt) && (bootAt - basisAt) >= -MAX_FUTURE_SKEW_MS && (bootAt - basisAt) <= 48 * HOUR_MS) {
+            srcRep = rawRep;
+          }
+        }
+        if (!srcRep || typeof srcRep !== 'object') continue;
+        const lvl = normalizeLevel(srcRep.level);
+        if (!lvl) continue;
+        const mappedEventId = srcRep.eventId
+          ? (eventIdMap.get(srcRep.eventId) ?? sanitizeSafeExternalId(srcRep.eventId, 'aux'))
+          : '';
+        const matched = findMatchingEventForReview(p, {
+          eventId: mappedEventId,
+          sourceUrl: srcRep.sourceUrl,
+          basedOnEventAt: parseTimestamp(srcRep.basedOnEventAt),
+        }, events);
+        if (matched && !nextReviews[matched.eventId]) {
+          nextReviews[matched.eventId] = {
+            level: lvl,
+            mode: normalizeMode(srcRep.mode) || defaultModeForLevel(lvl),
+            confidence: clampNumber(srcRep.confidence, 0, 100, defaultConfidenceForLevel(lvl)),
+            summary: cleanRedactedText(srcRep.summary || '', SUMMARY_MAX_LEN),
+            sourceUrl: sanitizeSafeUrl(srcRep.sourceUrl),
+            judgedAt: Number.isFinite(srcRep.reportedAt) ? srcRep.reportedAt : bootAt,
+            expiresAt: Number.isFinite(srcRep.expiresAt) ? srcRep.expiresAt : null,
+            targetResetAt: Number.isFinite(srcRep.targetResetAt) ? srcRep.targetResetAt : null,
+          };
+        }
+      }
+      eventReviews = pruneEventReviewsObject(nextReviews);
     }
     if (saved.dispatchedAuxEvents && typeof saved.dispatchedAuxEvents === 'object' && !Array.isArray(saved.dispatchedAuxEvents)) {
       dispatchedAuxEvents = {};
@@ -1902,10 +2011,10 @@ export function createResetIntel({
         }
       }
 
-      const rawEventId = cleanText(input.eventId);
+      const rawEventId = cleanText(input.basedOnEventId || input.eventId);
       let matchedEvent = null;
       if (rawEventId) {
-        const anyMatch = events.find((ev) => ev?.eventId === rawEventId) || null;
+        const anyMatch = events.find((ev) => ev?.eventId === rawEventId || (ev?.provider === provider && ev?.id === rawEventId)) || null;
         if (anyMatch && anyMatch.provider !== provider) {
           onLog(`辅会话研判被拒（跨平台 eventId）：${provider} != ${anyMatch.provider}`);
           return { success: false, accepted: false, applied: false, reason: 'cross_platform_event_id' };
@@ -2073,13 +2182,40 @@ export function createResetIntel({
       // Persist local copies FIRST without mutating memory; NEVER mutate events[].
       if (disposed) return { success: false, accepted: false, applied: false, code: 'disposed', reason: '已停止' };
       const nextActiveReports = { ...liveActiveReports, [provider]: report };
-      const nextReviewedEventIds = reviewedEventIds.includes(eventId)
-        ? reviewedEventIds
-        : [...reviewedEventIds, eventId].slice(-REVIEWED_IDS_LIMIT);
+      const reviewTargetEvent = matchedEvent || findMatchingEventForReview(provider, {
+        eventId: rawEventId,
+        sourceUrl,
+        basedOnEventAt: evidenceAt,
+      }, events);
+      const reviewKey = reviewTargetEvent?.eventId || '';
+      const nextEventReviews = reviewKey
+        ? pruneEventReviewsObject({
+            ...eventReviews,
+            [reviewKey]: {
+              level,
+              mode,
+              confidence,
+              summary,
+              sourceUrl,
+              judgedAt: at,
+              expiresAt: Number.isFinite(expiresAt) ? expiresAt : null,
+              targetResetAt: Number.isFinite(targetResetAt) ? targetResetAt : null,
+            },
+          })
+        : eventReviews;
+      const reviewIdsToAdd = [eventId, reviewKey].filter(Boolean);
+      let nextReviewedEventIds = reviewedEventIds;
+      for (const rid of reviewIdsToAdd) {
+        if (!nextReviewedEventIds.includes(rid)) {
+          nextReviewedEventIds = [...nextReviewedEventIds, rid];
+        }
+      }
+      nextReviewedEventIds = nextReviewedEventIds.slice(-REVIEWED_IDS_LIMIT);
       try {
         await storage?.set?.(INTEL_STORAGE_KEY, buildStoragePayload({
           nextActiveReports,
           nextReviewedEventIds,
+          nextEventReviews,
         }));
       } catch {
         if (disposed) return { success: false, accepted: false, applied: false, code: 'disposed', reason: '已停止' };
@@ -2090,6 +2226,7 @@ export function createResetIntel({
       if (disposed) return { success: false, accepted: false, applied: false, code: 'disposed', reason: '已停止' };
       activeReports = nextActiveReports;
       reviewedEventIds = nextReviewedEventIds;
+      eventReviews = nextEventReviews;
       onLog(`辅会话研判落盘：${provider} → ${level}/${mode}（${confidence}分）`);
       onChanged();
       return { success: true, accepted: true, applied: true, report };
@@ -2281,39 +2418,57 @@ export function createResetIntel({
     return picked;
   }
 
-  function getUnreviewedAuxEvents(at = now(), { includeRuleL3 = false } = {}) {
+  function getUnreviewedAuxEvents(at = now(), { includeRuleL3 = false, includeAllFresh = false } = {}) {
     pruneExpired(at);
     return events.filter((ev) => {
       if (ev?.expired === true) return false;
-      const isRuleUnverifiedL3 = includeRuleL3
-        && ev?.level === 'L3'
-        && ev?.mode === 'sprint'
-        && ev?.source !== 'local_jump'
-        && ev?.judgedBy !== 'aux'
-        && ev?.judgedBy !== 'local_jump';
-      if (ev?.needsAuxReview !== true && !isRuleUnverifiedL3) return false;
-      if (Number.isFinite(ev.expiresAt) && ev.expiresAt <= at) return false;
-      if (Number.isFinite(ev.targetResetAt) && ev.targetResetAt <= at) return false;
+      const freshForReview = isFreshForAuxReview(ev, at);
+      if (includeAllFresh) {
+        if (!freshForReview) return false;
+      } else {
+        const isRuleUnverifiedL3 = includeRuleL3
+          && ev?.level === 'L3'
+          && ev?.mode === 'sprint'
+          && ev?.source !== 'local_jump'
+          && ev?.judgedBy !== 'aux'
+          && ev?.judgedBy !== 'local_jump';
+        if (ev?.needsAuxReview !== true && !isRuleUnverifiedL3) return false;
+        if (Number.isFinite(ev.expiresAt) && ev.expiresAt <= at) return false;
+        if (Number.isFinite(ev.targetResetAt) && ev.targetResetAt <= at) return false;
+      }
+      if (eventReviews[ev.eventId] || (ev.id && eventReviews[ev.id])) return false;
       if (reviewedEventIds.includes(ev.eventId)) return false;
       const evAt = parseTimestamp(ev.publishedAt ?? ev.at);
       const providerClearedAt = clearedAt[ev.provider];
       if (Number.isFinite(providerClearedAt) && (evAt === null || evAt <= providerClearedAt)) return false;
-      const activeRep = activeReports[ev.provider];
-      if (activeRep && (!Number.isFinite(activeRep.expiresAt) || activeRep.expiresAt > at)) {
-        const repBasisAt = Number.isFinite(activeRep.basedOnEventAt)
-          ? activeRep.basedOnEventAt
-          : (Number.isFinite(activeRep.reportedAt) ? activeRep.reportedAt : null);
-        if (Number.isFinite(repBasisAt) && Number.isFinite(evAt) && repBasisAt >= evAt) return false;
+      if (!includeAllFresh) {
+        const activeRep = activeReports[ev.provider];
+        if (activeRep && (!Number.isFinite(activeRep.expiresAt) || activeRep.expiresAt > at)) {
+          const repBasisAt = Number.isFinite(activeRep.basedOnEventAt)
+            ? activeRep.basedOnEventAt
+            : (Number.isFinite(activeRep.reportedAt) ? activeRep.reportedAt : null);
+          if (Number.isFinite(repBasisAt) && Number.isFinite(evAt) && repBasisAt >= evAt) return false;
+        }
       }
       const lastJumpAt = resolveLastJumpAt(ev.provider, at, localJumps, lastLocalJumpAtByPlatform);
-      if (Number.isFinite(lastJumpAt) && lastJumpAt <= at && Number.isFinite(evAt) && lastJumpAt > evAt) return false;
-      const latestAt = latestPlatformBaselineAt(ev.provider, at);
-      const keepActiveFutureTarget = isRuleUnverifiedL3
-        && Number.isFinite(ev.targetResetAt)
-        && ev.targetResetAt > at
-        && Number.isFinite(latestAt)
-        && latestAt < ev.targetResetAt;
-      if (Number.isFinite(evAt) && Number.isFinite(latestAt) && evAt < latestAt && !keepActiveFutureTarget) return false;
+      if ((ev.level === 'L3' || ev.level === 'L2') && Number.isFinite(lastJumpAt) && lastJumpAt <= at && Number.isFinite(evAt) && lastJumpAt > evAt) {
+        return false;
+      }
+      if (!includeAllFresh) {
+        const isRuleUnverifiedL3 = includeRuleL3
+          && ev?.level === 'L3'
+          && ev?.mode === 'sprint'
+          && ev?.source !== 'local_jump'
+          && ev?.judgedBy !== 'aux'
+          && ev?.judgedBy !== 'local_jump';
+        const latestAt = latestPlatformBaselineAt(ev.provider, at);
+        const keepActiveFutureTarget = isRuleUnverifiedL3
+          && Number.isFinite(ev.targetResetAt)
+          && ev.targetResetAt > at
+          && Number.isFinite(latestAt)
+          && latestAt < ev.targetResetAt;
+        if (Number.isFinite(evAt) && Number.isFinite(latestAt) && evAt < latestAt && !keepActiveFutureTarget) return false;
+      }
       const dispatchedAt = dispatchedAuxEvents[ev.eventId];
       if (Number.isFinite(dispatchedAt) && (at - dispatchedAt) < AUX_REDISPATCH_BACKOFF_MS) return false;
       return true;
@@ -2378,6 +2533,45 @@ export function createResetIntel({
             projected = { ...ev, level: 'L1', mode: 'none', confidence: 50, expiresAt: null, expired: true, expiredReason: 'ttl_expired' };
           }
         }
+        const rawRev = eventReviews[ev?.eventId] || (ev?.id ? eventReviews[ev.id] : null);
+        const auxReview = rawRev
+          ? {
+              level: rawRev.level,
+              mode: rawRev.mode,
+              confidence: rawRev.confidence,
+              summary: redactSensitiveText(rawRev.summary),
+              sourceUrl: sanitizeSafeUrl(rawRev.sourceUrl),
+              judgedAt: rawRev.judgedAt ?? null,
+              expiresAt: rawRev.expiresAt ?? null,
+              targetResetAt: rawRev.targetResetAt ?? null,
+            }
+          : null;
+        if (auxReview && !projected?.expired) {
+          const revExpired = (Number.isFinite(auxReview.targetResetAt) && auxReview.targetResetAt <= at)
+            || (Number.isFinite(auxReview.expiresAt) && auxReview.expiresAt <= at);
+          if (revExpired) {
+            projected = {
+              ...projected,
+              level: 'L1',
+              mode: 'none',
+              confidence: 50,
+              expiresAt: null,
+              expired: true,
+              expiredReason: Number.isFinite(auxReview.targetResetAt) && auxReview.targetResetAt <= at ? 'passed_target' : 'ttl_expired',
+              judgedBy: 'aux',
+            };
+          } else {
+            projected = {
+              ...projected,
+              level: auxReview.level,
+              mode: auxReview.mode,
+              confidence: auxReview.confidence,
+              expiresAt: auxReview.expiresAt,
+              targetResetAt: Number.isFinite(auxReview.targetResetAt) ? auxReview.targetResetAt : projected.targetResetAt,
+              judgedBy: 'aux',
+            };
+          }
+        }
         return {
           ...projected,
           originalLevel: origLevel,
@@ -2385,12 +2579,20 @@ export function createResetIntel({
           originalConfidence: origConf,
           expired: Boolean(projected?.expired),
           expiredReason: projected?.expiredReason ?? null,
+          auxReview,
           url: sanitizeSafeUrl(projected?.url),
           title: redactSensitiveText(projected?.title),
           note: redactSensitiveText(projected?.note),
           summary: redactSensitiveText(projected?.summary),
         };
       }),
+      eventReviews: Object.fromEntries(
+        Object.entries(eventReviews).map(([id, rev]) => [id, {
+          ...rev,
+          summary: redactSensitiveText(rev.summary),
+          sourceUrl: sanitizeSafeUrl(rev.sourceUrl),
+        }]),
+      ),
       lastLocalJumpAtByPlatform: { ...lastLocalJumpAtByPlatform },
       localJumps: localJumps.map((j) => ({
         ...j,
