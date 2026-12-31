@@ -1406,7 +1406,13 @@ export function createResetIntel({
     const safeUrl = sanitizeSafeUrl(sourceUrl);
     if (safeUrl) {
       const byUrl = eventList.filter((ev) => ev?.provider === provider && sanitizeSafeUrl(ev.url) === safeUrl);
-      if (byUrl.length === 1) return byUrl[0];
+      if (byUrl.length === 1) {
+        const pubAt = parseTimestamp(byUrl[0].publishedAt ?? byUrl[0].at);
+        if (Number.isFinite(basedOnEventAt) && Number.isFinite(pubAt) && pubAt !== basedOnEventAt) {
+          return null;
+        }
+        return byUrl[0];
+      }
       if (byUrl.length > 1) return null;
     }
     if (Number.isFinite(basedOnEventAt)) {

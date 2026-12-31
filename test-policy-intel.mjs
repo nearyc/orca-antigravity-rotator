@@ -5151,6 +5151,21 @@ test('R2 P1-1..P1-5: earlier-post review decoupled, strict no cross-post, mid-lo
   assert.equal(conflictUrlRes.eventReviewApplied, false);
   assert.equal(crossIntel.snapshot().events.find((e) => e.eventId === 'codex-reset-cn:post-solo')?.auxReview, null);
 
+  const conflictTimeWithUrlRes = await crossIntel.reportIntel({
+    provider: 'codex',
+    basedOnEventAt: new Date(tSame).toISOString(),
+    sourceUrl: 'https://x.com/tibo/status/solo',
+    level: 'L1',
+    mode: 'none',
+    summary: '时间与 URL 冲突不串挂',
+  });
+  assert.notEqual(conflictTimeWithUrlRes.eventReviewApplied, true);
+  assert.equal(crossIntel.snapshot().events.find((e) => e.eventId === 'codex-reset-cn:post-solo')?.auxReview, null);
+  assert.ok(
+    crossIntel.getUnreviewedAuxEvents(tNow, { includeAllFresh: true }).some((e) => e.eventId === 'codex-reset-cn:post-solo'),
+    'post-solo must remain unreviewed when conflicting basedOnEventAt + sourceUrl is rejected',
+  );
+
   // ③ R1-P1-3: mid-loop switch to aux auto-gate immediately stops remaining direct main pushes without swallowing alert
   {
     const store = makeMemoryStorage({
