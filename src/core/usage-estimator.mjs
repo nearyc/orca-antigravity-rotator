@@ -1,12 +1,54 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
 
 const DAY_MS = 86_400_000;
 const MIN_WEEKLY_TOKENS = 10_000_000;
 const MAX_WEEKLY_TOKENS = 5_000_000_000;
 const SCAN_CACHE_FILE_RE = /^scan-cache-v6-.*\.sqlite$/;
+const DB_FILE_RE = /\.db$/;
 const USAGE_WORKER_URL = new URL('./usage-worker.mjs', import.meta.url);
+const PROTO_TOP_WANT = new Set([1, 2]);
+const PROTO_F1_WANT = new Set([4, 17, 19, 20, 21]);
+const PROTO_KV_WANT = new Set([1, 2]);
+const PROTO_F17_WANT = new Set([2]);
+const PROTO_TS_WANT = new Set([1]);
+const PROTO_TSN_WANT = new Set([1, 2]);
+const MIN_VALID_EPOCH_SEC = 1_500_000_000;
+const MAX_VALID_EPOCH_SEC = 2_500_000_000;
+const CACHE_MTIME_TOLERANCE_MS = 5_000;
+const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
+
+export const AGY_USAGE_REFRESH_MS = 10 * 60 * 1000;
+export const AGY_USAGE_MANUAL_THROTTLE_MS = 30 * 1000;
+
+export function resolveAgySessionDirs({
+  home = homedir(),
+  env = process.env,
+  platform = process.platform,
+} = {}) {
+  const dirs = [];
+  if (platform === 'win32') {
+    const appData = env?.APPDATA || join(home, 'AppData', 'Roaming');
+    dirs.push(join(appData, 'orca', 'agy-sessions'));
+  } else if (platform === 'darwin') {
+    dirs.push(join(home, 'Library', 'Application Support', 'orca', 'agy-sessions'));
+  } else {
+    const xdgConfig = env?.XDG_CONFIG_HOME || join(home, '.config');
+    dirs.push(join(xdgConfig, 'orca', 'agy-sessions'));
+  }
+  dirs.push(join(home, '.gemini', 'antigravity', 'conversations'));
+  return dirs;
+}
+
+export function createAgyLiveScannerState() {
+  return {
+    dayKey: null,
+    files: new Map(),
+    scanCaches: new Map(),
+  };
+}
 
 export const DEFAULT_QUOTA_CALIBRATION = Object.freeze({
   codexPlusWeeklyTokens: 140_000_000,   // 1.4 亿 Astra / 周（可调范围 10M ~ 5000M）
@@ -363,6 +405,492 @@ function classifyScanModel(modelName) {
   return 'other';
 }
 
+function statDbWithWal(filePath, hasWal = true) {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return null;
+    let walMtimeMs = 0;
+    let walSize = 0;
+    if (hasWal) {
+      try {
+        const walSt = statSync(`${filePath}-wal`);
+        if (walSt.isFile()) {
+          walMtimeMs = walSt.mtimeMs;
+          walSize = walSt.size;
+        }
+      } catch { /* No WAL sidecar file. */ }
+    }
+    return {
+      dbMtimeMs: st.mtimeMs,
+      dbSize: st.size,
+      walMtimeMs,
+      walSize,
+      effectiveMtimeMs: Math.max(st.mtimeMs, walMtimeMs),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sameDbSig(a, b) {
+  return Boolean(
+    a && b
+    && a.dbMtimeMs === b.dbMtimeMs
+    && a.dbSize === b.dbSize
+    && a.walMtimeMs === b.walMtimeMs
+    && a.walSize === b.walSize,
+  );
+}
+
+function readProtoVarint(buf, offset, end = buf.length) {
+  let result = 0n;
+  let shift = 0n;
+  let pos = offset;
+  while (pos < end) {
+    const byte = buf[pos++];
+    result |= BigInt(byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) return { val: result, pos };
+    shift += 7n;
+    if (shift > 70n) return null;
+  }
+  return null;
+}
+
+function bigToSafeNonNeg(big) {
+  if (big < 0n || big > MAX_SAFE_BIG) return null;
+  return Number(big);
+}
+
+function skipAndCollectProtoFields(buf, start, end, wantSet = null) {
+  const out = [];
+  let pos = start;
+  while (pos < end) {
+    const tag = readProtoVarint(buf, pos, end);
+    if (!tag) return null;
+    pos = tag.pos;
+    const fieldNumBig = tag.val >> 3n;
+    const wireType = Number(tag.val & 0x7n);
+    if (fieldNumBig <= 0n || fieldNumBig > MAX_SAFE_BIG) return null;
+    const f = Number(fieldNumBig);
+    if (wireType === 0) {
+      const v = readProtoVarint(buf, pos, end);
+      if (!v) return null;
+      pos = v.pos;
+      if (!wantSet || wantSet.has(f)) {
+        const num = bigToSafeNonNeg(v.val);
+        out.push({ f, w: 0, v: num });
+      }
+    } else if (wireType === 1) {
+      if (pos + 8 > end) return null;
+      pos += 8;
+    } else if (wireType === 2) {
+      const len = readProtoVarint(buf, pos, end);
+      if (!len) return null;
+      pos = len.pos;
+      const n = bigToSafeNonNeg(len.val);
+      if (n === null || pos + n > end) return null;
+      if (!wantSet || wantSet.has(f)) {
+        out.push({ f, w: 2, start: pos, end: pos + n });
+      }
+      pos += n;
+    } else if (wireType === 5) {
+      if (pos + 4 > end) return null;
+      pos += 4;
+    } else {
+      return null;
+    }
+  }
+  return out;
+}
+
+function toProtoBuffer(raw) {
+  if (!raw) return null;
+  if (Buffer.isBuffer(raw)) return raw;
+  if (raw instanceof Uint8Array) {
+    return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  return null;
+}
+
+function parseUsageSubmessage(buf, start, end) {
+  const items = skipAndCollectProtoFields(buf, start, end, null);
+  if (!items) return null;
+  let inputTokens = 0;
+  let totalOutFallback = 0;
+  let cacheReadTokens = 0;
+  let thinkingTokens = 0;
+  let outputTokens = 0;
+  const cacheWriteTokens = 0;
+  let hasAny = false;
+  for (let i = 0; i < items.length; i += 1) {
+    const it = items[i];
+    if (it.w !== 0) continue;
+    const val = it.v ?? 0;
+    if (it.f === 2) { inputTokens = val; hasAny = true; }
+    else if (it.f === 3) { totalOutFallback = val; hasAny = true; }
+    else if (it.f === 5) { cacheReadTokens = val; hasAny = true; }
+    else if (it.f === 9) { thinkingTokens = val; hasAny = true; }
+    else if (it.f === 10) { outputTokens = val; hasAny = true; }
+  }
+  if (!hasAny) return null;
+  if (outputTokens === 0 && thinkingTokens === 0 && totalOutFallback > 0) {
+    outputTokens = totalOutFallback;
+  }
+  return { inputTokens, outputTokens, thinkingTokens, cacheReadTokens, cacheWriteTokens };
+}
+
+function parseStepTimestampMs(raw) {
+  const buf = toProtoBuffer(raw);
+  if (!buf || buf.length === 0) return null;
+  const items = skipAndCollectProtoFields(buf, 0, buf.length, PROTO_TS_WANT);
+  if (!items) return null;
+  for (let i = 0; i < items.length; i += 1) {
+    const it = items[i];
+    if (it.w !== 2) continue;
+    const sub = skipAndCollectProtoFields(buf, it.start, it.end, PROTO_TSN_WANT);
+    if (!sub) continue;
+    let sec = null;
+    let nanos = 0;
+    for (let j = 0; j < sub.length; j += 1) {
+      const s = sub[j];
+      if (s.w !== 0) continue;
+      if (s.f === 1) sec = s.v;
+      else if (s.f === 2) nanos = s.v ?? 0;
+    }
+    if (sec !== null && sec >= MIN_VALID_EPOCH_SEC && sec <= MAX_VALID_EPOCH_SEC) {
+      return sec * 1000 + Math.floor(nanos / 1_000_000);
+    }
+  }
+  return null;
+}
+
+function parseGenMetadataRecord(raw, fallbackConvId = '') {
+  const buf = toProtoBuffer(raw);
+  if (!buf || buf.length === 0) return { ok: false };
+  const top = skipAndCollectProtoFields(buf, 0, buf.length, PROTO_TOP_WANT);
+  if (!top) return { ok: false };
+
+  let stepIdx = null;
+  let f1 = null;
+  for (let i = 0; i < top.length; i += 1) {
+    const it = top[i];
+    if (it.f === 2 && stepIdx === null) {
+      if (it.w === 2) {
+        const first = readProtoVarint(buf, it.start, it.end);
+        if (first) stepIdx = bigToSafeNonNeg(first.val);
+      } else if (it.w === 0) {
+        stepIdx = it.v;
+      }
+    } else if (it.f === 1 && it.w === 2) {
+      f1 = it;
+    }
+  }
+  if (!f1) return { ok: false };
+
+  const f1Items = skipAndCollectProtoFields(buf, f1.start, f1.end, PROTO_F1_WANT);
+  if (!f1Items) return { ok: false };
+
+  let usage = null;
+  let usageMalformed = false;
+  let f17 = null;
+  let model = '';
+  let label = '';
+  let modelEnum = '';
+  let requestId = '';
+  let cascadeId = fallbackConvId;
+
+  for (let i = 0; i < f1Items.length; i += 1) {
+    const it = f1Items[i];
+    if (it.f === 4 && it.w === 2 && !usage) {
+      const parsedUsage = parseUsageSubmessage(buf, it.start, it.end);
+      if (parsedUsage) usage = parsedUsage;
+      else usageMalformed = true;
+    } else if (it.f === 17 && it.w === 2) {
+      f17 = it;
+    } else if (it.f === 19 && it.w === 2) {
+      model = buf.subarray(it.start, it.end).toString('utf8').trim();
+    } else if (it.f === 21 && it.w === 2) {
+      label = buf.subarray(it.start, it.end).toString('utf8').trim();
+    } else if (it.f === 20 && it.w === 2) {
+      const kv = skipAndCollectProtoFields(buf, it.start, it.end, PROTO_KV_WANT);
+      if (!kv) continue;
+      let k = '';
+      let v = '';
+      for (let j = 0; j < kv.length; j += 1) {
+        const pair = kv[j];
+        if (pair.w !== 2) continue;
+        if (pair.f === 1) k = buf.subarray(pair.start, pair.end).toString('utf8');
+        else if (pair.f === 2) v = buf.subarray(pair.start, pair.end).toString('utf8').trim();
+      }
+      if (k === 'request_id' && v) requestId = v;
+      else if (k === 'cascade_id' && v) cascadeId = v;
+      else if (k === 'model_enum' && v) modelEnum = v;
+    }
+  }
+
+  if (!usage && f17) {
+    const s17 = skipAndCollectProtoFields(buf, f17.start, f17.end, PROTO_F17_WANT);
+    if (s17) {
+      for (let i = 0; i < s17.length; i += 1) {
+        const u2 = s17[i];
+        if (u2.w === 2) {
+          usage = parseUsageSubmessage(buf, u2.start, u2.end);
+          if (usage) break;
+        }
+      }
+    }
+  }
+
+  if (!usage) return usageMalformed ? { ok: false } : { ok: true, skip: true };
+
+  return {
+    ok: true,
+    skip: false,
+    stepIdx,
+    usage,
+    modelName: model || label || modelEnum || '',
+    requestId,
+    cascadeId,
+  };
+}
+
+function collectAgyLiveDbFiles(roots, start7dMs) {
+  if (!Array.isArray(roots) || roots.length === 0) return { anyRootExists: false, files: [] };
+  const seen = new Set();
+  const files = [];
+  let anyRootExists = false;
+
+  const pushIfRecent = (dbPath, fileName, entryNames) => {
+    const absPath = resolve(dbPath);
+    if (seen.has(absPath)) return;
+    seen.add(absPath);
+    const hasWal = entryNames.has(`${fileName}-wal`);
+    const sig = statDbWithWal(absPath, hasWal);
+    if (!sig || sig.effectiveMtimeMs < start7dMs) return;
+    files.push({
+      path: absPath,
+      uuid: fileName.slice(0, -3),
+      sig,
+    });
+  };
+
+  for (const rawRoot of roots) {
+    if (typeof rawRoot !== 'string' || !rawRoot.trim()) continue;
+    let entries = [];
+    try { entries = readdirSync(rawRoot, { withFileTypes: true }); } catch { continue; }
+    anyRootExists = true;
+    const rootNames = new Set(entries.map((entry) => entry.name));
+    for (const entry of entries) {
+      if (entry.isFile() && DB_FILE_RE.test(entry.name)) {
+        pushIfRecent(join(rawRoot, entry.name), entry.name, rootNames);
+      } else if (entry.isDirectory()) {
+        const convDir = join(rawRoot, entry.name, 'conversations');
+        let convFiles = [];
+        try { convFiles = readdirSync(convDir); } catch { continue; }
+        const convNames = new Set(convFiles);
+        for (const name of convFiles) {
+          if (!DB_FILE_RE.test(name)) continue;
+          pushIfRecent(join(convDir, name), name, convNames);
+        }
+      }
+    }
+  }
+  return { anyRootExists, files };
+}
+
+function pruneRecordsBefore(records, start7dMs) {
+  for (const [k, rec] of records) {
+    if (rec.tsMs < start7dMs) records.delete(k);
+  }
+}
+
+function scanAgyLiveDbs(DatabaseSync, agySessionDirs, {
+  startTodayMs,
+  start7dMs,
+  at,
+  state = null,
+  cacheMaxTsByConv = null,
+} = {}) {
+  const empty = { anyRootExists: false, usedAny: false, partial: false, liveByConv: new Map(), aliasToConv: new Map() };
+  if (!DatabaseSync || !Array.isArray(agySessionDirs) || agySessionDirs.length === 0) return empty;
+
+  const { anyRootExists, files } = collectAgyLiveDbFiles(agySessionDirs, start7dMs);
+  if (!anyRootExists) return empty;
+
+  const activeState = state ?? createAgyLiveScannerState();
+  const seenPaths = new Set();
+  let partial = false;
+  let usedAny = false;
+
+  for (let i = 0; i < files.length; i += 1) {
+    const file = files[i];
+    seenPaths.add(file.path);
+    const prev = activeState.files.get(file.path);
+
+    // Cold-start fast path: skip historical DBs already covered by Cockpit scan-cache-v6.
+    if (
+      !prev
+      && cacheMaxTsByConv
+      && cacheMaxTsByConv.has(file.uuid)
+      && file.sig.effectiveMtimeMs < startTodayMs
+      && file.sig.effectiveMtimeMs <= cacheMaxTsByConv.get(file.uuid) + CACHE_MTIME_TOLERANCE_MS
+    ) {
+      continue;
+    }
+
+    if (prev && sameDbSig(prev, file.sig)) {
+      pruneRecordsBefore(prev.records, start7dMs);
+      if (prev.hadError) partial = true;
+      continue;
+    }
+
+    let db = null;
+    try {
+      db = new DatabaseSync(file.path, { readOnly: true });
+      db.exec('PRAGMA busy_timeout = 500');
+
+      const hasGm = db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gen_metadata' LIMIT 1",
+      ).get();
+      if (!hasGm) {
+        activeState.files.set(file.path, {
+          ...file.sig,
+          lastIdx: -1,
+          maxIdx: -1,
+          convId: file.uuid,
+          aliases: new Set(),
+          records: new Map(),
+          hadError: false,
+        });
+        continue;
+      }
+
+      const maxRow = db.prepare('SELECT MAX(idx) AS max_idx FROM gen_metadata').get();
+      const rawMax = maxRow?.max_idx;
+      const maxIdx = rawMax === null || rawMax === undefined ? null : Number(rawMax);
+      const isValidMax = maxIdx !== null && Number.isFinite(maxIdx);
+
+      const shouldReset = Boolean(
+        prev && (
+          !isValidMax
+          || maxIdx < prev.lastIdx
+          || file.sig.dbSize < prev.dbSize
+        ),
+      );
+
+      let nextLastIdx = (!prev || shouldReset) ? -1 : prev.lastIdx;
+      const nextRecords = (!prev || shouldReset) ? new Map() : new Map(prev.records);
+      let convId = (!prev || shouldReset) ? file.uuid : (prev.convId || file.uuid);
+      const aliases = (!prev || shouldReset) ? new Set() : new Set(prev.aliases);
+      let fileHadError = (!prev || shouldReset) ? false : Boolean(prev.hadError);
+
+      const hasSteps = Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps' LIMIT 1").get(),
+      );
+      const stepStmt = hasSteps ? db.prepare('SELECT metadata FROM steps WHERE idx = ?') : null;
+
+      const rows = isValidMax
+        ? db.prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx').all(nextLastIdx)
+        : [];
+
+      for (let rIdx = 0; rIdx < rows.length; rIdx += 1) {
+        const row = rows[rIdx];
+        const rowIdxNum = Number(row?.idx);
+        if (Number.isFinite(rowIdxNum) && rowIdxNum > nextLastIdx) {
+          nextLastIdx = rowIdxNum;
+        }
+        const parsed = parseGenMetadataRecord(row?.data, convId);
+        if (!parsed.ok) {
+          fileHadError = true;
+          partial = true;
+          continue;
+        }
+        if (parsed.skip) continue;
+
+        let tsMs = null;
+        if (stepStmt && parsed.stepIdx !== null) {
+          const stepRow = stepStmt.get(parsed.stepIdx);
+          if (stepRow?.metadata) tsMs = parseStepTimestampMs(stepRow.metadata);
+        }
+        if (tsMs === null) {
+          fileHadError = true;
+          partial = true;
+          continue;
+        }
+
+        if (parsed.cascadeId) {
+          convId = parsed.cascadeId;
+          if (file.uuid && file.uuid !== convId) aliases.add(file.uuid);
+        }
+
+        if (tsMs < start7dMs) continue;
+
+        const { inputTokens, outputTokens, thinkingTokens, cacheReadTokens, cacheWriteTokens } = parsed.usage;
+        const tokens = inputTokens + outputTokens + thinkingTokens + cacheReadTokens + cacheWriteTokens;
+        const bucket = classifyScanModel(parsed.modelName);
+        const recKey = parsed.requestId
+          ? `req:${parsed.requestId}`
+          : `ci:${convId}:${rowIdxNum}`;
+        const existing = nextRecords.get(recKey);
+        if (!existing || tokens >= existing.tokens) {
+          nextRecords.set(recKey, { tsMs, bucket, tokens, inputTokens, cacheReadTokens, cacheWriteTokens });
+        }
+      }
+
+      pruneRecordsBefore(nextRecords, start7dMs);
+      activeState.files.set(file.path, {
+        ...file.sig,
+        lastIdx: nextLastIdx,
+        maxIdx: isValidMax ? maxIdx : -1,
+        convId,
+        aliases,
+        records: nextRecords,
+        hadError: fileHadError,
+      });
+    } catch {
+      // Lock/busy/permission/corrupt DB: preserve previous cursor & records and retry next round.
+      partial = true;
+    } finally {
+      try { db?.close(); } catch { /* ignore */ }
+    }
+  }
+
+  // Prune files deleted or aged past 7 days.
+  for (const cachedPath of activeState.files.keys()) {
+    if (!seenPaths.has(cachedPath)) {
+      activeState.files.delete(cachedPath);
+    }
+  }
+
+  const liveByConv = new Map();
+  const aliasToConv = new Map();
+  for (const entry of activeState.files.values()) {
+    if (entry.records.size === 0 && !entry.hadError) continue;
+    const convId = entry.convId || '__unknown__';
+    let target = liveByConv.get(convId);
+    if (!target) {
+      target = { records: new Map(), totalTokens: 0, hadError: false };
+      liveByConv.set(convId, target);
+    }
+    if (entry.hadError) target.hadError = true;
+    for (const [alias] of entry.aliases.entries()) {
+      aliasToConv.set(alias, convId);
+    }
+    for (const [recKey, rec] of entry.records) {
+      if (rec.tsMs < start7dMs || rec.tsMs > at) continue;
+      const prevRec = target.records.get(recKey);
+      if (!prevRec || rec.tokens > prevRec.tokens) {
+        if (prevRec) target.totalTokens -= prevRec.tokens;
+        target.records.set(recKey, rec);
+        target.totalTokens += rec.tokens;
+      }
+      usedAny = true;
+    }
+  }
+
+  return { anyRootExists, usedAny, partial, liveByConv, aliasToConv };
+}
+
 function collectScanCacheFiles(cockpitDir, usageDir, start7dMs) {
   const dirs = [
     usageDir,
@@ -374,24 +902,18 @@ function collectScanCacheFiles(cockpitDir, usageDir, start7dMs) {
   const seen = new Set();
   const files = [];
   for (const dir of dirs) {
-    if (!existsSync(dir)) continue;
     let entries = [];
     try { entries = readdirSync(dir); } catch { continue; }
+    const entryNames = new Set(entries);
     for (const name of entries) {
       if (!SCAN_CACHE_FILE_RE.test(name)) continue;
       const fullPath = join(dir, name);
       if (seen.has(fullPath)) continue;
       seen.add(fullPath);
-      try {
-        const st = statSync(fullPath);
-        if (!st.isFile()) continue;
-        let effectiveMtime = st.mtimeMs;
-        try {
-          const walSt = statSync(`${fullPath}-wal`);
-          if (walSt.isFile() && walSt.mtimeMs > effectiveMtime) effectiveMtime = walSt.mtimeMs;
-        } catch { /* No WAL sidecar file. */ }
-        if (effectiveMtime >= start7dMs) files.push(fullPath);
-      } catch { /* ignore unreadable file */ }
+      const sig = statDbWithWal(fullPath, entryNames.has(`${name}-wal`));
+      if (sig && sig.effectiveMtimeMs >= start7dMs) {
+        files.push({ path: fullPath, sig });
+      }
     }
   }
   return files;
@@ -405,7 +927,7 @@ function collectScanCacheFiles(cockpitDir, usageDir, start7dMs) {
  * [5]=msg_hash_hi/exact_turns, [6]=msg_hash_lo/est_turns,
  * [7]=input, [8]=output, [9]=thinking, [10]=cache_read, [11]=cache_write.
  */
-function parseScanCachePayload(obj, dedupMap, convId = '', { start7dMs = -Infinity, at = Infinity } = {}) {
+function parseScanCachePayloadByConv(obj, convMap, maxTsByConv, convId = '', { start7dMs = -Infinity, at = Infinity } = {}) {
   if (!obj || typeof obj !== 'object') return false;
   const strings = Array.isArray(obj.strings) ? obj.strings : [];
   const container = obj.entry && typeof obj.entry === 'object' ? obj.entry : obj;
@@ -416,13 +938,13 @@ function parseScanCachePayload(obj, dedupMap, convId = '', { start7dMs = -Infini
   if (!rows.length) return false;
 
   const stableConvId = String(convId || obj.conversationId || obj.id || container.conversationId || container.id || '').trim();
+  const groupKey = stableConvId || '__anon__';
   let parsedAny = false;
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
     if (!Array.isArray(row) || row.length < (useT ? 12 : 14)) continue;
     const tsMs = normalizeEpochMs(row[0]);
     if (tsMs === null) continue;
-    // Filter time window BEFORE inserting into dedupMap.
     if (tsMs < start7dMs || tsMs > at) continue;
     const modelName = resolveScanString(strings, row[3])
       || resolveScanString(strings, row[1])
@@ -443,9 +965,18 @@ function parseScanCachePayload(obj, dedupMap, convId = '', { start7dMs = -Infini
       : (stableConvId
           ? `g:${stableConvId}:${tsMs}:${row[5]}:${row[6]}:${bucket}`
           : `g:${tsMs}:${row[5]}:${row[6]}:${bucket}`);
-    const prev = dedupMap.get(key);
+    let bucketMap = convMap.get(groupKey);
+    if (!bucketMap) {
+      bucketMap = new Map();
+      convMap.set(groupKey, bucketMap);
+    }
+    const prev = bucketMap.get(key);
     if (!prev || tokens > prev.tokens) {
-      dedupMap.set(key, { tsMs, bucket, tokens, inputTokens, cacheReadTokens, cacheWriteTokens });
+      bucketMap.set(key, { tsMs, bucket, tokens, inputTokens, cacheReadTokens, cacheWriteTokens, isTKey: useT });
+    }
+    if (stableConvId) {
+      const prevMax = maxTsByConv.get(stableConvId) ?? -Infinity;
+      if (tsMs > prevMax) maxTsByConv.set(stableConvId, tsMs);
     }
     parsedAny = true;
   }
@@ -460,7 +991,9 @@ function decodePayloadText(val) {
   return null;
 }
 
-function readScanCacheSqlite(DatabaseSync, filePath, dedupMap, windowBounds) {
+function readScanCacheSqlite(DatabaseSync, filePath, windowBounds) {
+  const convMap = new Map();
+  const maxTsByConv = new Map();
   let db = null;
   let sawAny = false;
   let failed = false;
@@ -481,10 +1014,10 @@ function readScanCacheSqlite(DatabaseSync, filePath, dedupMap, windowBounds) {
           try {
             const parsed = JSON.parse(text);
             const convId = rows[i]?.id !== undefined && rows[i]?.id !== null ? String(rows[i].id) : '';
-            if (parseScanCachePayload(parsed, dedupMap, convId, windowBounds)) sawAny = true;
+            if (parseScanCachePayloadByConv(parsed, convMap, maxTsByConv, convId, windowBounds)) sawAny = true;
           } catch { failed = true; }
         }
-        return { sawAny, failed };
+        return { sawAny, failed, convMap, maxTsByConv };
       } catch { /* fall through to generic scan */ }
     }
 
@@ -512,25 +1045,44 @@ function readScanCacheSqlite(DatabaseSync, filePath, dedupMap, windowBounds) {
           try {
             const parsed = JSON.parse(trimmed);
             const convId = row?.id !== undefined && row?.id !== null ? String(row.id) : '';
-            if (parseScanCachePayload(parsed, dedupMap, convId, windowBounds)) sawAny = true;
+            if (parseScanCachePayloadByConv(parsed, convMap, maxTsByConv, convId, windowBounds)) sawAny = true;
           } catch { failed = true; }
         }
       }
     }
   } catch {
-    return { sawAny: false, failed: true };
+    return { sawAny: false, failed: true, convMap, maxTsByConv };
   } finally {
     try { db?.close(); } catch { /* ignore */ }
   }
-  return { sawAny, failed };
+  return { sawAny, failed, convMap, maxTsByConv };
 }
 
-function readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at) {
-  const usageDir = join(cockpitDir, 'antigravity_token_usage');
+function mergeCachedConvMaps(targetConvMap, targetMaxTs, fileEntry) {
+  for (const [convId, maxTs] of fileEntry.maxTsByConv) {
+    const prev = targetMaxTs.get(convId) ?? -Infinity;
+    if (maxTs > prev) targetMaxTs.set(convId, maxTs);
+  }
+  for (const [convId, entries] of fileEntry.convMap) {
+    let dest = targetConvMap.get(convId);
+    if (!dest) {
+      dest = new Map();
+      targetConvMap.set(convId, dest);
+    }
+    for (const [key, rec] of entries) {
+      const prev = dest.get(key);
+      if (!prev || rec.tokens > prev.tokens) dest.set(key, rec);
+    }
+  }
+}
+
+function readAgyLocalUsage(DatabaseSync, cockpitDir, agySessionDirs, startTodayMs, start7dMs, at, state = null) {
+  const hasCockpitDir = Boolean(cockpitDir && typeof cockpitDir === 'string' && existsSync(cockpitDir));
+  const usageDir = hasCockpitDir ? join(cockpitDir, 'antigravity_token_usage') : null;
   const todayKey = localDateKey(at);
 
-  const todayFile = readJsonFileSafe(join(usageDir, 'account-overview-v1-today.json'));
-  const weekFile = readJsonFileSafe(join(usageDir, 'account-overview-v1-7d.json'));
+  const todayFile = usageDir ? readJsonFileSafe(join(usageDir, 'account-overview-v1-today.json')) : { exists: false, data: null, error: false };
+  const weekFile = usageDir ? readJsonFileSafe(join(usageDir, 'account-overview-v1-7d.json')) : { exists: false, data: null, error: false };
   const todayJson = todayFile.data;
   const weekJson = weekFile.data;
   let partial = Boolean(todayFile.error || weekFile.error);
@@ -543,18 +1095,82 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at
   // Require day === todayKey on 7d overview as well so stale overviews never inflate totals via Math.max.
   const overviewWeek = weekJson?.day === todayKey ? readFiniteNonNeg(weekJson?.kpi?.exact?.totalTokens) : null;
 
-  const scanFiles = DatabaseSync ? collectScanCacheFiles(cockpitDir, usageDir, start7dMs) : [];
-  const dedupMap = new Map();
+  const scanCacheByConv = new Map();
+  const cacheMaxTsByConv = new Map();
   let scanParsedAny = false;
-  const windowBounds = { start7dMs, at };
-  for (const file of scanFiles) {
-    const res = readScanCacheSqlite(DatabaseSync, file, dedupMap, windowBounds);
-    if (res.sawAny) scanParsedAny = true;
-    if (res.failed) partial = true;
+  if (DatabaseSync && hasCockpitDir && usageDir) {
+    const scanFiles = collectScanCacheFiles(cockpitDir, usageDir, start7dMs);
+    const seenScanPaths = new Set();
+    const scanCacheState = state?.scanCaches ?? null;
+    for (let i = 0; i < scanFiles.length; i += 1) {
+      const file = scanFiles[i];
+      seenScanPaths.add(file.path);
+      const cached = scanCacheState?.get(file.path);
+      if (
+        cached
+        && sameDbSig(cached, file.sig)
+        && cached.minWindowStartMs <= start7dMs
+        && cached.maxWindowAt >= at
+      ) {
+        if (cached.sawAny) scanParsedAny = true;
+        if (cached.failed) partial = true;
+        mergeCachedConvMaps(scanCacheByConv, cacheMaxTsByConv, cached);
+        continue;
+      }
+      const res = readScanCacheSqlite(DatabaseSync, file.path, { start7dMs, at: Infinity });
+      if (res.sawAny) scanParsedAny = true;
+      if (res.failed) partial = true;
+      const entry = {
+        ...file.sig,
+        minWindowStartMs: start7dMs,
+        maxWindowAt: Infinity,
+        sawAny: res.sawAny,
+        failed: res.failed,
+        convMap: res.convMap,
+        maxTsByConv: res.maxTsByConv,
+      };
+      if (scanCacheState) scanCacheState.set(file.path, entry);
+      mergeCachedConvMaps(scanCacheByConv, cacheMaxTsByConv, entry);
+    }
+    if (scanCacheState) {
+      for (const cachedPath of scanCacheState.keys()) {
+        if (!seenScanPaths.has(cachedPath)) scanCacheState.delete(cachedPath);
+      }
+    }
   }
 
-  if (overviewToday === null && overviewWeek === null && !scanParsedAny) {
+  const liveRes = scanAgyLiveDbs(DatabaseSync, agySessionDirs, {
+    startTodayMs,
+    start7dMs,
+    at,
+    state,
+    cacheMaxTsByConv,
+  });
+  if (liveRes.partial) partial = true;
+  if (state) state.dayKey = todayKey;
+
+  if (overviewToday === null && overviewWeek === null && !scanParsedAny && !liveRes.usedAny) {
     return { available: false, ...(partial ? { partial: true } : {}) };
+  }
+
+  // Fuse per cascade_id so conversations present in both live DB and scan-cache-v6 are never double-counted.
+  const overriddenConvs = new Set();
+  const winningLiveConvs = new Set();
+  for (const [convId, live] of liveRes.liveByConv) {
+    let cachedConvTokens = 0;
+    const cachedEntries = scanCacheByConv.get(convId);
+    if (cachedEntries) {
+      for (const entry of cachedEntries.values()) {
+        if (entry.tsMs >= start7dMs && entry.tsMs <= at) cachedConvTokens += entry.tokens;
+      }
+    }
+    if (!live.hadError || live.totalTokens >= cachedConvTokens) {
+      winningLiveConvs.add(convId);
+      overriddenConvs.add(convId);
+    }
+  }
+  for (const [alias, convId] of liveRes.aliasToConv) {
+    if (winningLiveConvs.has(convId)) overriddenConvs.add(alias);
   }
 
   let scanTodayTotal = 0;
@@ -567,9 +1183,10 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at
   let scanWeekTotal = 0;
   let weekNeonTokens = 0;
   let weekHeliumTokens = 0;
+  let liveContributed = false;
 
-  for (const entry of dedupMap.values()) {
-    if (entry.tsMs < start7dMs || entry.tsMs > at) continue;
+  const accumulate = (entry) => {
+    if (entry.tsMs < start7dMs || entry.tsMs > at) return;
     scanWeekTotal += entry.tokens;
     if (entry.bucket === 'neon') weekNeonTokens += entry.tokens;
     else if (entry.bucket === 'helium') weekHeliumTokens += entry.tokens;
@@ -583,7 +1200,38 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at
       else if (entry.bucket === 'helium') todayHeliumTokens += entry.tokens;
       else todayOtherTokens += entry.tokens;
     }
+  };
+
+  const liveDedup = new Map();
+  for (const convId of winningLiveConvs) {
+    const live = liveRes.liveByConv.get(convId);
+    for (const [recKey, entry] of live.records) {
+      if (entry.tsMs < start7dMs || entry.tsMs > at) continue;
+      const prev = liveDedup.get(recKey);
+      if (!prev || entry.tokens > prev.tokens) liveDedup.set(recKey, entry);
+    }
   }
+  for (const entry of liveDedup.values()) {
+    liveContributed = true;
+    accumulate(entry);
+  }
+
+  const seenGlobalTKeys = new Map();
+  const cacheNonTEntries = [];
+  for (const [convId, bucketMap] of scanCacheByConv) {
+    if (overriddenConvs.has(convId)) continue;
+    for (const [key, entry] of bucketMap) {
+      if (entry.tsMs < start7dMs || entry.tsMs > at) continue;
+      if (entry.isTKey) {
+        const prev = seenGlobalTKeys.get(key);
+        if (!prev || entry.tokens > prev.tokens) seenGlobalTKeys.set(key, entry);
+      } else {
+        cacheNonTEntries.push(entry);
+      }
+    }
+  }
+  for (const entry of seenGlobalTKeys.values()) accumulate(entry);
+  for (let i = 0; i < cacheNonTEntries.length; i += 1) accumulate(cacheNonTEntries[i]);
 
   const useScanToday = overviewToday === null || scanTodayTotal > overviewToday;
   const todayTotalTokens = Math.round(useScanToday ? scanTodayTotal : overviewToday);
@@ -609,7 +1257,7 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at
   return {
     available: true,
     partial,
-    source: 'cockpit_agy_usage',
+    source: liveContributed ? 'cockpit_agy_live_db' : 'cockpit_agy_usage',
     todayTotalTokens,
     todayInputTokens,
     todayCacheReadTokens,
@@ -625,14 +1273,25 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at
   };
 }
 
-export async function readLocalTokenUsage({ cockpitDir = null, now = Date.now } = {}) {
+export async function readLocalTokenUsage({
+  cockpitDir = null,
+  agySessionDirs = null,
+  now = Date.now,
+  state = null,
+} = {}) {
   const empty = { codex: { available: false }, antigravity: { available: false } };
-  if (!cockpitDir || typeof cockpitDir !== 'string') return empty;
-  try {
-    if (!existsSync(cockpitDir)) return empty;
-  } catch {
-    return empty;
+  let hasCockpitDir = false;
+  if (cockpitDir && typeof cockpitDir === 'string') {
+    try { hasCockpitDir = existsSync(cockpitDir); } catch { hasCockpitDir = false; }
   }
+  let hasAnyAgyDir = false;
+  if (Array.isArray(agySessionDirs) && agySessionDirs.length > 0) {
+    for (const dir of agySessionDirs) {
+      if (typeof dir !== 'string' || !dir.trim()) continue;
+      try { if (existsSync(dir)) { hasAnyAgyDir = true; break; } } catch { /* ignore */ }
+    }
+  }
+  if (!hasCockpitDir && !hasAnyAgyDir) return empty;
 
   const DatabaseSync = await loadSqliteDatabaseSync();
   const at = typeof now === 'function' ? now() : (Number.isFinite(now) ? now : Date.now());
@@ -642,13 +1301,16 @@ export async function readLocalTokenUsage({ cockpitDir = null, now = Date.now } 
   const start7dMs = new Date(dNow.getFullYear(), dNow.getMonth(), dNow.getDate() - 6, 0, 0, 0, 0).getTime();
 
   return {
-    codex: readCodexLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at),
-    antigravity: readAgyLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at),
+    codex: hasCockpitDir
+      ? readCodexLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at)
+      : { available: false },
+    antigravity: readAgyLocalUsage(DatabaseSync, hasCockpitDir ? cockpitDir : null, agySessionDirs, startTodayMs, start7dMs, at, state),
   };
 }
 
 export function createLocalUsageReader({
   cockpitDir = null,
+  agySessionDirs = null,
   now = Date.now,
   cacheTtlMs = 60_000,
   useWorkerThread = true,
@@ -658,11 +1320,15 @@ export function createLocalUsageReader({
   let cachedAt = null;
   let cachedDayKey = null;
   let cachedResult = null;
+  let lastScanStartedAt = null;
   let inFlight = null;
   let inFlightDayKey = null;
   let scanSeq = 0;
   let lastCommittedSeq = 0;
-  const activeWorkers = new Set();
+  let persistentWorker = null;
+  let workerReqSeq = 0;
+  const pendingWorkerReqs = new Map();
+  const localScannerState = createAgyLiveScannerState();
   let disposed = false;
 
   function makeDayRolloverUsage() {
@@ -717,59 +1383,96 @@ export function createLocalUsageReader({
     };
   }
 
-  function runScanInWorker(dir, at) {
-    return new Promise((resolve, reject) => {
+  function resetPersistentWorker(err) {
+    const worker = persistentWorker;
+    persistentWorker = null;
+    if (worker) {
+      void worker.terminate().catch(() => {});
+    }
+    const pending = [...pendingWorkerReqs.values()];
+    pendingWorkerReqs.clear();
+    for (const req of pending) {
+      clearTimeout(req.timer);
+      req.reject(err ?? new Error('USAGE_WORKER_RESET'));
+    }
+  }
+
+  function ensurePersistentWorker() {
+    if (persistentWorker) return persistentWorker;
+    const worker = new Worker(USAGE_WORKER_URL, {
+      workerData: { persistent: true },
+    });
+    worker.unref?.();
+    worker.on('message', (msg) => {
+      const reqId = msg?.id;
+      const pending = pendingWorkerReqs.get(reqId);
+      if (!pending) return;
+      pendingWorkerReqs.delete(reqId);
+      clearTimeout(pending.timer);
+      if (msg?.ok && msg.result) pending.resolve(msg.result);
+      else pending.reject(new Error(msg?.error || 'USAGE_WORKER_ERROR'));
+    });
+    worker.on('error', (err) => {
+      if (persistentWorker === worker) resetPersistentWorker(err);
+    });
+    worker.on('exit', (code) => {
+      if (persistentWorker === worker) resetPersistentWorker(new Error(`USAGE_WORKER_EXIT_${code}`));
+    });
+    persistentWorker = worker;
+    return worker;
+  }
+
+  function runScanInWorker(dir, sessionDirs, at) {
+    return new Promise((resolvePromise, rejectPromise) => {
       if (disposed) {
-        resolve(markStale(cachedResult, at));
+        resolvePromise(markStale(cachedResult, at));
         return;
       }
-      let settled = false;
       let worker = null;
+      try {
+        worker = ensurePersistentWorker();
+      } catch (err) {
+        rejectPromise(err);
+        return;
+      }
+      const reqId = ++workerReqSeq;
       const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        if (worker) {
-          activeWorkers.delete(worker);
-          void worker.terminate().catch(() => {});
-        }
-        reject(new Error('USAGE_WORKER_TIMEOUT'));
+        if (!pendingWorkerReqs.has(reqId)) return;
+        resetPersistentWorker(new Error('USAGE_WORKER_TIMEOUT'));
       }, workerTimeoutMs);
       if (typeof timer.unref === 'function') timer.unref();
-
-      const done = (err, val) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (worker) {
-          activeWorkers.delete(worker);
-          void worker.terminate().catch(() => {});
-        }
-        if (err) reject(err);
-        else resolve(val);
-      };
-
+      pendingWorkerReqs.set(reqId, {
+        timer,
+        resolve: resolvePromise,
+        reject: rejectPromise,
+      });
       try {
-        worker = new Worker(USAGE_WORKER_URL, {
-          workerData: { cockpitDir: dir, at },
-        });
-        activeWorkers.add(worker);
-        worker.unref?.();
-        worker.once('message', (msg) => {
-          if (msg?.ok && msg.result) done(null, msg.result);
-          else done(new Error(msg?.error || 'USAGE_WORKER_ERROR'));
-        });
-        worker.once('error', (err) => {
-          activeWorkers.delete(worker);
-          done(err);
-        });
-        worker.once('exit', (code) => {
-          activeWorkers.delete(worker);
-          if (!settled) done(new Error(`USAGE_WORKER_EXIT_${code}`));
+        worker.postMessage({
+          id: reqId,
+          type: 'scan',
+          cockpitDir: dir,
+          agySessionDirs: Array.isArray(sessionDirs) ? sessionDirs : null,
+          at,
         });
       } catch (err) {
-        done(err);
+        pendingWorkerReqs.delete(reqId);
+        clearTimeout(timer);
+        resetPersistentWorker(err);
       }
     });
+  }
+
+  function hasAnyReadableSource() {
+    if (cockpitDir && typeof cockpitDir === 'string') {
+      try { if (existsSync(cockpitDir)) return true; } catch { /* ignore */ }
+    }
+    if (Array.isArray(agySessionDirs) && agySessionDirs.length > 0) {
+      for (const dir of agySessionDirs) {
+        if (typeof dir !== 'string' || !dir.trim()) continue;
+        try { if (existsSync(dir)) return true; } catch { /* ignore */ }
+      }
+    }
+    return false;
   }
 
   async function read({ force = false } = {}) {
@@ -783,19 +1486,15 @@ export function createLocalUsageReader({
     if (inFlight && !force && inFlightDayKey === currentDayKey) return inFlight;
 
     const empty = { codex: { available: false }, antigravity: { available: false } };
-    if (!cockpitDir || typeof cockpitDir !== 'string') return empty;
-    try {
-      if (!existsSync(cockpitDir)) return empty;
-    } catch {
-      return empty;
-    }
+    if (typeof scanFn !== 'function' && !hasAnyReadableSource()) return empty;
 
+    lastScanStartedAt = at;
     const mySeq = ++scanSeq;
     const runner = typeof scanFn === 'function'
-      ? Promise.resolve().then(() => scanFn({ cockpitDir, at, seq: mySeq }))
+      ? Promise.resolve().then(() => scanFn({ cockpitDir, agySessionDirs, at, seq: mySeq }))
       : (useWorkerThread
-          ? runScanInWorker(cockpitDir, at)
-          : readLocalTokenUsage({ cockpitDir, now: () => at }));
+          ? runScanInWorker(cockpitDir, agySessionDirs, at)
+          : readLocalTokenUsage({ cockpitDir, agySessionDirs, now: () => at, state: localScannerState }));
 
     const task = runner
       .then((res) => {
@@ -836,14 +1535,22 @@ export function createLocalUsageReader({
     return task;
   }
 
-  function dispose() {
-    disposed = true;
-    const pending = [...activeWorkers];
-    activeWorkers.clear();
-    for (const worker of pending) {
-      void worker.terminate().catch(() => {});
-    }
+  function requestBackgroundRefresh({ minIntervalMs = AGY_USAGE_MANUAL_THROTTLE_MS, onComplete = null } = {}) {
+    if (disposed || inFlight) return false;
+    const at = now();
+    if (lastScanStartedAt !== null && (at - lastScanStartedAt) < minIntervalMs) return false;
+    void read({ force: true })
+      .then((res) => {
+        if (!disposed && typeof onComplete === 'function') onComplete(res);
+      })
+      .catch(() => {});
+    return true;
   }
 
-  return { read, dispose };
+  function dispose() {
+    disposed = true;
+    resetPersistentWorker(new Error('USAGE_READER_DISPOSED'));
+  }
+
+  return { read, requestBackgroundRefresh, dispose };
 }

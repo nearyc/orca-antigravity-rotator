@@ -45,12 +45,16 @@ import {
   formatManualOverridePushBody,
 } from './core/session-dispatcher.mjs';
 import {
+  AGY_USAGE_MANUAL_THROTTLE_MS,
+  AGY_USAGE_REFRESH_MS,
   computeEstimatedDaysLeft,
+  createAgyLiveScannerState,
   createLocalUsageReader,
   DEFAULT_QUOTA_CALIBRATION,
   estimatePoolCapacity,
   readLocalTokenUsage,
   resolveAgyPlanSpec,
+  resolveAgySessionDirs,
   resolveCodexPlanSpec,
   sanitizeQuotaCalibration,
 } from './core/usage-estimator.mjs';
@@ -118,6 +122,8 @@ import {
 import { createCodexSseRelay } from './providers/codex/sse-relay.mjs';
 
 export {
+  AGY_USAGE_MANUAL_THROTTLE_MS,
+  AGY_USAGE_REFRESH_MS,
   annotateCodexManagedAccounts,
   applyCustomProviderFallback,
   applyOpenAiRelayFallback,
@@ -130,6 +136,7 @@ export {
   compileModelPattern,
   computeEstimatedDaysLeft,
   consumeCodexResetCredit,
+  createAgyLiveScannerState,
   createAutoContinueRunner,
   createCockpitCli,
   createCodexController,
@@ -205,6 +212,7 @@ export {
   readQ1ProviderRoutingStatus,
   RECOMMENDATION_SCOPE_NOTE,
   resolveAgyPlanSpec,
+  resolveAgySessionDirs,
   resolveCockpitCliPath,
   resolveCockpitDataDir,
   resolveCodexAccountHome,
@@ -314,6 +322,7 @@ export function createWorker(orca, {
   policySnapshotPath = undefined,
   policyExecOrca = undefined,
   cockpitUsageDir = undefined,
+  agySessionDirs = undefined,
   dshProfilesDir = undefined,
   dshFetch = undefined,
 } = {}) {
@@ -366,8 +375,10 @@ export function createWorker(orca, {
   const policyActive = enablePolicyEngine ?? (run === runOrca);
   let controlServer = null;
   let policyEngine = null;
+  let usageReader = null;
   let intelTimer = null;
   let intelTimerMs = null;
+  let usageTimer = null;
   let workerDisposed = false;
 
   const resolvedSnapshotPath = policySnapshotPath !== undefined
@@ -376,6 +387,22 @@ export function createWorker(orca, {
   const resolvedUsageDir = cockpitUsageDir !== undefined
     ? cockpitUsageDir
     : (run === runOrca ? resolveCockpitDataDir(homedir(), env) : null);
+  const resolvedAgySessionDirs = agySessionDirs !== undefined
+    ? agySessionDirs
+    : (run === runOrca ? resolveAgySessionDirs({ home: homedir(), env }) : null);
+
+  function triggerBackgroundUsageRefresh() {
+    if (workerDisposed || !policyEngine || !usageReader) return false;
+    if (!policyEngine.getConfig()?.enabled) return false;
+    return usageReader.requestBackgroundRefresh({
+      minIntervalMs: AGY_USAGE_MANUAL_THROTTLE_MS,
+      onComplete: () => {
+        if (!workerDisposed && policyEngine) {
+          void policyEngine.evaluate({ allowDispatch: false });
+        }
+      },
+    });
+  }
 
   if (policyActive) {
     const resetIntel = createResetIntel({
@@ -397,8 +424,10 @@ export function createWorker(orca, {
         orca.log(msg);
       },
     });
-    const usageReader = createLocalUsageReader({
+    usageReader = createLocalUsageReader({
       cockpitDir: resolvedUsageDir,
+      agySessionDirs: resolvedAgySessionDirs,
+      cacheTtlMs: AGY_USAGE_REFRESH_MS,
       now,
     });
     policyEngine = createPoolMonitor({
@@ -474,7 +503,10 @@ export function createWorker(orca, {
     // This contribution wakes the worker; it does not start another polling path.
     orca.events.on('workspace.changed', () => {}),
     orca.panels.handle('accounts.read', () => antigravity.read()),
-    orca.panels.handle('accounts.refresh', () => antigravity.refresh(false, true)),
+    orca.panels.handle('accounts.refresh', () => {
+      triggerBackgroundUsageRefresh();
+      return antigravity.refresh(false, true);
+    }),
     orca.panels.handle('accounts.rotateNow', () => antigravity.manualSelect('recommended')),
     orca.panels.handle('accounts.switchNext', () => antigravity.manualSelect('next')),
     orca.panels.handle('accounts.selectTarget', (input) => antigravity.manualSelect('explicit', input?.id)),
@@ -538,7 +570,10 @@ export function createWorker(orca, {
     orca.panels.handle('proxyMonitor.readProxyBridgeLog', () => proxyMonitor.readProxyBridgeLog()),
     orca.panels.handle('proxyMonitor.startMihomo', () => proxyMonitor.startMihomo()),
     orca.panels.handle('proxyMonitor.updateMihomo', () => proxyMonitor.updateMihomo()),
-    orca.panels.handle('policy.read', () => (policyEngine ? policyEngine.read() : disabledPolicySnapshot())),
+    orca.panels.handle('policy.read', () => {
+      triggerBackgroundUsageRefresh();
+      return policyEngine ? policyEngine.read() : disabledPolicySnapshot();
+    }),
     orca.panels.handle('policy.refreshAll', () => (
       policyEngine ? policyEngine.refreshAll() : { success: false, snapshot: disabledPolicySnapshot() }
     )),
@@ -631,6 +666,21 @@ export function createWorker(orca, {
     return agyTask;
   }, POLL_SECONDS * 1000);
 
+  if (policyEngine && usageReader) {
+    usageTimer = schedule(() => {
+      if (workerDisposed || !policyEngine || !usageReader) return undefined;
+      if (!policyEngine.getConfig()?.enabled) return undefined;
+      return usageReader.read({ force: true })
+        .then(() => {
+          if (!workerDisposed && policyEngine) {
+            return policyEngine.evaluate({ allowDispatch: false });
+          }
+          return undefined;
+        })
+        .catch(() => undefined);
+    }, AGY_USAGE_REFRESH_MS);
+  }
+
   return {
     dispose() {
       workerDisposed = true;
@@ -643,6 +693,10 @@ export function createWorker(orca, {
       if (intelTimer !== null) {
         cancel(intelTimer);
         intelTimer = null;
+      }
+      if (usageTimer !== null) {
+        cancel(usageTimer);
+        usageTimer = null;
       }
       cancel(timer);
       for (const subscription of subscriptions) subscription?.dispose();
