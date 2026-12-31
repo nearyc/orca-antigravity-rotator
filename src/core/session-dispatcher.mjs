@@ -120,6 +120,7 @@ export function formatAuxWakeBody({ events, baselineEvents, reason, controlPort,
     `3. 完成后调用 ${endpoint}（或 MCP 工具 rotator_intel_report）提交结构化判定并静默结束。`,
     '4. 上报字段：{ provider, level: "L0"|"L1"|"L2"|"L3", confidence: 0..100, mode: "sprint"|"soft_sprint"|"cooldown"|"none", basedOnEventAt?, windowEndAt?, ttlHours?, expectedClearGeneration?, summary, sourceUrl?, eventId? }（请务必传入 basedOnEventAt 为所依据原帖的 ISO 时间戳，ttlHours 一律按 basedOnEventAt 计算）。',
     '5. 分级口径：未来确认重置且目标时点未到 → L3 + mode:"sprint" + 必填 windowEndAt（目标重置时刻 ISO）；本轮已重置完成且无下轮预告 → L1 + mode:"none"（禁止报 L0）；官方明确「短期内最后一次」→ L0 + mode:"cooldown" + ttlHours<=12（按 basedOnEventAt 计，严禁按上报时刻续命）。',
+    '6. 职责说明：本研判结果将决定是否由插件递交主会话（确认未到期 L3/sprint 会自动递交主会话放量；确认为误报/常态/辟谣报 L1/none 或 L0/cooldown 则原地消化不打扰主会话）。',
   ];
 
   const hasBaseline = Array.isArray(baselineEvents) && baselineEvents.length > 0;

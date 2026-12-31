@@ -2764,9 +2764,8 @@ test('R7 P1-1 + P1-2 + P2-1 + P2-2: line-boundary KV redactor, full verdict-fing
 
   vClk = t100505;
   await vMon.evaluate({ allowDispatch: true });
-  assert.equal(vSends.length, 2);
-  assert.match(vSends[1], /L2/);
-  assert.equal(vSends[1].includes('L3'), false);
+  // Rule L2 clue must NEVER push directly to main session after aux L3 expires.
+  assert.equal(vSends.length, 1);
 
   // 3) R7-P2-1: persistState() microtask writes 0 after dispose(); undisposed control writes 1; reset-intel reportIntel/clearAuxReport invoke 0 onLog/onChanged post-dispose (resolve & reject)
   let ctrlStateWrites = 0;
@@ -3947,6 +3946,210 @@ test('q1-health-matrix: 4-cell truth table for Codex pool vs q1 fallback and ind
   });
   assert.equal(sprintFallback.health, 'attention');
   assert.equal(sprintFallback.healthLabel, '有重置信号');
+});
+
+test('aux-gate-main-push: L2 never pushes main, aux gates rule L3, off-aux allows targeted rule L3, local_jump pushes directly, and q1_blocked requires low Codex pool', async () => {
+  const agyOk = makeState([makeAccount('g1', 80, 80, { planType: 'Google AI Pro' })]);
+
+  // Helper to build a monitor capturing main vs aux sends separately
+  const makeHarness = async ({ auxAutoWake, feedFn, codex5hRef, q1Ref, clockRef }) => {
+    const mainSends = [];
+    const auxSends = [];
+    const store = makeMemoryStorage();
+    const intel = createResetIntel({ storage: store, now: () => clockRef.now, fetchFn: feedFn });
+    let mon = null;
+    mon = createPoolMonitor({
+      storage: store,
+      codex: { read: async () => makeState([makeAccount('c1', codex5hRef.val, 80, { planType: 'plus' })], { at: clockRef.now, q1: q1Ref.val }) },
+      antigravity: { read: async () => makeState([makeAccount('g1', 80, 80, { planType: 'Google AI Pro' })], { at: clockRef.now }) },
+      intel,
+      dispatcher: createSessionDispatcher({
+        storage: store,
+        now: () => clockRef.now,
+        getConfig: () => mon?.getConfig?.() ?? {},
+        execOrca: async (args, opts) => {
+          const to = args[args.indexOf('--to') + 1];
+          const rec = { to, subject: args[args.indexOf('--subject') + 1], body: opts?.stdin ?? '' };
+          if (to === 'bot:leader') mainSends.push(rec);
+          else if (to === 'bot:aux') auxSends.push(rec);
+          return { delivered: true };
+        },
+      }),
+      snapshotPath: null,
+      now: () => clockRef.now,
+    });
+    await mon.setConfig({
+      mainBotName: 'leader',
+      mainChatId: 'chat-main',
+      pushEnabled: true,
+      maxDailyPushes: 10,
+      pushCooldownMinutes: 1,
+      auxAutoWake,
+      auxDailySweepCount: 0,
+      auxBotName: auxAutoWake ? 'aux' : '',
+      auxChatId: auxAutoWake ? 'new' : '',
+      maxDailyAutoAuxWakes: 10,
+    });
+    await mon.evaluate({ allowDispatch: true }); // baseline
+    return { mon, intel, mainSends, auxSends };
+  };
+
+  // ① Rule L2 clue wakes aux ONLY (0 main pushes); aux debunk to L0 keeps main pushes at 0
+  {
+    const clk = { now: Date.parse('2026-12-31T09:24:35+08:00') };
+    let hasClue = false;
+    const h = await makeHarness({
+      auxAutoWake: true,
+      codex5hRef: { val: 80 },
+      q1Ref: { val: PASS_Q1 },
+      clockRef: clk,
+      feedFn: async (url) => (url.includes('codex-reset.com.cn')
+        ? { ok: true, json: async () => (hasClue ? [{ id: 'tibo-0810', type: 'note', title: 'Tibo 发帖动态', createdAt: new Date(Date.parse('2026-12-31T08:10:00+08:00')).toISOString() }] : []) }
+        : { ok: true, json: async () => ({ events: [], providers: {} }) }),
+    });
+    hasClue = true;
+    await h.intel.refresh();
+    await h.mon.evaluate({ allowDispatch: true });
+    assert.equal(h.mainSends.length, 0, 'rule L2 must NOT push directly to main');
+    assert.equal(h.auxSends.length, 1, 'rule L2 must wake aux session');
+    assert.match(h.auxSends[0].body, /原地消化不打扰主会话/);
+
+    clk.now += 20_000;
+    const debunk = await h.mon.reportIntel({
+      provider: 'codex',
+      eventId: 'codex-reset-cn:tibo-0810',
+      basedOnEventAt: '2026-12-31T08:10:00+08:00',
+      level: 'L0',
+      mode: 'cooldown',
+      ttlHours: 12,
+      summary: '今天不会重置',
+    });
+    assert.equal(debunk.accepted, true);
+    assert.equal(h.mainSends.length, 0, 'debunked L0 must keep main pushes at 0');
+  }
+
+  // ② With auxAutoWake enabled: rule L3 wakes aux FIRST (0 main pushes); aux confirming L3/sprint delivers to main
+  {
+    const clk = { now: Date.parse('2026-12-31T10:00:00+08:00') };
+    const pub = Date.parse('2026-12-31T09:50:00+08:00');
+    const target = Date.parse('2027-01-01T10:00:00+08:00');
+    let hasL3 = false;
+    const h = await makeHarness({
+      auxAutoWake: true,
+      codex5hRef: { val: 80 },
+      q1Ref: { val: PASS_Q1 },
+      clockRef: clk,
+      feedFn: async (url) => (url.includes('codex-reset.com.cn')
+        ? { ok: true, json: async () => (hasL3 ? [{ id: 'rule-l3-tmr', type: 'promise', title: 'Tibo 预告明天会再次重置额度', createdAt: new Date(pub).toISOString() }] : []) }
+        : { ok: true, json: async () => ({ events: [], providers: {} }) }),
+    });
+    hasL3 = true;
+    await h.intel.refresh();
+    await h.mon.evaluate({ allowDispatch: true });
+    assert.equal(h.mainSends.length, 0, 'unverified rule L3 must wait for aux when auxAutoWake is enabled');
+    assert.equal(h.auxSends.length, 1, 'rule L3 must enter aux review queue when auxAutoWake is enabled');
+
+    clk.now += 30_000;
+    const confirmed = await h.mon.reportIntel({
+      provider: 'codex',
+      eventId: 'codex-reset-cn:rule-l3-tmr',
+      basedOnEventAt: new Date(pub).toISOString(),
+      windowEndAt: new Date(target).toISOString(),
+      level: 'L3',
+      mode: 'sprint',
+      summary: '核实明天 10 点再次重置',
+    });
+    assert.equal(confirmed.accepted, true);
+    assert.equal(h.mainSends.length, 1, 'aux-confirmed L3/sprint must deliver to main');
+    assert.match(h.mainSends[0].subject, /L3/);
+  }
+
+  // ③ With auxAutoWake disabled: targeted rule L3 pushes directly to main, while rule L2 still stays silent
+  {
+    const clk = { now: Date.parse('2026-12-31T10:00:00+08:00') };
+    const pub = Date.parse('2026-12-31T09:55:00+08:00');
+    let rows = [];
+    const h = await makeHarness({
+      auxAutoWake: false,
+      codex5hRef: { val: 80 },
+      q1Ref: { val: PASS_Q1 },
+      clockRef: clk,
+      feedFn: async (url) => (url.includes('codex-reset.com.cn')
+        ? { ok: true, json: async () => rows }
+        : { ok: true, json: async () => ({ events: [], providers: {} }) }),
+    });
+    rows = [{ id: 'off-l2', type: 'note', title: '普通动态无目标', createdAt: new Date(pub).toISOString() }];
+    await h.intel.refresh();
+    await h.mon.evaluate({ allowDispatch: true });
+    assert.equal(h.mainSends.length, 0, 'rule L2 must never push directly even without aux');
+
+    clk.now += 2 * MINUTE;
+    rows = [{ id: 'off-l3', type: 'promise', title: 'Tibo 预告明天会再次重置额度', createdAt: new Date(pub + 2 * MINUTE).toISOString() }];
+    await h.intel.refresh();
+    await h.mon.evaluate({ allowDispatch: true });
+    assert.equal(h.mainSends.length, 1, 'targeted rule L3 may push directly when aux is disabled');
+    assert.match(h.mainSends[0].subject, /L3/);
+  }
+
+  // ④ Local objective local_jump pushes directly to main even when auxAutoWake is enabled
+  {
+    const clk = { now: Date.parse('2026-12-31T10:00:00+08:00') };
+    const h = await makeHarness({
+      auxAutoWake: true,
+      codex5hRef: { val: 80 },
+      q1Ref: { val: PASS_Q1 },
+      clockRef: clk,
+      feedFn: async () => ({ ok: true, json: async () => ({ events: [], providers: {} }) }),
+    });
+    h.intel.detectLocalPoolJump('codex', [
+      makeAccount('j1', 30, 30, { updatedAt: clk.now, weeklyResetsAt: clk.now + 48 * HOUR }),
+      makeAccount('j2', 30, 35, { updatedAt: clk.now, weeklyResetsAt: clk.now + 48 * HOUR }),
+    ], clk.now, { managedMode: true });
+    clk.now += 5 * MINUTE;
+    assert.equal(h.intel.detectLocalPoolJump('codex', [
+      makeAccount('j1', 100, 99, { updatedAt: clk.now, weeklyResetsAt: clk.now + 168 * HOUR }),
+      makeAccount('j2', 100, 98, { updatedAt: clk.now, weeklyResetsAt: clk.now + 168 * HOUR }),
+    ], clk.now, { managedMode: true })?.source, 'local_jump');
+    await h.mon.evaluate({ allowDispatch: true });
+    assert.equal(h.mainSends.length, 1, 'local_jump must push directly to main without waiting for aux');
+    assert.match(h.mainSends[0].subject, /本机回血实锤/);
+    assert.equal(h.auxSends.length, 0);
+  }
+
+  // ⑤ q1_blocked stays silent when Codex pool is healthy (90%), pushes when Codex pool is low (15%), and q1_recovered pushes while low
+  {
+    const clk = { now: Date.parse('2026-12-31T06:14:00+08:00') };
+    const codex5hRef = { val: 90 };
+    const q1Ref = { val: PASS_Q1 };
+    const h = await makeHarness({
+      auxAutoWake: false,
+      codex5hRef,
+      q1Ref,
+      clockRef: clk,
+      feedFn: async () => ({ ok: true, json: async () => ({ events: [], providers: {} }) }),
+    });
+    const blockedQ1 = { gptBlocked: true, status: 'blocked', lastCheckedAt: clk.now, lastSummary: { outcome: 'fail', totalValid: 10, totalDegraded: 5, hitRate: 0.5 }, routingStatus: { linked: true } };
+
+    // Healthy pool (90%) + q1 blocked -> 0 main pushes
+    q1Ref.val = blockedQ1;
+    await h.mon.evaluate({ allowDispatch: true });
+    assert.equal(h.mainSends.length, 0, 'q1_blocked must NOT push main when Codex pool is healthy');
+
+    // Pool drops to low (15%) while q1 remains blocked -> pushes q1_blocked
+    clk.now += 2 * MINUTE;
+    codex5hRef.val = 15;
+    await h.mon.evaluate({ allowDispatch: true });
+    assert.equal(h.mainSends.length, 1, 'q1_blocked MUST push main when Codex pool is low');
+    assert.match(h.mainSends[0].subject, /公司 q1 降智已熔断/);
+
+    // q1 recovers while Codex pool is still low -> pushes q1_recovered
+    clk.now += 50 * MINUTE;
+    q1Ref.val = PASS_Q1;
+    await h.mon.evaluate({ allowDispatch: true });
+    assert.equal(h.mainSends.length, 2, 'q1_recovered MUST push main when Codex pool is low');
+    assert.match(h.mainSends[1].subject, /公司 q1 恢复正常/);
+  }
+  assert.ok(agyOk);
 });
 
 test('R2: dual-dimension originalLevel/expired fields + R1-P1-1..P1-6 regressions', async () => {

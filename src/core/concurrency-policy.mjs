@@ -743,6 +743,21 @@ function buildPoolHeadline(label, pool, kind, q1Summary) {
   return `${label} 5h 均余${verb} ${pool.avgFiveHour}% · q1 ${q1Summary}`;
 }
 
+function isAuxAutoGateEnabled(cfg) {
+  return Boolean(cfg?.auxAutoWake && cleanText(cfg?.auxBotName) && cleanText(cfg?.auxChatId));
+}
+
+function isMainPushEligibleResetSignal(ri, auxGateEnabled, nowMs = null) {
+  if (!isActiveResetSignal(ri, nowMs)) return false;
+  if (ri.localJumpConfirmed === true) return true;
+  const isL3Sprint = ri.level === 'L3' && (ri.signal === 'sprint' || ri.mode === 'sprint');
+  if (!isL3Sprint) return false; // Never push L2 (rule or aux) directly to main session.
+  if (auxGateEnabled) {
+    return ri.judgedBy === 'aux';
+  }
+  return ri.judgedBy === 'aux' || (Number.isFinite(ri.targetResetAt) && (!Number.isFinite(nowMs) || ri.targetResetAt > nowMs));
+}
+
 function resolveLiveAlertForDispatch(alert, liveView, prevObserved, delivered) {
   if (!alert || !liveView) return { valid: false, headline: '' };
   if (alert.intelPlatform) return { valid: true, headline: alert.headline };
@@ -752,6 +767,7 @@ function resolveLiveAlertForDispatch(alert, liveView, prevObserved, delivered) {
   const codexExhausted = nextExhaustedHysteresis(Boolean(prevObserved?.codexExhausted), codex);
   const agyExhausted = nextExhaustedHysteresis(Boolean(prevObserved?.agyExhausted), agy);
   const q1Blocked = Boolean(codex?.q1?.gptBlocked);
+  const codexLow = isPoolLow(codex);
   const q1Summary = codex?.q1?.summary || '未检/样本不足';
   switch (alert.eventKey) {
     case 'codex_exhausted':
@@ -763,22 +779,23 @@ function resolveLiveAlertForDispatch(alert, liveView, prevObserved, delivered) {
     case 'agy_recovered':
       return { valid: Boolean(d.agyExhausted) && !agyExhausted, headline: buildPoolHeadline('AGY', agy, 'recovered', q1Summary) };
     case 'q1_blocked':
-      return { valid: !d.q1Blocked && q1Blocked, headline: `公司 q1 降智已熔断 · Codex 5h ${codex?.avgFiveHour ?? '—'}%` };
+      return { valid: !d.q1Blocked && q1Blocked && codexLow, headline: `公司 q1 降智已熔断 · Codex 5h ${codex?.avgFiveHour ?? '—'}%` };
     case 'q1_recovered':
-      return { valid: Boolean(d.q1Blocked) && !q1Blocked && codex?.q1?.status === 'ok', headline: `公司 q1 恢复正常 · Codex 5h ${codex?.avgFiveHour ?? '—'}%` };
+      return { valid: Boolean(d.q1Blocked) && !q1Blocked && codex?.q1?.status === 'ok' && codexLow, headline: `公司 q1 恢复正常 · Codex 5h ${codex?.avgFiveHour ?? '—'}%` };
     default:
       return { valid: true, headline: alert.headline };
   }
 }
 
-function buildPendingAlerts(observed, delivered, evalResult) {
+function buildPendingAlerts(observed, delivered, evalResult, { auxGateEnabled = false, nowMs = null } = {}) {
   const codex = evalResult.platforms.codex;
   const agy = evalResult.platforms.antigravity;
+  const codexLow = isPoolLow(codex);
   const q1Summary = codex.q1?.summary || '未检/样本不足';
   const codexEventId = evalResult._intelEventIds?.codex ?? null;
   const agyEventId = evalResult._intelEventIds?.antigravity ?? null;
-  const codexHasSignal = isActiveResetSignal(codex.resetIntel);
-  const agyHasSignal = isActiveResetSignal(agy.resetIntel);
+  const codexHasSignal = isMainPushEligibleResetSignal(codex.resetIntel, auxGateEnabled, nowMs);
+  const agyHasSignal = isMainPushEligibleResetSignal(agy.resetIntel, auxGateEnabled, nowMs);
   const deliveredMap = delivered.deliveredIntelMap || {};
 
   const alerts = [];
@@ -814,14 +831,14 @@ function buildPendingAlerts(observed, delivered, evalResult) {
     });
   }
 
-  if (observed.q1Blocked && !delivered.q1Blocked) {
+  if (observed.q1Blocked && !delivered.q1Blocked && codexLow) {
     alerts.push({
       eventKey: 'q1_blocked',
       severity: 'critical',
       headline: `公司 q1 降智已熔断 · Codex 5h ${codex.avgFiveHour ?? '—'}%`,
       commitDelivered: (d) => { d.q1Blocked = true; },
     });
-  } else if (!observed.q1Blocked && delivered.q1Blocked && codex.q1?.status === 'ok') {
+  } else if (!observed.q1Blocked && delivered.q1Blocked && codex.q1?.status === 'ok' && codexLow) {
     alerts.push({
       eventKey: 'q1_recovered',
       severity: 'info',
@@ -1316,18 +1333,19 @@ export function createPoolMonitor({
       q1Blocked,
     };
 
+    const auxGateEnabled = isAuxAutoGateEnabled(config);
     let stateDirty = false;
     if (!deliveredFlags) {
       // First dispatch-capable baseline: capture state without boot spam.
       const deliveredIntelMap = {};
-      const codexHasSignal = isActiveResetSignal(codexPool.resetIntel, evalAt);
-      const agyHasSignal = isActiveResetSignal(agyPool.resetIntel, evalAt);
+      const codexHasSignal = isMainPushEligibleResetSignal(codexPool.resetIntel, auxGateEnabled, evalAt);
+      const agyHasSignal = isMainPushEligibleResetSignal(agyPool.resetIntel, auxGateEnabled, evalAt);
       if (codexHasSignal && nextEval._intelEventIds?.codex) deliveredIntelMap[nextEval._intelEventIds.codex] = evalAt;
       if (agyHasSignal && nextEval._intelEventIds?.antigravity) deliveredIntelMap[nextEval._intelEventIds.antigravity] = evalAt;
       deliveredFlags = {
         codexExhausted: nextObserved.codexExhausted,
         agyExhausted: nextObserved.agyExhausted,
-        q1Blocked: nextObserved.q1Blocked,
+        q1Blocked: nextObserved.q1Blocked && isPoolLow(codexPool),
         deliveredIntelMap,
       };
       observedFlags = nextObserved;
@@ -1337,8 +1355,14 @@ export function createPoolMonitor({
       observedFlags = nextObserved;
       if (obsChanged) stateDirty = true;
 
+      // Quietly clear latched q1Blocked after silent recovery on a healthy Codex pool.
+      if (!nextObserved.q1Blocked && !isPoolLow(codexPool) && deliveredFlags.q1Blocked) {
+        deliveredFlags.q1Blocked = false;
+        stateDirty = true;
+      }
+
       deliveredFlags.deliveredIntelMap = pruneDeliveredIntelMap(deliveredFlags.deliveredIntelMap, evalAt);
-      const pendingAlerts = buildPendingAlerts(observedFlags, deliveredFlags, nextEval);
+      const pendingAlerts = buildPendingAlerts(observedFlags, deliveredFlags, nextEval, { auxGateEnabled, nowMs: evalAt });
 
       if (dispatcher && config.enabled && pendingAlerts.length > 0) {
         for (const alert of pendingAlerts) {
@@ -1351,10 +1375,12 @@ export function createPoolMonitor({
             const liveRaw = intel.getEffectiveIntelForPlatform(alert.intelPlatform, sendAt);
             const liveCompact = compactIntelEntry(liveRaw);
             const alreadyDelivered = Boolean(deliveredFlags?.deliveredIntelMap?.[alert.expectedEventId]);
+            const liveAuxGate = isAuxAutoGateEnabled(config);
             const stillMatches = Boolean(
               !alreadyDelivered &&
               liveRaw &&
               liveCompact &&
+              isMainPushEligibleResetSignal(liveCompact, liveAuxGate, sendAt) &&
               liveRaw.eventId === alert.expectedEventId &&
               (!Number.isFinite(liveRaw.expiresAt) || liveRaw.expiresAt > sendAt) &&
               liveCompact.level === alert.expectedLevel &&
@@ -1404,8 +1430,8 @@ export function createPoolMonitor({
         ? intel.getRecentBaselineEvents(3)
         : [];
       const currentClearGen = intel.snapshot?.().clearGeneration ?? null;
-      const pendingAux = intel.getUnreviewedAuxEvents(auxAt);
-      if (pendingAux.length > 0 && config.auxAutoWake && cleanText(config.auxBotName) && cleanText(config.auxChatId)) {
+      const pendingAux = intel.getUnreviewedAuxEvents(auxAt, { includeRuleL3: auxGateEnabled });
+      if (pendingAux.length > 0 && auxGateEnabled) {
         const wakeRes = await dispatcher.wakeAuxSession({
           events: pendingAux,
           baselineEvents,
@@ -1929,7 +1955,7 @@ export function createPoolMonitor({
     if (disposed) return { success: false, error: '监控引擎已停止', snapshot: snapshot() };
     if (!dispatcher) return { success: false, error: '调度模块未启用', snapshot: snapshot() };
     const at = now();
-    const pending = intel ? intel.getUnreviewedAuxEvents(at) : [];
+    const pending = intel ? intel.getUnreviewedAuxEvents(at, { includeRuleL3: true }) : [];
     const baselineEvents = intel && typeof intel.getRecentBaselineEvents === 'function'
       ? intel.getRecentBaselineEvents(3)
       : [];

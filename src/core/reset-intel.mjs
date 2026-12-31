@@ -2281,11 +2281,19 @@ export function createResetIntel({
     return picked;
   }
 
-  function getUnreviewedAuxEvents(at = now()) {
+  function getUnreviewedAuxEvents(at = now(), { includeRuleL3 = false } = {}) {
     pruneExpired(at);
     return events.filter((ev) => {
-      if (ev?.needsAuxReview !== true) return false;
+      if (ev?.expired === true) return false;
+      const isRuleUnverifiedL3 = includeRuleL3
+        && ev?.level === 'L3'
+        && ev?.mode === 'sprint'
+        && ev?.source !== 'local_jump'
+        && ev?.judgedBy !== 'aux'
+        && ev?.judgedBy !== 'local_jump';
+      if (ev?.needsAuxReview !== true && !isRuleUnverifiedL3) return false;
       if (Number.isFinite(ev.expiresAt) && ev.expiresAt <= at) return false;
+      if (Number.isFinite(ev.targetResetAt) && ev.targetResetAt <= at) return false;
       if (reviewedEventIds.includes(ev.eventId)) return false;
       const evAt = parseTimestamp(ev.publishedAt ?? ev.at);
       const providerClearedAt = clearedAt[ev.provider];
@@ -2297,8 +2305,15 @@ export function createResetIntel({
           : (Number.isFinite(activeRep.reportedAt) ? activeRep.reportedAt : null);
         if (Number.isFinite(repBasisAt) && Number.isFinite(evAt) && repBasisAt >= evAt) return false;
       }
+      const lastJumpAt = resolveLastJumpAt(ev.provider, at, localJumps, lastLocalJumpAtByPlatform);
+      if (Number.isFinite(lastJumpAt) && lastJumpAt <= at && Number.isFinite(evAt) && lastJumpAt > evAt) return false;
       const latestAt = latestPlatformBaselineAt(ev.provider, at);
-      if (Number.isFinite(evAt) && Number.isFinite(latestAt) && evAt < latestAt) return false;
+      const keepActiveFutureTarget = isRuleUnverifiedL3
+        && Number.isFinite(ev.targetResetAt)
+        && ev.targetResetAt > at
+        && Number.isFinite(latestAt)
+        && latestAt < ev.targetResetAt;
+      if (Number.isFinite(evAt) && Number.isFinite(latestAt) && evAt < latestAt && !keepActiveFutureTarget) return false;
       const dispatchedAt = dispatchedAuxEvents[ev.eventId];
       if (Number.isFinite(dispatchedAt) && (at - dispatchedAt) < AUX_REDISPATCH_BACKOFF_MS) return false;
       return true;
