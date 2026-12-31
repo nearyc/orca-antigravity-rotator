@@ -7,7 +7,13 @@ import test from 'node:test';
 import { createCockpitCodexSource, createCockpitSource, normalizeCockpitCodexQuota } from './src/clients/cockpit-client.mjs';
 import { cleanRedactedText, mapOrcaCliError, redactSensitiveText, redactValue, sanitizeSafeExternalId, sanitizeSafeUrl } from './src/core/redact.mjs';
 import { hasHealthyQ1Fallback } from './src/core/concurrency-policy.mjs';
-import { applyTimeAndSupersedeState, evaluateOriginalClassification, resolveScheduledResetAt } from './src/core/reset-intel.mjs';
+import {
+  applyTimeAndSupersedeState,
+  evaluateOriginalClassification,
+  extractOriginPostKey,
+  parseCodexResetComForecast,
+  resolveScheduledResetAt,
+} from './src/core/reset-intel.mjs';
 import { defaultResolveAgySubModel, extractSafeSessionHash, formatAuxWakeBody, resolveBoundBot } from './src/core/session-dispatcher.mjs';
 import {
   classifyIntelEvent,
@@ -5832,4 +5838,184 @@ test('bot-id-pin: legacy rename auto-heals botId+name, routes to bot:<uuid>, ren
   assert.match(panelHtml, /auxBotId: auxOpt \? \(auxOpt\.dataset\.botId \|\| ''\)\.trim\(\) : ''/);
   assert.match(panelHtml, /function populatePolicyBotSelect\(sel, preferredId, preferredName, preferredChatId\)/);
   assert.match(panelHtml, /function populatePolicyChatSelect\(sel, selectedBotVal, preferredChatId, isAux, fallbackBotName = ''\)/);
+});
+
+test('codex-reset-com: parse forecast, cross-site originPostKey fusion, reuse review without re-waking aux, prompt discipline, and 4-source panel UI', async () => {
+  const TWEET_ID = '2138488687654748540';
+  const ALT_TWEET_ID = '2138488687654749999';
+  const pubAt = Date.parse('2026-12-31T10:00:00Z');
+  const winEndAt = Date.parse('2027-01-01T02:00:00Z');
+  const now = pubAt + 20 * MINUTE;
+
+  // ① extractOriginPostKey & parseCodexResetComForecast
+  assert.equal(extractOriginPostKey(`https://x.com/thsottiaux/status/${TWEET_ID}?s=20`), `x:${TWEET_ID}`);
+  assert.equal(extractOriginPostKey(`https://twitter.com/thsottiaux/status/${TWEET_ID}`), `x:${TWEET_ID}`);
+  assert.equal(extractOriginPostKey('', TWEET_ID), `x:${TWEET_ID}`);
+  assert.equal(extractOriginPostKey('https://example.com/blog/1', ''), null);
+
+  const forecast = {
+    mode: 'announced',
+    updated_at: new Date(pubAt).toISOString(),
+    signal_score: { band: 'high', value: 88 },
+    probabilities: { signal_percent: 82, rounded_24h: 75, rounded_48h: 90 },
+    official_signal: {
+      tweet_id: TWEET_ID,
+      summary: 'Tibo confirmed another reset tomorrow morning',
+      at: new Date(pubAt).toISOString(),
+      url: `https://x.com/thsottiaux/status/${TWEET_ID}`,
+      kind: 'official',
+      signal_type: 'dated_commitment',
+      score: { band: 'high', value: 90 },
+      window: { label: 'Jan 1 AM', end_at: new Date(winEndAt).toISOString(), time_zone: 'UTC' },
+    },
+    tease_signal: {
+      tweet_id: TWEET_ID, // duplicate tweet_id -> must dedupe
+      summary: 'Duplicate tease copy',
+      at: new Date(pubAt).toISOString(),
+    },
+    latest_alert: {
+      tweet_id: ALT_TWEET_ID,
+      summary: 'Secondary follow-up note',
+      at: new Date(pubAt + 5 * MINUTE).toISOString(),
+      signal_type: 'tease',
+    },
+  };
+  const parsed = parseCodexResetComForecast(forecast, { strict: true });
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].eventId, `codex-reset-com:${TWEET_ID}`);
+  assert.equal(parsed[0].source, 'codex-reset-com');
+  assert.equal(parsed[0].provider, 'codex');
+  assert.equal(parsed[0].kind, 'promise');
+  assert.equal(parsed[0].originPostKey, `x:${TWEET_ID}`);
+  assert.equal(parsed[0].windowEndAt, winEndAt);
+  assert.match(parsed[0].title, /codex-reset\.com 信号/);
+  assert.equal(parsed[1].eventId, `codex-reset-com:${ALT_TWEET_ID}`);
+  assert.equal(parsed[1].originPostKey, `x:${ALT_TWEET_ID}`);
+
+  // ② Cross-site fusion: codex-reset-cn + codex-reset-com sharing same tweet_id merge into 1 card (Chinese shell + exact windowEndAt + both sources)
+  {
+    const intel = createResetIntel({
+      storage: makeMemoryStorage(),
+      now: () => now,
+      fetchFn: async (url) => {
+        if (url.includes('codex-reset.com.cn')) {
+          return {
+            ok: true,
+            json: async () => [{
+              id: 'cn-same-tweet',
+              type: 'promise',
+              title: 'Tibo 预告明天再次重置额度',
+              note: '中文完整摘要',
+              url: `https://x.com/thsottiaux/status/${TWEET_ID}`,
+              createdAt: new Date(pubAt).toISOString(),
+            }],
+          };
+        }
+        if (url.includes('codex-reset.com/api/forecast')) {
+          return { ok: true, json: async () => ({ ...forecast, latest_alert: null }) };
+        }
+        return { ok: true, json: async () => ({ events: [], providers: {} }) };
+      },
+    });
+    const res = await intel.refresh();
+    assert.equal(res.success, true);
+    const snap = intel.snapshot();
+    assert.equal(snap.sources.length, 4);
+    assert.equal(snap.events.length, 1, 'same originPostKey across cn and com MUST fuse into 1 event');
+    const fused = snap.events[0];
+    assert.equal(fused.eventId, 'codex-reset-cn:cn-same-tweet');
+    assert.equal(fused.title, 'Tibo 预告明天再次重置额度');
+    assert.equal(fused.windowEndAt, winEndAt);
+    assert.equal(fused.originPostKey, `x:${TWEET_ID}`);
+    assert.deepEqual(fused.corroboratedSources, ['codex-reset-cn', 'codex-reset-com']);
+  }
+
+  // ③ codex-reset-com arrives FIRST and gets aux-reviewed -> 10m later codex-reset-cn posts same tweet -> inherits review, 0 duplicate aux wakes!
+  {
+    let clock = pubAt + 5 * MINUTE;
+    let includeCn = false;
+    const intel = createResetIntel({
+      storage: makeMemoryStorage(),
+      now: () => clock,
+      fetchFn: async (url) => {
+        if (url.includes('codex-reset.com/api/forecast')) {
+          return { ok: true, json: async () => ({ ...forecast, latest_alert: null }) };
+        }
+        if (url.includes('codex-reset.com.cn')) {
+          return {
+            ok: true,
+            json: async () => (includeCn
+              ? [{
+                  id: 'cn-delayed',
+                  type: 'promise',
+                  title: '中文补发：明天再次重置额度',
+                  url: `https://x.com/thsottiaux/status/${TWEET_ID}`,
+                  createdAt: new Date(pubAt + 10 * MINUTE).toISOString(),
+                }]
+              : []),
+          };
+        }
+        return { ok: true, json: async () => ({ events: [], providers: {} }) };
+      },
+    });
+    await intel.refresh();
+    assert.equal(intel.getUnreviewedAuxEvents(clock, { includeAllFresh: true }).length, 1);
+
+    const revRes = await intel.reportIntel({
+      provider: 'codex',
+      basedOnEventId: `codex-reset-com:${TWEET_ID}`,
+      basedOnEventAt: new Date(pubAt).toISOString(),
+      windowEndAt: new Date(winEndAt).toISOString(),
+      level: 'L3',
+      mode: 'sprint',
+      confidence: 94,
+      summary: '核实 Tibo 原帖，确认明日重置。',
+    });
+    assert.equal(revRes.accepted, true);
+    assert.equal(intel.getUnreviewedAuxEvents(clock, { includeAllFresh: true }).length, 0);
+
+    // 10 minutes later codex-reset-cn posts Chinese copy of same tweet_id
+    clock = pubAt + 15 * MINUTE;
+    includeCn = true;
+    await intel.refresh();
+    const afterSnap = intel.snapshot();
+    assert.equal(afterSnap.events.length, 1);
+    assert.equal(afterSnap.events[0].eventId, 'codex-reset-cn:cn-delayed');
+    assert.deepEqual(afterSnap.events[0].corroboratedSources, ['codex-reset-cn', 'codex-reset-com']);
+    assert.equal(afterSnap.events[0].auxReview?.confidence, 94);
+    assert.equal(afterSnap.events[0].auxReview?.summary, '核实 Tibo 原帖，确认明日重置。');
+    assert.deepEqual(
+      intel.getUnreviewedAuxEvents(clock, { includeAllFresh: true }),
+      [],
+      'fused Chinese copy of an already-reviewed originPostKey MUST NOT re-wake aux session',
+    );
+  }
+
+  // ④ Aux prompt cross-site dedup instruction + origin/sources tags + panel 4-source UI checks
+  const auxBody = formatAuxWakeBody({
+    events: [{
+      provider: 'codex',
+      eventId: 'codex-reset-cn:cn-same-tweet',
+      kind: 'promise',
+      publishedAt: pubAt,
+      at: pubAt,
+      originPostKey: `x:${TWEET_ID}`,
+      corroboratedSources: ['codex-reset-cn', 'codex-reset-com'],
+      title: 'Tibo 预告明天再次重置额度',
+    }],
+    baselineEvents: [],
+    reason: '核验',
+    controlPort: 18472,
+    nowMs: now,
+  });
+  assert.match(auxBody, /跨站同源去重纪律/);
+  assert.match(auxBody, /codex-reset\.com/);
+  assert.match(auxBody, new RegExp(`origin=x:${TWEET_ID}`));
+  assert.match(auxBody, /sources=codex-reset-cn\+codex-reset-com/);
+
+  const panelHtml = readFileSync(new URL('./panel/index.html', import.meta.url), 'utf8');
+  assert.match(panelHtml, /四源重置情报/);
+  assert.match(panelHtml, /id: 'codex-reset-com', name: 'codex-reset\.com', url: 'https:\/\/codex-reset\.com\/zh\/'/);
+  assert.match(panelHtml, /ev\.corroboratedSources/);
+  assert.match(panelHtml, /codex-reset\.cn/);
 });

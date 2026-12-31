@@ -53,6 +53,12 @@ export const INTEL_SOURCES = Object.freeze([
     url: 'https://codex-reset.com.cn/api/records',
   }),
   Object.freeze({
+    id: 'codex-reset-com',
+    label: 'codex-reset.com',
+    provider: 'codex',
+    url: 'https://codex-reset.com/api/forecast',
+  }),
+  Object.freeze({
     id: 'geminireset',
     label: 'geminireset.net',
     provider: 'antigravity',
@@ -78,7 +84,19 @@ const L0_EVIDENCE_MAX_AGE_MS = 24 * HOUR_MS;
 const FUTURE_RESET_MAX_HORIZON_MS = 72 * HOUR_MS;
 const BEIJING_OFFSET_MS = 8 * HOUR_MS;
 const FUTURE_COMMIT_KINDS = new Set(['reset', 'promise', 'announcement', 'note', 'pending_reset']);
-const FUTURE_COMMIT_SOURCES = new Set(['codex-reset-cn', 'geminireset']);
+const FUTURE_COMMIT_SOURCES = new Set(['codex-reset-cn', 'codex-reset-com', 'geminireset']);
+const X_STATUS_ID_RE = /^https?:\/\/(?:www\.|mobile\.)?(?:x\.com|twitter\.com)\/[^/\s]+\/status\/(\d{5,25})(?:[/?#]|$)/i;
+const DIGITS_ONLY_RE = /^\d{5,25}$/;
+
+export function extractOriginPostKey(url, fallbackTweetId = '') {
+  if (typeof url === 'string' && url.trim()) {
+    const m = url.trim().match(X_STATUS_ID_RE);
+    if (m) return `x:${m[1]}`;
+  }
+  const rawId = cleanText(String(fallbackTweetId ?? ''));
+  if (DIGITS_ONLY_RE.test(rawId)) return `x:${rawId}`;
+  return null;
+}
 
 export const COOLDOWN_KEYWORD_RE = /last one for a bit|one final push|no more resets|最后一次|短期内最后/i;
 const CLAUSE_SPLIT_RE = /[\r\n，,。；;！!？?·|]+/;
@@ -754,6 +772,7 @@ export function parseCodexResetRecords(payload, { strict = false } = {}) {
     const note = truncateText(dedupedParts.join(' · '), CODEX_SUMMARY_MAX_LEN);
     const summary = truncateText(note || title, CODEX_SUMMARY_MAX_LEN);
     const url = sanitizeSafeUrl(row.url);
+    const originPostKey = extractOriginPostKey(row.url || url, row.tweet_id ?? row.tweetId ?? '');
     events.push({
       eventId: `codex-reset-cn:${id}`,
       id,
@@ -770,11 +789,83 @@ export function parseCodexResetRecords(payload, { strict = false } = {}) {
       rawClauses,
       rawText,
       url,
+      originPostKey,
+      corroboratedSources: ['codex-reset-cn'],
       crossChecked: false,
     });
   }
   if (strict && boundedRows.length > 0 && events.length === 0) {
     throw new Error('codex-reset-cn 全部记录结构或时间无效');
+  }
+  return events;
+}
+
+export function parseCodexResetComForecast(payload, { strict = false } = {}) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    if (strict) throw new Error('codex-reset.com 返回数据结构异常');
+    return [];
+  }
+  const mode = cleanText(payload.mode || '').toLowerCase();
+  const candidates = [payload.official_signal, payload.tease_signal, payload.latest_alert];
+  const seenTweetIds = new Set();
+  const seenEventIds = new Set();
+  const events = [];
+
+  for (const sig of candidates) {
+    if (!sig || typeof sig !== 'object' || Array.isArray(sig)) continue;
+    const tweetId = cleanText(String(sig.tweet_id ?? ''));
+    if (tweetId) {
+      if (seenTweetIds.has(tweetId)) continue;
+      seenTweetIds.add(tweetId);
+    }
+    const publishedAt = parseTimestamp(sig.at ?? payload.updated_at);
+    if (!isReasonableTimestamp(publishedAt)) continue;
+    const rawWinEnd = parseTimestamp(sig.window?.end_at ?? sig.window?.target_at);
+    const windowEndAt = isReasonableTimestamp(rawWinEnd) && rawWinEnd > publishedAt ? rawWinEnd : null;
+    const signalType = cleanText(sig.signal_type || '').toLowerCase();
+    const kind = (signalType === 'dated_commitment' || mode === 'announced') ? 'promise' : 'note';
+    const rawId = tweetId || `${kind}:${publishedAt}:${cleanText(sig.kind || '').slice(0, 16)}`;
+    const id = sanitizeSafeExternalId(rawId, 'com');
+    const eventId = `codex-reset-com:${id}`;
+    if (seenEventIds.has(eventId)) continue;
+    seenEventIds.add(eventId);
+
+    const rawUrl = typeof sig.url === 'string' && sig.url.trim()
+      ? sig.url.trim()
+      : (DIGITS_ONLY_RE.test(tweetId) ? `https://x.com/i/web/status/${tweetId}` : '');
+    const url = sanitizeSafeUrl(rawUrl);
+    const originPostKey = extractOriginPostKey(rawUrl || url, tweetId);
+    const band = cleanText(sig.score?.band || payload.signal_score?.band || '');
+    const pctNum = Number(payload.probabilities?.signal_percent);
+    const pct = Number.isFinite(pctNum) && payload.probabilities?.signal_percent !== null && payload.probabilities?.signal_percent !== ''
+      ? `${Math.round(pctNum)}%`
+      : '';
+    const winLabel = cleanText(sig.window?.label || '');
+    const metaParts = [band, pct, winLabel].filter(Boolean);
+    const title = truncateText(metaParts.length ? `codex-reset.com 信号（${metaParts.join(' · ')}）` : 'codex-reset.com 官方信号', 120);
+    const sigSummary = cleanRedactedText(sig.summary || '', SUMMARY_MAX_LEN);
+    const rawClauses = dedupeTextParts([title, sigSummary, winLabel]);
+    const rawText = rawClauses.join('\n');
+    events.push({
+      eventId,
+      id,
+      source: 'codex-reset-com',
+      provider: 'codex',
+      kind,
+      at: publishedAt,
+      publishedAt,
+      effectiveAt: null,
+      windowEndAt,
+      title,
+      note: sigSummary,
+      summary: truncateText(sigSummary || title, SUMMARY_MAX_LEN),
+      rawClauses,
+      rawText,
+      url,
+      originPostKey,
+      corroboratedSources: ['codex-reset-com'],
+      crossChecked: false,
+    });
   }
   return events;
 }
@@ -908,6 +999,15 @@ function isCrossCheckEligible(ev, now) {
   return true;
 }
 
+function sortCorroboratedSources(list) {
+  const unique = [...new Set((Array.isArray(list) ? list : []).map((s) => cleanText(s)).filter(Boolean))];
+  return unique.sort((a, b) => {
+    if (a === 'codex-reset-cn') return -1;
+    if (b === 'codex-reset-cn') return 1;
+    return a.localeCompare(b);
+  });
+}
+
 function mergeAndClassifyEvents(rawEvents, { now, jumpList = [], lastLocalJumpAtByPlatform = null } = {}) {
   // Bound pairwise work before cross-checking.
   const validRaw = rawEvents
@@ -916,6 +1016,11 @@ function mergeAndClassifyEvents(rawEvents, { now, jumpList = [], lastLocalJumpAt
     .map((ev) => ({
       ...ev,
       kind: ev.source === 'local_jump' ? 'local_jump' : sanitizeExternalKind(ev.kind, ev.source === 'codex-reset-cn' ? 'note' : 'reset'),
+      originPostKey: cleanText(ev.originPostKey || '') || extractOriginPostKey(ev.url),
+      corroboratedSources: sortCorroboratedSources([
+        ...(Array.isArray(ev.corroboratedSources) ? ev.corroboratedSources : []),
+        ev.source,
+      ]),
     }));
   const primaryUrls = new Set();
   for (const ev of validRaw) {
@@ -925,7 +1030,7 @@ function mergeAndClassifyEvents(rawEvents, { now, jumpList = [], lastLocalJumpAt
   }
 
   // Strict cross-source verification: >= 2 distinct sources, same provider, both unexpired eligible
-  // reset/announcement/promise (never cooldown or chatter note), same normalized URL OR same window + <=2h.
+  // reset/announcement/promise (never cooldown or chatter note), same originPostKey / normalized URL OR same window + <=2h.
   const isCrossCheckedEvent = (candidate) => {
     if (!isCrossCheckEligible(candidate, now)) return false;
     const matchedSources = new Set([candidate.source]);
@@ -935,6 +1040,7 @@ function mergeAndClassifyEvents(rawEvents, { now, jumpList = [], lastLocalJumpAt
       if (other === candidate || other.provider !== candidate.provider || !other.source) continue;
       if (other.source === candidate.source) continue;
       if (!isCrossCheckEligible(other, now)) continue;
+      const sameOrigin = Boolean(candidate.originPostKey && other.originPostKey && candidate.originPostKey === other.originPostKey);
       const sameUrl = Boolean(candidate.url && other.url && candidate.url === other.url);
       const otherAt = parseTimestamp(other.publishedAt ?? other.at);
       const otherWin = parseTimestamp(other.windowEndAt);
@@ -943,7 +1049,7 @@ function mergeAndClassifyEvents(rawEvents, { now, jumpList = [], lastLocalJumpAt
         && Math.abs(candWin - otherWin) <= CROSS_CHECK_WINDOW_MS;
       const nearTime = windowConsistent && Number.isFinite(candAt) && Number.isFinite(otherAt)
         && Math.abs(candAt - otherAt) <= CROSS_CHECK_WINDOW_MS;
-      if (sameUrl || nearTime) matchedSources.add(other.source);
+      if (sameOrigin || sameUrl || nearTime) matchedSources.add(other.source);
     }
     return matchedSources.size >= 2;
   };
@@ -966,7 +1072,66 @@ function mergeAndClassifyEvents(rawEvents, { now, jumpList = [], lastLocalJumpAt
     }
   }
 
-  const list = [...deduped.values()];
+  // Cross-site same-origin fusion: merge distinct external sources sharing the same provider + originPostKey.
+  const sourcePriority = (ev) => {
+    if (ev.source === 'codex-reset-cn') return 4;
+    if (ev.source === 'geminireset') return 3;
+    if (ev.source === 'codex-reset-com') return 2;
+    if (ev.source === 'si-reset') return 1;
+    return 0;
+  };
+  const originGroups = new Map();
+  const list = [];
+  for (const ev of deduped.values()) {
+    if (ev.source === 'local_jump' || !ev.originPostKey) {
+      list.push(ev);
+      continue;
+    }
+    const gKey = `${ev.provider}:${ev.originPostKey}`;
+    if (!originGroups.has(gKey)) originGroups.set(gKey, []);
+    originGroups.get(gKey).push(ev);
+  }
+  for (const group of originGroups.values()) {
+    if (group.length === 1) {
+      list.push(group[0]);
+      continue;
+    }
+    const sorted = [...group].sort((a, b) => {
+      const pDiff = sourcePriority(b) - sourcePriority(a);
+      if (pDiff !== 0) return pDiff;
+      const aRaw = Number((Array.isArray(a.rawClauses) && a.rawClauses.length > 0) || Boolean(a.rawText));
+      const bRaw = Number((Array.isArray(b.rawClauses) && b.rawClauses.length > 0) || Boolean(b.rawText));
+      if (bRaw !== aRaw) return bRaw - aRaw;
+      return (b.summary?.length || 0) - (a.summary?.length || 0);
+    });
+    const primary = sorted[0];
+    const primaryPubAt = parseTimestamp(primary.publishedAt ?? primary.at);
+    const hasPrimaryFreshRaw = (Array.isArray(primary.rawClauses) && primary.rawClauses.length > 0)
+      || (typeof primary.rawText === 'string' && primary.rawText.trim().length > 0);
+    const mergedSources = sortCorroboratedSources(sorted.flatMap((item) => [item.source, ...(item.corroboratedSources || [])]));
+    let mergedWindowEnd = parseTimestamp(primary.windowEndAt);
+    if (!isReasonableTimestamp(mergedWindowEnd) || (Number.isFinite(primaryPubAt) && mergedWindowEnd <= primaryPubAt)) {
+      mergedWindowEnd = null;
+    }
+    if (hasPrimaryFreshRaw) {
+      for (const sec of sorted.slice(1)) {
+        const secWin = parseTimestamp(sec.windowEndAt);
+        if (!isReasonableTimestamp(secWin)) continue;
+        if (Number.isFinite(primaryPubAt) && secWin <= primaryPubAt) continue;
+        if (mergedWindowEnd === null || secWin < mergedWindowEnd) {
+          mergedWindowEnd = secWin;
+        }
+      }
+    }
+    const eligibleCount = new Set(sorted.filter((ev) => isCrossCheckEligible(ev, now)).map((ev) => ev.source)).size;
+    list.push({
+      ...primary,
+      windowEndAt: mergedWindowEnd ?? primary.windowEndAt ?? null,
+      originPostKey: primary.originPostKey,
+      corroboratedSources: mergedSources,
+      crossChecked: Boolean(primary.crossChecked || eligibleCount >= 2),
+    });
+  }
 
   // Phase A: compute original judgment once for fresh items; SKIP Phase A for retained items
   // that already carry frozen rulesVersion + originalLevel (never re-parse truncated titles!).
@@ -1396,6 +1561,24 @@ export function createResetIntel({
     return true;
   }
 
+  function findEventReview(ev) {
+    if (!ev || typeof ev !== 'object') return null;
+    const direct = eventReviews[ev.eventId] || (ev.id ? eventReviews[ev.id] : null);
+    if (direct) return direct;
+    const originKey = cleanText(ev.originPostKey || '') || extractOriginPostKey(ev.url);
+    if (!originKey) return null;
+    let best = null;
+    for (const rev of Object.values(eventReviews)) {
+      if (!rev || typeof rev !== 'object') continue;
+      if (rev.originPostKey !== originKey) continue;
+      if (rev.provider && ev.provider && rev.provider !== ev.provider) continue;
+      if (!best || (Number(rev.judgedAt) || 0) > (Number(best.judgedAt) || 0)) {
+        best = rev;
+      }
+    }
+    return best;
+  }
+
   function findMatchingEventForReview(provider, { eventId = '', sourceUrl = null, basedOnEventAt = null } = {}, eventList = events) {
     if (!Array.isArray(eventList) || eventList.length === 0) return null;
     const explicitId = cleanText(eventId);
@@ -1571,8 +1754,8 @@ export function createResetIntel({
             }
             let nextId = rest.id;
             let nextEventId = oldEventId;
-            if (src === 'codex-reset-cn' || src === 'geminireset' || src === 'si-reset') {
-              const prefix = src === 'codex-reset-cn' ? 'codex' : (src === 'geminireset' ? 'gemini' : 'si');
+            if (src === 'codex-reset-cn' || src === 'codex-reset-com' || src === 'geminireset' || src === 'si-reset') {
+              const prefix = src === 'codex-reset-cn' ? 'codex' : (src === 'codex-reset-com' ? 'com' : (src === 'geminireset' ? 'gemini' : 'si'));
               const fallbackId = `${provider}:${parseTimestamp(rest.publishedAt ?? rest.at) ?? 0}`;
               const rawIdPart = rest.id !== undefined && rest.id !== null && String(rest.id).trim() !== ''
                 ? String(rest.id)
@@ -1647,12 +1830,15 @@ export function createResetIntel({
         const lvl = normalizeLevel(rev.level);
         if (!lvl) continue;
         const mappedId = eventIdMap.get(id) ?? id;
+        const matchedForRev = events.find((ev) => ev?.eventId === mappedId || ev?.id === mappedId) || null;
         mapped[mappedId] = {
           level: lvl,
           mode: normalizeMode(rev.mode) || defaultModeForLevel(lvl),
           confidence: clampNumber(rev.confidence, 0, 100, defaultConfidenceForLevel(lvl)),
           summary: cleanRedactedText(rev.summary || '', SUMMARY_MAX_LEN),
           sourceUrl: sanitizeSafeUrl(rev.sourceUrl),
+          provider: normalizeProvider(rev.provider) || matchedForRev?.provider || null,
+          originPostKey: cleanText(rev.originPostKey || '') || matchedForRev?.originPostKey || extractOriginPostKey(rev.sourceUrl) || null,
           judgedAt: Number.isFinite(rev.judgedAt) ? rev.judgedAt : bootAt,
           expiresAt: Number.isFinite(rev.expiresAt) ? rev.expiresAt : null,
           targetResetAt: Number.isFinite(rev.targetResetAt) ? rev.targetResetAt : null,
@@ -1692,6 +1878,8 @@ export function createResetIntel({
             confidence: clampNumber(srcRep.confidence, 0, 100, defaultConfidenceForLevel(lvl)),
             summary: cleanRedactedText(srcRep.summary || '', SUMMARY_MAX_LEN),
             sourceUrl: sanitizeSafeUrl(srcRep.sourceUrl),
+            provider: p,
+            originPostKey: cleanText(matched.originPostKey || '') || extractOriginPostKey(srcRep.sourceUrl || matched.url) || null,
             judgedAt: Number.isFinite(srcRep.reportedAt) ? srcRep.reportedAt : bootAt,
             expiresAt: Number.isFinite(srcRep.expiresAt) ? srcRep.expiresAt : null,
             targetResetAt: Number.isFinite(srcRep.targetResetAt) ? srcRep.targetResetAt : null,
@@ -1767,6 +1955,9 @@ export function createResetIntel({
           const payload = await fetchJsonWithTimeout(targetUrl, fetchFn, timeoutMs, maxResponseBytes, activeControllers);
           if (meta.id === 'codex-reset-cn') {
             return { parsedEvents: parseCodexResetRecords(payload, { strict: true }), nextAverages: null };
+          }
+          if (meta.id === 'codex-reset-com') {
+            return { parsedEvents: parseCodexResetComForecast(payload, { strict: true }), nextAverages: null };
           }
           if (meta.id === 'geminireset') {
             return { parsedEvents: parseGeminiResetEvents(payload, { strict: true }), nextAverages: null };
@@ -1864,7 +2055,7 @@ export function createResetIntel({
         return { success: false, disposed: true, errors: ['已停止'], snapshot: snapshot() };
       }
       if (errors.length) onLog(`重置情报部分源拉取失败：${errors.join('；')}`);
-      else onLog(`已刷新三源重置情报（${events.length} 条）`);
+      else onLog(`已刷新四源重置情报（${events.length} 条）`);
       onChanged();
       return { success: okCount > 0, errors, okCount, snapshot: snapshot() };
     } finally {
@@ -2217,6 +2408,9 @@ export function createResetIntel({
         ? { ...liveActiveReports, [provider]: report }
         : { ...liveActiveReports };
       const reviewKey = reviewTargetEvent?.eventId || '';
+      const reviewOriginKey = cleanText(reviewTargetEvent?.originPostKey || '')
+        || extractOriginPostKey(sourceUrl || reviewTargetEvent?.url)
+        || null;
       const eventReviewEntry = reviewKey
         ? {
             level,
@@ -2224,6 +2418,8 @@ export function createResetIntel({
             confidence,
             summary,
             sourceUrl,
+            provider,
+            originPostKey: reviewOriginKey,
             judgedAt: at,
             expiresAt: (level === 'L1' && ttlHours === 0) ? null : (Number.isFinite(expiresAt) ? expiresAt : null),
             targetResetAt: Number.isFinite(targetResetAt) ? targetResetAt : null,
@@ -2480,7 +2676,7 @@ export function createResetIntel({
         if (Number.isFinite(ev.expiresAt) && ev.expiresAt <= at) return false;
         if (Number.isFinite(ev.targetResetAt) && ev.targetResetAt <= at) return false;
       }
-      if (eventReviews[ev.eventId] || (ev.id && eventReviews[ev.id])) return false;
+      if (findEventReview(ev)) return false;
       if (reviewedEventIds.includes(ev.eventId)) return false;
       const evAt = parseTimestamp(ev.publishedAt ?? ev.at);
       const providerClearedAt = clearedAt[ev.provider];
@@ -2577,7 +2773,7 @@ export function createResetIntel({
             projected = { ...ev, level: 'L1', mode: 'none', confidence: 50, expiresAt: null, expired: true, expiredReason: 'ttl_expired' };
           }
         }
-        const rawRev = eventReviews[ev?.eventId] || (ev?.id ? eventReviews[ev.id] : null);
+        const rawRev = findEventReview(ev);
         const auxReview = rawRev
           ? {
               level: rawRev.level,
@@ -2623,6 +2819,10 @@ export function createResetIntel({
           originalConfidence: origConf,
           expired: Boolean(projected?.expired),
           expiredReason: projected?.expiredReason ?? null,
+          originPostKey: projected?.originPostKey ?? null,
+          corroboratedSources: Array.isArray(projected?.corroboratedSources) && projected.corroboratedSources.length
+            ? projected.corroboratedSources
+            : (projected?.source ? [projected.source] : []),
           auxReview,
           url: sanitizeSafeUrl(projected?.url),
           title: redactSensitiveText(projected?.title),

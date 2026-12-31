@@ -1237,7 +1237,7 @@
 
     <details id="policy-intel-details" class="card" data-collapse-key="policy-intel">
       <summary>
-        <span class="summary-left"><span class="chev">▸</span><span>三源重置情报</span></span>
+        <span class="summary-left"><span class="chev">▸</span><span>四源重置情报</span></span>
         <span class="monitor-summary-right">
           <span id="policy-intel-sources" class="policy-sources"></span>
           <span id="policy-intel-summary" class="quiet number">—</span>
@@ -2025,11 +2025,15 @@
   /* ==================== Pool Monitor ==================== */
   const POLICY_DEFAULT_SOURCES = [
     { id: 'codex-reset-cn', name: 'codex-reset.com.cn', url: 'https://codex-reset.com.cn/' },
+    { id: 'codex-reset-com', name: 'codex-reset.com', url: 'https://codex-reset.com/zh/' },
     { id: 'geminireset', name: 'geminireset.net', url: 'https://www.geminireset.net/' },
     { id: 'si-reset', name: 'si-reset.com', url: 'https://si-reset.com/' },
   ];
   const POLICY_SOURCE_URLS = Object.fromEntries(
     POLICY_DEFAULT_SOURCES.map((s) => [s.id, s.url]),
+  );
+  const POLICY_SOURCE_NAMES = Object.fromEntries(
+    POLICY_DEFAULT_SOURCES.map((s) => [s.id, s.name]),
   );
   const DEFAULT_QUOTA_CALIBRATION = {
     codexPlusWeeklyTokens: 140_000_000,
@@ -2119,8 +2123,10 @@
   }
 
   function shortSourceName(raw) {
-    return String(raw || '源')
-      .replace(/^https?:\/\//i, '')
+    const cleaned = String(raw || '源').replace(/^https?:\/\//i, '');
+    if (/codex-reset\.com\.cn$/i.test(cleaned)) return 'codex-reset.cn';
+    if (/codex-reset\.com$/i.test(cleaned)) return 'codex-reset.com';
+    return cleaned
       .replace(/\.com\.cn$/i, '')
       .replace(/\.(net|com|cn|org|io)$/i, '') || '源';
   }
@@ -2368,7 +2374,7 @@
     } else if (intel.judgedBy === 'local_jump' || intel.localJumpConfirmed) {
       kids.push(node('span', '本机', 'badge good'));
     } else {
-      kids.push(node('span', '三源', 'badge outline'));
+      kids.push(node('span', '四源', 'badge outline'));
     }
     kids.push(node('span', summaryText, 'monitor-intel-strip-text'));
     const safeUrl = safeHttpUrl(intel.sourceUrl);
@@ -2387,11 +2393,11 @@
       clr.style.padding = '0 5px';
       clr.style.minHeight = '18px';
       clr.textContent = '×';
-      clr.title = '清除辅会话覆盖，恢复三源判定';
+      clr.title = '清除辅会话覆盖，恢复四源判定';
       clr.setAttribute('aria-label', '清除辅会话覆盖');
       clr.disabled = Boolean(policyPending);
       clr.addEventListener('click', () => {
-        void policyAction('policy.clearAuxIntel', { platform }, '已清除辅会话覆盖，恢复三源判定。');
+        void policyAction('policy.clearAuxIntel', { platform }, '已清除辅会话覆盖，恢复四源判定。');
       });
       kids.push(clr);
     }
@@ -3179,7 +3185,7 @@
       ? state.intel.sources
       : POLICY_DEFAULT_SOURCES.map((s) => ({ ...s, ok: null, itemCount: 0, error: null, fetchedAt: null }));
     $('policy-intel-sources').replaceChildren(...sources.map((src) => {
-      const srcUrl = safeHttpUrl(src.url || POLICY_SOURCE_URLS[src.id] || '');
+      const srcUrl = safeHttpUrl(POLICY_SOURCE_URLS[src.id] || src.url || '');
       const pill = srcUrl
         ? document.createElement('a')
         : node('span', null, '');
@@ -3309,7 +3315,10 @@
 
         const foot = node('div', null, 'policy-event-foot');
         const byText = rev ? '辅会话已评判' : policyJudgedByLabel(ev.judgedBy);
-        const footMeta = [ev.source || '', byText].filter(Boolean).join(' · ');
+        const srcText = Array.isArray(ev.corroboratedSources) && ev.corroboratedSources.length > 1
+          ? ev.corroboratedSources.map((id) => POLICY_SOURCE_NAMES[id] || id).join(' + ')
+          : (POLICY_SOURCE_NAMES[ev.source] || ev.source || '');
+        const footMeta = [srcText, byText].filter(Boolean).join(' · ');
         foot.append(node('span', footMeta || '—'));
         const safeUrl = safeHttpUrl(ev.url);
         if (safeUrl) {
@@ -5137,7 +5146,7 @@
 
   // Pool monitor bindings
   $('policy-refresh-all').addEventListener('click', () => {
-    void policyAction('policy.refreshAll', undefined, '已刷新双池现状、用量与三源情报。', { timeoutMs: 60_000 });
+    void policyAction('policy.refreshAll', undefined, '已刷新双池现状、用量与四源情报。', { timeoutMs: 60_000 });
   });
   $('policy-copy-mcp').addEventListener('click', async (event) => {
     const port = Number.isFinite(policyState?.controlPort) && policyState.controlPort > 0 ? policyState.controlPort : 18472;
@@ -5150,7 +5159,7 @@
     }
   });
   $('policy-refresh-intel').addEventListener('click', () => {
-    void policyAction('policy.refreshIntel', undefined, '已刷新三源重置情报。', { timeoutMs: 60_000 });
+    void policyAction('policy.refreshIntel', undefined, '已刷新四源重置情报。', { timeoutMs: 60_000 });
   });
   $('policy-wake-aux').addEventListener('click', () => {
     if (policyConfigDirty) {
