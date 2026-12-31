@@ -124,22 +124,51 @@ function defaultAgySessionsRoot() {
   return join(homedir(), '.config', 'orca', 'agy-sessions');
 }
 
-function extractSafeSessionHash(paneKey) {
+export function extractSafeSessionHash(paneKey) {
   const raw = cleanText(paneKey);
   if (!raw) return '';
   const tokens = raw.split(/[:/\\]+/).map((s) => s.trim()).filter(Boolean);
-  for (const token of tokens) {
-    if (SAFE_SESSION_ID_RE.test(token)) return token;
+  for (let i = tokens.length - 1; i >= 0; i -= 1) {
+    if (SAFE_SESSION_ID_RE.test(tokens[i])) return tokens[i];
   }
   return '';
 }
 
-function defaultResolveAgySubModel({ paneKey } = {}) {
+function resolveAgySessionDir(root, sessionHash) {
+  const direct = join(root, sessionHash);
+  try {
+    if (statSync(direct).isDirectory()) return direct;
+  } catch { /* try normalized forms */ }
+  const compact = sessionHash.replace(/-/g, '').toLowerCase();
+  if (compact !== sessionHash && SAFE_SESSION_ID_RE.test(compact)) {
+    const compactDir = join(root, compact);
+    try {
+      if (statSync(compactDir).isDirectory()) return compactDir;
+    } catch { /* try masked UUID match */ }
+  }
+  if (/^[0-9a-f]{32}$/.test(compact)) {
+    const prefix = compact.slice(0, 8);
+    const suffix = compact.slice(-12);
+    try {
+      const matches = readdirSync(root, { withFileTypes: true }).filter((d) => {
+        if (!d.isDirectory() || !/^[0-9a-f]{32}$/i.test(d.name)) return false;
+        const lower = d.name.toLowerCase();
+        return lower.slice(0, 8) === prefix && lower.slice(-12) === suffix;
+      });
+      if (matches.length === 1) return join(root, matches[0].name);
+    } catch { /* ignore */ }
+  }
+  return null;
+}
+
+export function defaultResolveAgySubModel({ paneKey } = {}, sessionsRoot = defaultAgySessionsRoot()) {
   const sessionHash = extractSafeSessionHash(paneKey);
   if (!sessionHash) return null;
   let fd = null;
   try {
-    const brainDir = join(defaultAgySessionsRoot(), sessionHash, 'brain');
+    const sessionDir = resolveAgySessionDir(sessionsRoot, sessionHash);
+    if (!sessionDir) return null;
+    const brainDir = join(sessionDir, 'brain');
     const entries = readdirSync(brainDir, { withFileTypes: true }).filter((d) => d.isDirectory()).slice(0, 20);
     let bestPath = null;
     let bestMtime = -1;

@@ -1322,7 +1322,7 @@ export function createPoolMonitor({
     }
   }
 
-  async function evaluate({ allowDispatch = true, forceUsage = false } = {}) {
+  async function evaluate({ allowDispatch = true, forceUsage = false, forceMainModel = false } = {}) {
     await ready;
     if (disposed) return lastEval;
     const myEvalSeq = ++evalSeq;
@@ -1375,7 +1375,7 @@ export function createPoolMonitor({
     let probedMainSession = lastMainSession;
     if (dispatcher && typeof dispatcher.probeMainSessionModel === 'function') {
       try {
-        probedMainSession = sanitizeMainSession(await dispatcher.probeMainSessionModel(config));
+        probedMainSession = sanitizeMainSession(await dispatcher.probeMainSessionModel(config, forceMainModel ? { force: true } : undefined));
       } catch {
         probedMainSession = null;
       }
@@ -1745,7 +1745,7 @@ export function createPoolMonitor({
       }
     }
     if (!disposed) {
-      await evaluate({ allowDispatch: true, forceUsage: true });
+      await evaluate({ allowDispatch: true, forceUsage: true, forceMainModel: true });
     }
     const partialFailure = errors.length > 0;
     return {
@@ -1778,9 +1778,16 @@ export function createPoolMonitor({
         snapshot: snapshot(),
       };
     }
+    const mainBindingChanged = nextConfig.mainBotName !== config.mainBotName
+      || nextConfig.mainChatId !== config.mainChatId;
     config = nextConfig;
+    if (mainBindingChanged) {
+      lastObservedMainModel = null;
+      lastMainSession = null;
+      await persistState();
+    }
     appendLog('config', '已更新监控台与配额校准配置');
-    await evaluate({ allowDispatch: false });
+    await evaluate({ allowDispatch: false, forceMainModel: mainBindingChanged });
     return { success: true, snapshot: snapshot() };
   }
 

@@ -8,7 +8,7 @@ import { createCockpitCodexSource, createCockpitSource, normalizeCockpitCodexQuo
 import { cleanRedactedText, mapOrcaCliError, redactSensitiveText, redactValue, sanitizeSafeExternalId, sanitizeSafeUrl } from './src/core/redact.mjs';
 import { hasHealthyQ1Fallback } from './src/core/concurrency-policy.mjs';
 import { applyTimeAndSupersedeState, evaluateOriginalClassification, resolveScheduledResetAt } from './src/core/reset-intel.mjs';
-import { formatAuxWakeBody } from './src/core/session-dispatcher.mjs';
+import { defaultResolveAgySubModel, extractSafeSessionHash, formatAuxWakeBody } from './src/core/session-dispatcher.mjs';
 import {
   classifyIntelEvent,
   computeEstimatedDaysLeft,
@@ -5571,4 +5571,90 @@ test('main-session-model: probe mapping/fallback/cache, cold-start silence, mode
   assert.match(panelHtml, /id="policy-rec-active-neon"/);
   assert.match(panelHtml, /id="policy-rec-active-webneon"/);
   assert.match(panelHtml, /请确认手动覆盖外派并发（不含主会话）/);
+
+  // ⑥ Real paneKey format (structured-agent-session-...:<uuid>) resolves masked 32-hex Helium dir; refreshAll forces re-probe; rebinding resets baseline
+  {
+    const realPaneKey = 'structured-agent-session-a19cd7ce-c3dd-4e92-a6e0-1d6200795c43:8a8de977-79f5-48f4-aca3-193a80ab4f1f';
+    assert.equal(extractSafeSessionHash(realPaneKey), '8a8de977-79f5-48f4-aca3-193a80ab4f1f');
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'rotator-agy-pane-'));
+    try {
+      const maskedHexDir = '8a8de97779f5f8f40ca3193a80ab4f1f';
+      const transcriptDir = join(tmpRoot, maskedHexDir, 'brain', 'conv-12345678', '.system_generated', 'logs');
+      mkdirSync(transcriptDir, { recursive: true });
+      writeFileSync(
+        join(transcriptDir, 'transcript.jsonl'),
+        `${JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'Gemini Helium (High)' })}\n`,
+        'utf8',
+      );
+      assert.equal(defaultResolveAgySubModel({ paneKey: realPaneKey }, tmpRoot), 'helium');
+
+      // Ambiguous second matching 32-hex directory fails closed to null
+      const dupHexDir = '8a8de97779f5f8f41ca3193a80ab4f1f';
+      mkdirSync(join(tmpRoot, dupHexDir), { recursive: true });
+      assert.equal(defaultResolveAgySubModel({ paneKey: realPaneKey }, tmpRoot), null);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+
+    // refreshAll forces re-probe within 60s cache; rebinding resets lastObservedMainModel without false wake
+    const store = makeMemoryStorage({
+      'rotator-policy-config': {
+        enabled: true,
+        pushEnabled: true,
+        mainBotName: 'leader',
+        mainChatId: 'chat-a',
+        auxAutoWake: true,
+        auxBotName: 'aux',
+        auxChatId: 'chat-aux',
+        auxDailySweepCount: 0,
+        maxDailyAutoAuxWakes: 10,
+      },
+    });
+    const chatAgents = { 'chat-a': 'antigravity', 'chat-b': 'codex' };
+    const auxSends = [];
+    let mon = null;
+    const disp = createSessionDispatcher({
+      storage: store,
+      now: () => tNow,
+      getConfig: () => mon.getConfig(),
+      resolveAgySubModel: async () => null,
+      execOrca: async (args, opts) => {
+        if (args[0] === 'agent' && args[1] === 'show') {
+          return { ok: true, result: { places: [{ agent: chatAgents[args[2]] || 'antigravity', paneKey: realPaneKey }] } };
+        }
+        if (args[0] === 'orchestration' && args[1] === 'send' && args[args.indexOf('--to') + 1] === 'bot:aux') {
+          auxSends.push(opts?.stdin ?? '');
+        }
+        return { delivered: true };
+      },
+    });
+    mon = createPoolMonitor({
+      storage: store,
+      codex: { read: async () => makeState([makeAccount('c1', 80, 80, { planType: 'plus', updatedAt: tNow })], { at: tNow }) },
+      antigravity: { read: async () => makeState([makeAccount('g1', 80, 80, { planType: 'Google AI Pro', updatedAt: tNow })], { at: tNow }) },
+      dispatcher: disp,
+      snapshotPath: null,
+      now: () => tNow,
+    });
+    await mon.ready;
+    await mon.evaluate({ allowDispatch: true }); // baseline neon on chat-a
+    assert.equal((await mon.getCompactMonitor()).mainSession?.modelFamily, 'neon');
+    assert.equal(auxSends.length, 0);
+
+    // Same clock (inside 60s cache), change chat-a agent and call refreshAll() -> immediately detects astra
+    chatAgents['chat-a'] = 'codex';
+    await mon.refreshAll();
+    assert.equal((await mon.getCompactMonitor()).mainSession?.modelFamily, 'astra');
+    assert.equal(auxSends.length, 1);
+    assert.match(auxSends[0], /main_model_changed/);
+
+    // Rebind to chat-b (different model codex -> antigravity) -> resets baseline with 0 false wake
+    chatAgents['chat-b'] = 'antigravity';
+    const rebindRes = await mon.setConfig({ mainChatId: 'chat-b' });
+    assert.equal(rebindRes.success, true);
+    assert.equal((await mon.getCompactMonitor()).mainSession?.modelFamily, 'neon');
+    await mon.evaluate({ allowDispatch: true });
+    assert.equal(auxSends.length, 1, 'rebinding main session must reset baseline without firing main_model_changed');
+    mon.dispose();
+  }
 });
