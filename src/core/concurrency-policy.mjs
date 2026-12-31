@@ -43,10 +43,16 @@ export const DEFAULT_RECOMMENDATION = Object.freeze({
 export const HEALTH_LABELS = Object.freeze({
   healthy: '双池正常',
   attention: '有重置信号',
-  q1_near_miss: 'q1 曾触发惊险',
   degraded: '低水位/受限',
   critical: '严重告警',
 });
+
+export function hasHealthyQ1Fallback(q1) {
+  if (!q1 || typeof q1 !== 'object') return false;
+  if (q1.gptBlocked === true) return false;
+  if (q1.linked !== true) return false;
+  return q1.status === 'ok' || q1.status === 'near_miss';
+}
 
 function isActiveResetSignal(ri, nowMs = null) {
   if (!ri || typeof ri !== 'object') return false;
@@ -529,12 +535,16 @@ export function summarizePlatformPool(platform, state, at = Date.now(), staleMs 
 
 function buildHighlights(codex, agy) {
   const lines = [];
+  const codexQ1Fallback = hasHealthyQ1Fallback(codex.q1);
   if (codex.usableCount > 0) {
     lines.push(
       `Codex 5h 均余 ${codex.avgFiveHour ?? '—'}%（周剩余约 ${formatYi(codex.capacity.remainingWeeklyTokens)} 亿 Astra）`,
     );
   } else {
     lines.push('Codex 当前无可用账号');
+  }
+  if (isPoolLow(codex) && codexQ1Fallback) {
+    lines.push('Codex 号池偏低（q1 正常保底）');
   }
 
   if (agy.usableCount > 0) {
@@ -580,31 +590,33 @@ function isPoolExhausted(pool) {
   return fh !== null && fh !== undefined && fh < 10;
 }
 
-function resolveHealth(codex, agy, nowMs = null) {
-  const codexExhausted = isPoolExhausted(codex);
-  const agyExhausted = isPoolExhausted(agy);
-  const q1Blocked = Boolean(codex.q1?.gptBlocked);
+function isPoolLow(pool) {
+  if (isPoolExhausted(pool)) return true;
+  const eff = pool.avgEffectiveRaw ?? pool.avgEffectiveRemaining ?? pool.avgFiveHourRaw ?? pool.avgFiveHour;
+  const wk = pool.avgWeeklyRaw ?? pool.avgWeekly;
+  return (
+    (eff !== null && eff !== undefined && eff < 20) ||
+    (wk !== null && wk !== undefined && wk < 20)
+  );
+}
 
-  if ((codex.usableCount === 0 && agy.usableCount === 0) || (q1Blocked && codexExhausted) || (codexExhausted && agyExhausted)) {
+function resolveHealth(codex, agy, nowMs = null) {
+  const codexQ1Fallback = hasHealthyQ1Fallback(codex.q1);
+  const codexLow = isPoolLow(codex);
+  const codexExhausted = isPoolExhausted(codex);
+  const codexEffectiveLow = codexLow && !codexQ1Fallback;
+  const codexEffectiveExhausted = codexExhausted && !codexQ1Fallback;
+  const codexEffectiveZero = codex.usableCount === 0 && !codexQ1Fallback;
+
+  const agyLow = isPoolLow(agy);
+  const agyExhausted = isPoolExhausted(agy);
+  const agyZero = agy.usableCount === 0;
+
+  if (codexEffectiveZero || (codexEffectiveExhausted && agyExhausted) || (codex.usableCount === 0 && agyZero)) {
     return 'critical';
   }
-  const codexEff = codex.avgEffectiveRaw ?? codex.avgEffectiveRemaining ?? codex.avgFiveHourRaw ?? codex.avgFiveHour;
-  const agyEff = agy.avgEffectiveRaw ?? agy.avgEffectiveRemaining ?? agy.avgFiveHourRaw ?? agy.avgFiveHour;
-  const codexWk = codex.avgWeeklyRaw ?? codex.avgWeekly;
-  const agyWk = agy.avgWeeklyRaw ?? agy.avgWeekly;
-  if (
-    q1Blocked ||
-    codexExhausted ||
-    agyExhausted ||
-    (codexEff !== null && codexEff !== undefined && codexEff < 20) ||
-    (agyEff !== null && agyEff !== undefined && agyEff < 20) ||
-    (codexWk !== null && codexWk !== undefined && codexWk < 20) ||
-    (agyWk !== null && agyWk !== undefined && agyWk < 20)
-  ) {
+  if (codexEffectiveLow || agyLow) {
     return 'degraded';
-  }
-  if (codex.q1?.status === 'near_miss') {
-    return 'q1_near_miss';
   }
   const hasResetSignal = [codex.resetIntel, agy.resetIntel].some((ri) => isActiveResetSignal(ri, nowMs));
   if (hasResetSignal) {
@@ -671,7 +683,7 @@ export function evaluatePoolMonitor({
     healthLabel,
     highlights,
     platforms: { codex, antigravity },
-    _q1Status: codex.q1?.status ?? null,
+    _q1Status: `${codex.q1?.status ?? ''}:${Boolean(codex.q1?.linked)}:${Boolean(codex.q1?.gptBlocked)}`,
     _intelEventIds: {
       codex: codexIntelRaw?.eventId ?? null,
       antigravity: agyIntelRaw?.eventId ?? null,
@@ -982,7 +994,7 @@ function projectLiveEvalView(result, at = Date.now(), intelSource = null) {
   const nextAgy = { ...scrubbed.platforms.antigravity, resetIntel: liveAgy.compact };
   const health = resolveHealth(nextCodex, nextAgy, at);
   const healthLabel = HEALTH_LABELS[health];
-  const curQ1Status = nextCodex.q1?.status ?? null;
+  const curQ1Status = `${nextCodex.q1?.status ?? ''}:${Boolean(nextCodex.q1?.linked)}:${Boolean(nextCodex.q1?.gptBlocked)}`;
   const changed = JSON.stringify(liveCodex.compact) !== JSON.stringify(prevCodexIntel)
     || JSON.stringify(liveAgy.compact) !== JSON.stringify(prevAgyIntel)
     || curQ1Status !== (scrubbed._q1Status ?? null)

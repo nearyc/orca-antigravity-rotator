@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createCockpitCodexSource, createCockpitSource, normalizeCockpitCodexQuota } from './src/clients/cockpit-client.mjs';
 import { cleanRedactedText, mapOrcaCliError, redactSensitiveText, redactValue, sanitizeSafeExternalId, sanitizeSafeUrl } from './src/core/redact.mjs';
+import { hasHealthyQ1Fallback } from './src/core/concurrency-policy.mjs';
 import { applyTimeAndSupersedeState, evaluateOriginalClassification, resolveScheduledResetAt } from './src/core/reset-intel.mjs';
 import { formatAuxWakeBody } from './src/core/session-dispatcher.mjs';
 import {
@@ -3804,15 +3805,15 @@ test('intel-sprint-fix 4: local_jump retires pending future L3 immediately and k
   assert.equal(afterRefresh.mode, 'none');
 });
 
-test('intel-sprint-fix 5: q1 near_miss uses distinct healthLabel and never mimics attention/有重置信号; L0 stays healthy; aux prompt contract synced', async () => {
+test('intel-sprint-fix 5: q1 near_miss stays healthy (never q1_near_miss/有重置信号) while keeping highlight; L0 stays healthy; aux prompt contract synced', async () => {
   const nearMissState = makeState([makeAccount('c1', 80, 80, { planType: 'plus' })], {
     q1: { gptBlocked: false, status: 'near_miss', lastCheckedAt: BASE_NOW, routingStatus: { linked: true } },
   });
   const agyOk = makeState([makeAccount('g1', 80, 80, { planType: 'Google AI Pro' })]);
   const resNear = evaluatePoolMonitor({ codexState: nearMissState, antigravityState: agyOk, now: BASE_NOW });
-  assert.equal(resNear.health, 'q1_near_miss');
-  assert.equal(resNear.healthLabel, 'q1 曾触发惊险');
-  assert.notEqual(resNear.healthLabel, '有重置信号');
+  assert.equal(resNear.health, 'healthy');
+  assert.equal(resNear.healthLabel, '双池正常');
+  assert.ok(resNear.highlights.some((h) => h.includes('惊险')));
 
   // L0 cooldown MUST NOT produce attention/有重置信号
   const resL0 = evaluatePoolMonitor({
@@ -3841,16 +3842,111 @@ test('intel-sprint-fix 5: q1 near_miss uses distinct healthLabel and never mimic
   assert.match(auxBody, /L1 \+ mode:"none"/);
   assert.match(auxBody, /ttlHours<=12/);
 
-  // panel/index.html displays countdown sprint text (only when targetResetAt present), amber L0 without danger, q1_near_miss label, expired dual-dimension badges, and expiry guard
+  // panel/index.html displays countdown sprint text (only when targetResetAt present), amber L0 without danger, maps legacy q1_near_miss to healthy, expired dual-dimension badges, and expiry guard
   const panelHtml = readFileSync(new URL('./panel/index.html', import.meta.url), 'utf8');
   assert.match(panelHtml, /即将重置 · 剩 \$\{resetCountdown\(intel\.targetResetAt, now\)\}，建议放量狂蹬/);
-  assert.match(panelHtml, /case 'q1_near_miss':/);
-  assert.match(panelHtml, /q1 曾触发惊险/);
+  assert.equal(/case 'q1_near_miss':/.test(panelHtml), false);
+  assert.match(panelHtml, /if \(state\?\.health === 'q1_near_miss'\)/);
   assert.equal(/lvl === 'L0' \? 'danger'/.test(panelHtml), false);
   assert.match(panelHtml, /const isExpired = Boolean\(/);
   assert.match(panelHtml, /已过期/);
   assert.match(panelHtml, /\.policy-event\.expired/);
   assert.match(panelHtml, /originalLevel/);
+});
+
+test('q1-health-matrix: 4-cell truth table for Codex pool vs q1 fallback and independent AGY low watermark', () => {
+  const agyOk = makeState([makeAccount('g1', 80, 80, { planType: 'Google AI Pro' })]);
+  const agyLow = makeState([makeAccount('g1', 12, 80, { planType: 'Google AI Pro' })]);
+  const q1Ok = { gptBlocked: false, status: 'ok', lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'pass', totalValid: 10, totalDegraded: 0, hitRate: 1 }, routingStatus: { linked: true } };
+  const q1Near = { gptBlocked: false, status: 'near_miss', lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'near_miss', totalValid: 10, totalDegraded: 1, hitRate: 0.9 }, routingStatus: { linked: true } };
+  const q1Blocked = { gptBlocked: true, status: 'blocked', lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'fail', totalValid: 10, totalDegraded: 5, hitRate: 0.5 }, routingStatus: { linked: true } };
+  const q1Unlinked = { gptBlocked: false, status: 'ok', lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'pass', totalValid: 10, totalDegraded: 0, hitRate: 1 }, routingStatus: { linked: false } };
+  const q1Unknown = { gptBlocked: false, status: 'unknown', lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'inconclusive', totalValid: 0, totalErrors: 2 }, routingStatus: { linked: true } };
+
+  assert.equal(hasHealthyQ1Fallback({ status: 'ok', linked: true, gptBlocked: false }), true);
+  assert.equal(hasHealthyQ1Fallback({ status: 'near_miss', linked: true, gptBlocked: false }), true);
+  assert.equal(hasHealthyQ1Fallback({ status: 'blocked', linked: true, gptBlocked: true }), false);
+  assert.equal(hasHealthyQ1Fallback({ status: 'ok', linked: false, gptBlocked: false }), false);
+  assert.equal(hasHealthyQ1Fallback({ status: 'unknown', linked: true, gptBlocked: false }), false);
+
+  // ① Pool normal + q1 blocked -> healthy (retains highlight warning)
+  const cNormalBlocked = evaluatePoolMonitor({
+    codexState: makeState([makeAccount('c1', 80, 80, { planType: 'plus' })], { q1: q1Blocked }),
+    antigravityState: agyOk,
+    now: BASE_NOW,
+  });
+  assert.equal(cNormalBlocked.health, 'healthy');
+  assert.equal(cNormalBlocked.healthLabel, '双池正常');
+  assert.ok(cNormalBlocked.highlights.some((h) => h.includes('公司 q1 降智已熔断')));
+
+  // ② Pool normal + q1 near_miss -> healthy (retains highlight warning)
+  const cNormalNear = evaluatePoolMonitor({
+    codexState: makeState([makeAccount('c1', 80, 80, { planType: 'plus' })], { q1: q1Near }),
+    antigravityState: agyOk,
+    now: BASE_NOW,
+  });
+  assert.equal(cNormalNear.health, 'healthy');
+  assert.equal(cNormalNear.healthLabel, '双池正常');
+  assert.ok(cNormalNear.highlights.some((h) => h.includes('惊险')));
+
+  // ③ Pool low & 0 usable + q1 healthy fallback (ok & near_miss) -> healthy + highlight mentions q1保底
+  for (const [label, q1] of [['ok', q1Ok], ['near_miss', q1Near]]) {
+    const cLowFallback = evaluatePoolMonitor({
+      codexState: makeState([makeAccount('c1', 10, 80, { planType: 'plus' })], { q1 }),
+      antigravityState: agyOk,
+      now: BASE_NOW,
+    });
+    assert.equal(cLowFallback.health, 'healthy', `low + ${label} must be healthy`);
+    assert.ok(cLowFallback.highlights.some((h) => h.includes('Codex 号池偏低（q1 正常保底）')));
+
+    const cZeroFallback = evaluatePoolMonitor({
+      codexState: makeState([makeAccount('c1', 0, 80, { planType: 'plus' })], { q1 }),
+      antigravityState: agyOk,
+      now: BASE_NOW,
+    });
+    assert.equal(cZeroFallback.health, 'healthy', `0 usable + ${label} must be healthy`);
+    assert.ok(cZeroFallback.highlights.some((h) => h.includes('Codex 号池偏低（q1 正常保底）')));
+  }
+
+  // ④ Pool low (still usable > 0) + q1 blocked / unlinked / unknown -> degraded
+  for (const [label, q1] of [['blocked', q1Blocked], ['unlinked', q1Unlinked], ['unknown', q1Unknown]]) {
+    const cLowNoFallback = evaluatePoolMonitor({
+      codexState: makeState([makeAccount('c1', 15, 80, { planType: 'plus' })], { q1 }),
+      antigravityState: agyOk,
+      now: BASE_NOW,
+    });
+    assert.equal(cLowNoFallback.health, 'degraded', `low + ${label} must be degraded`);
+    assert.equal(cLowNoFallback.healthLabel, '低水位/受限');
+  }
+
+  // ⑤ Pool 0 usable + q1 blocked / unlinked -> critical
+  for (const [label, q1] of [['blocked', q1Blocked], ['unlinked', q1Unlinked]]) {
+    const cZeroNoFallback = evaluatePoolMonitor({
+      codexState: makeState([makeAccount('c1', 0, 80, { planType: 'plus' })], { q1 }),
+      antigravityState: agyOk,
+      now: BASE_NOW,
+    });
+    assert.equal(cZeroNoFallback.health, 'critical', `0 usable + ${label} must be critical`);
+  }
+
+  // ⑥ AGY low watermark is unaffected by healthy q1 -> degraded
+  const agyLowRes = evaluatePoolMonitor({
+    codexState: makeState([makeAccount('c1', 80, 80, { planType: 'plus' })], { q1: q1Ok }),
+    antigravityState: agyLow,
+    now: BASE_NOW,
+  });
+  assert.equal(agyLowRes.health, 'degraded');
+  assert.equal(agyLowRes.healthLabel, '低水位/受限');
+
+  // Active L3 sprint keeps 'attention' when effective pools are healthy (even if Codex is 0 usable w/ healthy q1)
+  const sprintFallback = evaluatePoolMonitor({
+    codexState: makeState([makeAccount('c1', 0, 80, { planType: 'plus' })], { q1: q1Ok }),
+    antigravityState: agyOk,
+    intel: { codex: { level: 'L3', signal: 'sprint', confidence: 90, summary: '明天重置', targetResetAt: BASE_NOW + 20 * HOUR, expiresAt: BASE_NOW + 20 * HOUR } },
+    now: BASE_NOW,
+  });
+  assert.equal(sprintFallback.health, 'attention');
+  assert.equal(sprintFallback.healthLabel, '有重置信号');
 });
 
 test('R2: dual-dimension originalLevel/expired fields + R1-P1-1..P1-6 regressions', async () => {

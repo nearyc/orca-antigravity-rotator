@@ -2094,7 +2094,6 @@
     switch (health) {
       case 'healthy': return { pill: '正常', label: fallbackLabel || '双池正常', tone: 'good' };
       case 'attention': return { pill: '信号', label: fallbackLabel || '有重置信号', tone: 'info' };
-      case 'q1_near_miss': return { pill: '惊险', label: fallbackLabel || 'q1 曾触发惊险', tone: 'warn' };
       case 'degraded': return { pill: '低水位', label: fallbackLabel || '低水位/受限', tone: 'warn' };
       case 'critical': return { pill: '告警', label: fallbackLabel || '严重告警', tone: 'danger' };
       default: return { pill: '—', label: fallbackLabel || '读取中', tone: '' };
@@ -2126,6 +2125,9 @@
   }
 
   function effectivePolicyHealthMeta(state, now = Date.now()) {
+    if (state?.health === 'q1_near_miss') {
+      return policyHealthMeta('healthy', '双池正常');
+    }
     if (state?.health === 'attention') {
       const codexRi = state.platforms?.codex?.resetIntel;
       const agyRi = state.platforms?.antigravity?.resetIntel;
