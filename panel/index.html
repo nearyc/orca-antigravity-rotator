@@ -6349,6 +6349,20 @@
     }
   }
   const pmRefresh = (el = null) => pmCall('proxyMonitor.read', undefined, el);
+  let pmSilentInFlight = false;
+  async function pmReadSilent() {
+    if (!host || pmSilentInFlight || pmActionBusy || pmScanBusy) return;
+    pmSilentInFlight = true;
+    try {
+      const res = await host.request('proxyMonitor.read', undefined, { timeoutMs: 12_000 });
+      if (res?.state) renderProxyMonitor(res.state);
+      else if (res && 'online' in res) renderProxyMonitor(res);
+    } catch {
+      /* keep existing pill (e.g. —) silently */
+    } finally {
+      pmSilentInFlight = false;
+    }
+  }
   for (const id of ['pm-mihomo-dir', 'pm-url', 'pm-dash-script', 'pm-start-script', 'pm-update-script', 'pm-pb-profile', 'pm-pb-task', 'pm-pb-log-path', 'pm-auto-heal', 'pm-auto-heal-hours']) {
     $(id).addEventListener('input', () => { pmFormDirty = true; });
     $(id).addEventListener('change', () => { pmFormDirty = true; });
@@ -6927,6 +6941,7 @@
       policyReadSilent(),
       refreshLiveSessions(false),
     ]);
+    if (activeTab !== 'proxy') void pmReadSilent();
 
     setInterval(() => {
       if (!host || document.hidden) return;
@@ -6943,6 +6958,7 @@
       if (activeTab === 'policy') {
         void refreshLiveSessions(false);
       }
+      void pmReadSilent();
     }, 30_000);
   }
   void connect();
