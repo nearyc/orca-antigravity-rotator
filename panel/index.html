@@ -1898,6 +1898,13 @@
     return stamp.format(at);
   }
 
+  function accountUpdatedAt(item) {
+    for (const candidate of [item?.updatedAt, item?.fiveHour?.updatedAt, item?.weekly?.updatedAt, item?.monthly?.updatedAt]) {
+      if (Number.isFinite(candidate) && candidate > 0) return candidate;
+    }
+    return null;
+  }
+
   function formatDurationMs(ms) {
     if (!Number.isFinite(ms) || ms <= 0) return '0m';
     const totalMin = Math.floor(ms / 60_000);
@@ -4294,24 +4301,30 @@
         if (tip) eb.title = tip;
         badges.append(eb);
       }
+      const updatedTs = accountUpdatedAt(item);
       if (!item.fiveHour || !item.weekly) {
         badges.append(node('span', '未知', 'badge'));
       } else if (!live) {
         const b = node('span', '读数偏旧', 'badge');
-        b.title = '当前面板数据偏旧，等待下轮同步';
+        b.title = updatedTs !== null
+          ? `当前面板数据偏旧（上次读数 ${stamp.format(updatedTs)}），等待下轮同步`
+          : '当前面板数据偏旧，等待下轮同步';
         badges.append(b);
       } else if (!item.valid) {
         const maxAge = item.active ? 10 * 60_000 : 5 * 3_600_000;
-        const isTimeAged = !Number.isFinite(item.updatedAt) || (now - item.updatedAt) > maxAge;
+        const isTimeAged = updatedTs === null || (now - updatedTs) > maxAge;
         const isResetDue = (Number.isFinite(item.fiveHour?.resetsAt) && item.fiveHour.resetsAt <= now)
           || (Number.isFinite(item.weekly?.resetsAt) && item.weekly.resetsAt <= now);
         if (isTimeAged || isResetDue) {
           const b = node('span', '读数偏旧', 'badge');
-          b.title = isResetDue ? '配额重置窗口已到，等待拉取新一轮读数' : '配额读数已超过缓存有效期，等待刷新';
+          const reason = isResetDue ? '配额重置窗口已到，等待拉取新一轮读数' : '配额读数已超过缓存有效期，等待刷新';
+          b.title = updatedTs !== null ? `${reason}（上次读数 ${stamp.format(updatedTs)}）` : reason;
           badges.append(b);
         } else {
           const b = node('span', '待重刷', 'badge warn');
-          b.title = '账号本身未失效，单次拉取配额失败待自动重试';
+          b.title = updatedTs !== null
+            ? `账号本身未失效，单次拉取配额失败待自动重试（上次读数 ${stamp.format(updatedTs)}）`
+            : '账号本身未失效，单次拉取配额失败待自动重试';
           badges.append(b);
         }
       }
@@ -4349,7 +4362,11 @@
         if (scoreTip) scoreEl.title = scoreTip;
         meta.append(scoreEl);
       }
-      meta.append(node('span', item.updatedAt ? ageText(item.updatedAt, now) : '—', 'number'));
+      const ageEl = node('span', updatedTs !== null ? ageText(updatedTs, now) : '—', 'number');
+      if (updatedTs !== null) {
+        ageEl.title = `上次读数：${stamp.format(updatedTs)}`;
+      }
+      meta.append(ageEl);
       foot.append(meta, actions);
 
       row.append(top);
@@ -5138,7 +5155,12 @@
         if (scoreTip) scoreEl.title = scoreTip;
         meta.append(scoreEl);
       }
-      meta.append(node('span', item.updatedAt ? ageText(item.updatedAt, now) : '—', 'number'));
+      const codexUpdatedTs = accountUpdatedAt(item);
+      const codexAgeEl = node('span', codexUpdatedTs !== null ? ageText(codexUpdatedTs, now) : '—', 'number');
+      if (codexUpdatedTs !== null) {
+        codexAgeEl.title = `上次读数：${stamp.format(codexUpdatedTs)}`;
+      }
+      meta.append(codexAgeEl);
       foot.append(meta, actions);
 
       row.append(top);

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { open, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { extractCodexWindows, GEMINI_GROUP, rankAccounts } from '../core/quota-policy.mjs';
+import { extractCodexWindows, GEMINI_GROUP, rankAccounts, RESERVE_MAX_AGE } from '../core/quota-policy.mjs';
 import { resolveCodexPlanSpec } from '../core/usage-estimator.mjs';
 
 const VERSION = 1;
@@ -12,9 +12,37 @@ const MINUTE = 60_000;
 const RETRY_MS = 130_000;
 const ACTIVE_REFRESH_MS = 55_000;
 const RESERVE_REFRESH_MS = 175_000;
-const REFRESH_TIMEOUT = 18_000;
+const REFRESH_TIMEOUT = 35_000;
 const REFRESH_INTERVAL = 50_000;
+const RESERVE_HARD_ERROR_LIMIT = 3;
 const GEMINI_WINDOWS = [['gemini-5h', 300], ['gemini-weekly', 10080]];
+
+function isTransientRefreshError(error) {
+  const code = String(error?.code || '');
+  const msg = String(error?.message || error || '');
+  return /超时|无法连接|连接已关闭|无法向 Cockpit 发送请求|timeout|timed out|etimedout|econnreset|econnrefused|ehostunreach|enetunreach|epipe|enotfound|aborted/i.test(`${code} ${msg}`);
+}
+
+function hasExplicitInvalidCockpitQuota(reply) {
+  const quota = reply?.quota;
+  if (!quota || typeof quota !== 'object') return true;
+  if (quota.status !== 'available') return true;
+  if (quota.data?.forbidden === true || quota.data?.summaryStale === true) return true;
+  return false;
+}
+
+function isHealthyFreshReserve(row, account, checkAt, { hasFiveHourLimit = true } = {}) {
+  if (!row || row.active) return false;
+  const usage = account?.usage;
+  if (usage?.status !== 'ok') return false;
+  const updatedAt = usage.updatedAt;
+  if (!Number.isFinite(updatedAt) || updatedAt <= 0 || updatedAt > checkAt || checkAt - updatedAt > RESERVE_MAX_AGE) {
+    return false;
+  }
+  const windowStillOpen = (win) => Boolean(win?.valid) && (!Number.isFinite(win.resetsAt) || win.resetsAt > checkAt);
+  if (hasFiveHourLimit) return Boolean(row.valid && windowStillOpen(row.fiveHour) && windowStillOpen(row.weekly));
+  return windowStillOpen(row.weekly);
+}
 
 export class CockpitError extends Error {}
 
@@ -213,6 +241,7 @@ export function normalizeCockpitCodexQuota(reply, accountId, { hasFiveHourLimit 
 export function createCockpitSource({ discover = discoverCockpit, request = requestCockpit, now = Date.now } = {}) {
   const lastAttempts = new Map();
   const failedRefreshes = new Map();
+  const hardErrorStreaks = new Map();
   const cache = new Map();
   let refreshBlockedUntil = 0;
   return async function read({ activeEmail, refresh, force = false }) {
@@ -223,6 +252,7 @@ export function createCockpitSource({ discover = discoverCockpit, request = requ
     for (const id of cache.keys()) if (!ids.has(id)) cache.delete(id);
     for (const id of lastAttempts.keys()) if (!ids.has(id)) lastAttempts.delete(id);
     for (const id of failedRefreshes.keys()) if (!ids.has(id)) failedRefreshes.delete(id);
+    for (const id of hardErrorStreaks.keys()) if (!ids.has(id)) hardErrorStreaks.delete(id);
     const accountMatches = accounts.filter(({ email }) => email && email === activeEmail);
     const activeAccountId = accountMatches.length === 1 ? accountMatches[0].id : null;
     const quota = async (id, doRefresh, ms) => normalizeCockpitQuota(await call({ operation: 'quota', accountId: id, refresh: doRefresh }, ms), id);
@@ -238,6 +268,7 @@ export function createCockpitSource({ discover = discoverCockpit, request = requ
       const failedAt = failedRefreshes.get(account.id);
       if (usage?.status === 'ok' && failedAt !== undefined && usage.updatedAt > failedAt) {
         failedRefreshes.delete(account.id);
+        hardErrorStreaks.delete(account.id);
       }
       if (usage?.status === 'ok' && failedRefreshes.has(account.id)) usage = { ...usage, status: 'error' };
       if (cached && (!usage?.buckets.length || (usage.updatedAt ?? 0) < (cached.updatedAt ?? 0))) {
@@ -265,21 +296,60 @@ export function createCockpitSource({ discover = discoverCockpit, request = requ
         for (const row of targets) {
           const account = accounts.find(({ id }) => id === row.id);
           const attemptAt = now();
-          try {
-            const updated = await quota(account.id, true, REFRESH_TIMEOUT, account.planType);
-            const startedSecond = Math.floor(attemptAt / 1000) * 1000;
-            if (updated?.status !== 'ok' || updated.updatedAt < startedSecond ||
-              updated.updatedAt < (account.usage?.updatedAt ?? 0)) throw new Error();
-            lastAttempts.delete(account.id);
-            failedRefreshes.delete(account.id);
-            account.usage = updated;
-          } catch {
+          const healthyReserve = isHealthyFreshReserve(row, account, attemptAt);
+          const poisonAccount = () => {
             lastAttempts.set(account.id, attemptAt);
             failedRefreshes.set(account.id, attemptAt);
+            hardErrorStreaks.delete(account.id);
             refreshBlockedUntil = attemptAt + 2 * MINUTE;
             if (account.usage) account.usage = { ...account.usage, status: 'error' };
+          };
+          let rawReply;
+          let updated;
+          try {
+            rawReply = await call({ operation: 'quota', accountId: account.id, refresh: true }, REFRESH_TIMEOUT);
+            updated = normalizeCockpitQuota(rawReply, account.id);
+          } catch (error) {
+            const stillHealthyReserve = healthyReserve && isHealthyFreshReserve(row, account, now());
+            if (!stillHealthyReserve) {
+              poisonAccount();
+              break;
+            }
+            if (isTransientRefreshError(error)) {
+              lastAttempts.set(account.id, attemptAt);
+              refreshBlockedUntil = attemptAt + 2 * MINUTE;
+              break;
+            }
+            const streak = (hardErrorStreaks.get(account.id) ?? 0) + 1;
+            hardErrorStreaks.set(account.id, streak);
+            if (streak >= RESERVE_HARD_ERROR_LIMIT) {
+              poisonAccount();
+            } else {
+              lastAttempts.set(account.id, attemptAt);
+              refreshBlockedUntil = attemptAt + 2 * MINUTE;
+            }
             break;
           }
+          const startedSecond = Math.floor(attemptAt / 1000) * 1000;
+          if (hasExplicitInvalidCockpitQuota(rawReply) || updated?.status !== 'ok') {
+            poisonAccount();
+            break;
+          }
+          const priorUpdatedAt = account.usage?.updatedAt ?? 0;
+          if (updated.updatedAt < startedSecond || updated.updatedAt < priorUpdatedAt) {
+            const stillHealthyReserve = healthyReserve && isHealthyFreshReserve(row, account, now());
+            if (stillHealthyReserve && updated.updatedAt >= priorUpdatedAt) {
+              // Cockpit just batch-refreshed or skipped re-pulling this healthy reserve; keep its valid cache and back off.
+              lastAttempts.set(account.id, attemptAt);
+              break;
+            }
+            poisonAccount();
+            break;
+          }
+          lastAttempts.delete(account.id);
+          failedRefreshes.delete(account.id);
+          hardErrorStreaks.delete(account.id);
+          account.usage = updated;
         }
       }
     }
@@ -291,6 +361,7 @@ export function createCockpitSource({ discover = discoverCockpit, request = requ
 export function createCockpitCodexSource({ discover = discoverCockpit, request = requestCockpit, now = Date.now } = {}) {
   const lastAttempts = new Map();
   const failedRefreshes = new Map();
+  const hardErrorStreaks = new Map();
   const cache = new Map();
   let refreshBlockedUntil = 0;
 
@@ -302,6 +373,7 @@ export function createCockpitCodexSource({ discover = discoverCockpit, request =
     for (const id of cache.keys()) if (!ids.has(id)) cache.delete(id);
     for (const id of lastAttempts.keys()) if (!ids.has(id)) lastAttempts.delete(id);
     for (const id of failedRefreshes.keys()) if (!ids.has(id)) failedRefreshes.delete(id);
+    for (const id of hardErrorStreaks.keys()) if (!ids.has(id)) hardErrorStreaks.delete(id);
 
     const activeMatches = accounts.filter((item) => {
       if (!activeEmail || item.email !== activeEmail) return false;
@@ -329,6 +401,7 @@ export function createCockpitCodexSource({ discover = discoverCockpit, request =
       const failedAt = failedRefreshes.get(account.id);
       if (usage?.status === 'ok' && failedAt !== undefined && usage.updatedAt > failedAt) {
         failedRefreshes.delete(account.id);
+        hardErrorStreaks.delete(account.id);
       }
       if (usage?.status === 'ok' && failedRefreshes.has(account.id)) usage = { ...usage, status: 'error' };
       const hasData = Boolean(usage?.session || usage?.weekly);
@@ -366,21 +439,60 @@ export function createCockpitCodexSource({ discover = discoverCockpit, request =
         for (const row of targets) {
           const account = accounts.find(({ id }) => id === row.id);
           const attemptAt = now();
-          try {
-            const updated = await quota(account.id, true, REFRESH_TIMEOUT, account.planType);
-            const startedSecond = Math.floor(attemptAt / 1000) * 1000;
-            if (updated?.status !== 'ok' || updated.updatedAt < startedSecond ||
-              updated.updatedAt < (account.usage?.updatedAt ?? 0)) throw new Error();
-            lastAttempts.delete(account.id);
-            failedRefreshes.delete(account.id);
-            account.usage = updated;
-          } catch {
+          const hasFiveHourLimit = resolveCodexPlanSpec(account.planType).hasFiveHourLimit;
+          const healthyReserve = isHealthyFreshReserve(row, account, attemptAt, { hasFiveHourLimit });
+          const poisonAccount = () => {
             lastAttempts.set(account.id, attemptAt);
             failedRefreshes.set(account.id, attemptAt);
+            hardErrorStreaks.delete(account.id);
             refreshBlockedUntil = attemptAt + 2 * MINUTE;
             if (account.usage) account.usage = { ...account.usage, status: 'error' };
+          };
+          let rawReply;
+          let updated;
+          try {
+            rawReply = await call({ operation: 'quota', accountId: account.id, refresh: true }, REFRESH_TIMEOUT);
+            updated = normalizeCockpitCodexQuota(rawReply, account.id, { hasFiveHourLimit });
+          } catch (error) {
+            const stillHealthyReserve = healthyReserve && isHealthyFreshReserve(row, account, now(), { hasFiveHourLimit });
+            if (!stillHealthyReserve) {
+              poisonAccount();
+              break;
+            }
+            if (isTransientRefreshError(error)) {
+              lastAttempts.set(account.id, attemptAt);
+              refreshBlockedUntil = attemptAt + 2 * MINUTE;
+              break;
+            }
+            const streak = (hardErrorStreaks.get(account.id) ?? 0) + 1;
+            hardErrorStreaks.set(account.id, streak);
+            if (streak >= RESERVE_HARD_ERROR_LIMIT) {
+              poisonAccount();
+            } else {
+              lastAttempts.set(account.id, attemptAt);
+              refreshBlockedUntil = attemptAt + 2 * MINUTE;
+            }
             break;
           }
+          const startedSecond = Math.floor(attemptAt / 1000) * 1000;
+          if (hasExplicitInvalidCockpitQuota(rawReply) || updated?.status !== 'ok') {
+            poisonAccount();
+            break;
+          }
+          const priorUpdatedAt = account.usage?.updatedAt ?? 0;
+          if (updated.updatedAt < startedSecond || updated.updatedAt < priorUpdatedAt) {
+            const stillHealthyReserve = healthyReserve && isHealthyFreshReserve(row, account, now(), { hasFiveHourLimit });
+            if (stillHealthyReserve && updated.updatedAt >= priorUpdatedAt) {
+              lastAttempts.set(account.id, attemptAt);
+              break;
+            }
+            poisonAccount();
+            break;
+          }
+          lastAttempts.delete(account.id);
+          failedRefreshes.delete(account.id);
+          hardErrorStreaks.delete(account.id);
+          account.usage = updated;
         }
       }
     }

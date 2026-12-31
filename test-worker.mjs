@@ -1474,3 +1474,192 @@ test('openExternalBrowserUrl validates strictly, spawns shell-free per platform,
   assert.match(panelHtml, /https:\/\/www\.geminireset\.net\//);
   assert.match(panelHtml, /https:\/\/si-reset\.com\//);
 });
+
+test('Cockpit keeps healthy fresh reserve accounts ok on timeout, transient WS error, or unchanged updatedAt and uses 35s refresh timeout', async () => {
+  // Subcase A: single refresh timeout & WS transient error keep reserve ok with score and candidacy, and back off within RETRY_MS
+  let at = NOW;
+  const writes = [];
+  const refreshTimeouts = [];
+  const seen = new Map([
+    ['a', cockpitQuota('a', { at: NOW })],
+    ['b', cockpitQuota('b', { at: NOW - 4 * 60_000, reset: NOW + 2 * HOUR })],
+  ]);
+  let mode = 'timeout';
+  const readA = createCockpitSource({
+    now: () => at,
+    discover: async () => ({}),
+    request: async (_server, cmd, timeoutMs) => {
+      if (cmd.operation === 'list') return ['a', 'b'].map((id) => ({ id, email: `${id}@example.test` }));
+      if (!cmd.refresh) return seen.get(cmd.accountId);
+      writes.push(cmd.accountId);
+      refreshTimeouts.push(timeoutMs);
+      if (mode === 'timeout') throw new Error('Cockpit 本地请求超时。');
+      if (mode === 'ws') throw new Error('无法连接 Cockpit 桌面端。');
+      const fresh = cockpitQuota(cmd.accountId, { at });
+      seen.set(cmd.accountId, fresh);
+      return fresh;
+    },
+  });
+
+  const r1 = await readA({ activeEmail: 'a@example.test', refresh: true });
+  assert.deepEqual(writes, ['b']);
+  assert.deepEqual(refreshTimeouts, [35_000]);
+  assert.equal(r1.accounts[1].usage.status, 'ok');
+  const ranked1 = rankAccounts(r1, at);
+  assert.equal(ranked1.eligibleCount, 2);
+  assert.equal(ranked1.alternative?.id, 'b');
+  assert.ok(ranked1.alternative.score > 0);
+
+  // Within RETRY_MS (130s), reserve b is backed off and remains ok
+  at += 60_000;
+  seen.set('a', cockpitQuota('a', { at }));
+  const r2 = await readA({ activeEmail: 'a@example.test', refresh: true });
+  assert.deepEqual(writes, ['b']);
+  assert.equal(r2.accounts[1].usage.status, 'ok');
+  assert.equal(rankAccounts(r2, at).alternative?.id, 'b');
+
+  // After RETRY_MS, transient WS error still does not poison healthy fresh reserve
+  at += 75_000;
+  seen.set('a', cockpitQuota('a', { at }));
+  mode = 'ws';
+  const r3 = await readA({ activeEmail: 'a@example.test', refresh: true });
+  assert.deepEqual(writes, ['b', 'b']);
+  assert.equal(r3.accounts[1].usage.status, 'ok');
+  assert.equal(rankAccounts(r3, at).alternative?.id, 'b');
+
+  // Subcase B: updatedAt < startedSecond (>= priorUpdatedAt) keeps reserve ok and backs off
+  let atB = NOW;
+  const writesB = [];
+  const seenB = new Map([
+    ['a', cockpitQuota('a', { at: NOW })],
+    ['b', cockpitQuota('b', { at: NOW - 4 * 60_000, reset: NOW + 2 * HOUR })],
+  ]);
+  let returnOldTs = true;
+  const readB = createCockpitSource({
+    now: () => atB,
+    discover: async () => ({}),
+    request: async (_server, cmd) => {
+      if (cmd.operation === 'list') return ['a', 'b'].map((id) => ({ id, email: `${id}@example.test` }));
+      if (!cmd.refresh) return seenB.get(cmd.accountId);
+      writesB.push(cmd.accountId);
+      if (returnOldTs) return cockpitQuota(cmd.accountId, { at: atB - 10_000, reset: atB + 2 * HOUR });
+      const fresh = cockpitQuota(cmd.accountId, { at: atB, reset: atB + 2 * HOUR });
+      seenB.set(cmd.accountId, fresh);
+      return fresh;
+    },
+  });
+
+  const b1 = await readB({ activeEmail: 'a@example.test', refresh: true });
+  assert.deepEqual(writesB, ['b']);
+  assert.equal(b1.accounts[1].usage.status, 'ok');
+  assert.equal(rankAccounts(b1, atB).eligibleCount, 2);
+  assert.equal(rankAccounts(b1, atB).alternative?.id, 'b');
+
+  // Within RETRY_MS, reserve b stays backed off and ok
+  atB += 60_000;
+  seenB.set('a', cockpitQuota('a', { at: atB }));
+  const b2 = await readB({ activeEmail: 'a@example.test', refresh: true });
+  assert.deepEqual(writesB, ['b']);
+  assert.equal(b2.accounts[1].usage.status, 'ok');
+
+  // After RETRY_MS, fresh reply clears backoff cleanly
+  atB += 75_000;
+  seenB.set('a', cockpitQuota('a', { at: atB }));
+  returnOldTs = false;
+  const b3 = await readB({ activeEmail: 'a@example.test', refresh: true });
+  assert.deepEqual(writesB, ['b', 'b']);
+  assert.equal(b3.accounts[1].usage.status, 'ok');
+  assert.equal(b3.accounts[1].usage.updatedAt, atB);
+});
+
+test('Cockpit strictly marks reserve accounts error on forbidden, summaryStale, non-available status, expired window, or 3 consecutive hard errors', async () => {
+  // Explicit Cockpit invalid flags immediately poison even healthy fresh reserve
+  for (const variant of ['forbidden', 'summaryStale', 'unavailable']) {
+    let at = NOW;
+    const seen = new Map([
+      ['a', cockpitQuota('a', { at: NOW })],
+      ['b', cockpitQuota('b', { at: NOW - 4 * 60_000, reset: NOW + 2 * HOUR })],
+    ]);
+    const read = createCockpitSource({
+      now: () => at,
+      discover: async () => ({}),
+      request: async (_server, cmd) => {
+        if (cmd.operation === 'list') return ['a', 'b'].map((id) => ({ id, email: `${id}@example.test` }));
+        if (!cmd.refresh) return seen.get(cmd.accountId);
+        const reply = cockpitQuota(cmd.accountId, { at, reset: at + 2 * HOUR });
+        if (variant === 'forbidden') reply.quota.data.forbidden = true;
+        if (variant === 'summaryStale') reply.quota.data.summaryStale = true;
+        if (variant === 'unavailable') reply.quota.status = 'unavailable';
+        return reply;
+      },
+    });
+    const res = await read({ activeEmail: 'a@example.test', refresh: true });
+    assert.equal(res.accounts[1].usage.status, 'error', `${variant} must immediately mark error`);
+    assert.equal(rankAccounts(res, at).alternative, null, `${variant} must drop candidacy`);
+    // Subsequent read with old timestamp cannot revive poisoned reserve
+    at += 60_000;
+    seen.set('a', cockpitQuota('a', { at }));
+    const next = await read({ activeEmail: 'a@example.test', refresh: true });
+    assert.equal(next.accounts[1].usage.status, 'error', `${variant} must not revive stale reading`);
+  }
+
+  // Reserve with cached window already past resetsAt is immediately poisoned even on timeout
+  {
+    const at = NOW;
+    const seen = new Map([
+      ['a', cockpitQuota('a', { at: NOW })],
+      ['b', cockpitQuota('b', { at: NOW - 4 * 60_000, reset: NOW - 1000 })],
+    ]);
+    const read = createCockpitSource({
+      now: () => at,
+      discover: async () => ({}),
+      request: async (_server, cmd) => {
+        if (cmd.operation === 'list') return ['a', 'b'].map((id) => ({ id, email: `${id}@example.test` }));
+        if (!cmd.refresh) return seen.get(cmd.accountId);
+        throw new Error('Cockpit 本地请求超时。');
+      },
+    });
+    const res = await read({ activeEmail: 'a@example.test', refresh: true });
+    assert.equal(res.accounts[1].usage.status, 'error');
+    assert.equal(rankAccounts(res, at).alternative, null);
+  }
+
+  // 3 consecutive non-timeout hard errors poison healthy fresh reserve (attempts 1 & 2 stay ok)
+  {
+    let at = NOW;
+    const writes = [];
+    const seen = new Map([
+      ['a', cockpitQuota('a', { at: NOW })],
+      ['b', cockpitQuota('b', { at: NOW - 4 * 60_000, reset: NOW + 5 * HOUR })],
+    ]);
+    const read = createCockpitSource({
+      now: () => at,
+      discover: async () => ({}),
+      request: async (_server, cmd) => {
+        if (cmd.operation === 'list') return ['a', 'b'].map((id) => ({ id, email: `${id}@example.test` }));
+        if (!cmd.refresh) return seen.get(cmd.accountId);
+        writes.push(cmd.accountId);
+        throw new Error('Cockpit 未能完成额度读取或刷新。');
+      },
+    });
+    const r1 = await read({ activeEmail: 'a@example.test', refresh: true });
+    assert.equal(r1.accounts[1].usage.status, 'ok');
+    at += 135_000;
+    seen.set('a', cockpitQuota('a', { at }));
+    const r2 = await read({ activeEmail: 'a@example.test', refresh: true });
+    assert.equal(r2.accounts[1].usage.status, 'ok');
+    at += 135_000;
+    seen.set('a', cockpitQuota('a', { at }));
+    const r3 = await read({ activeEmail: 'a@example.test', refresh: true });
+    assert.deepEqual(writes, ['b', 'b', 'b']);
+    assert.equal(r3.accounts[1].usage.status, 'error');
+    assert.equal(rankAccounts(r3, at).alternative, null);
+  }
+
+  // Panel timestamp floor wired on both AGY and Codex account cards
+  const panelHtml = readFileSync(new URL('./panel/index.html', import.meta.url), 'utf8');
+  assert.match(panelHtml, /function accountUpdatedAt\(item\)/);
+  assert.match(panelHtml, /const updatedTs = accountUpdatedAt\(item\);/);
+  assert.match(panelHtml, /const codexUpdatedTs = accountUpdatedAt\(item\);/);
+  assert.match(panelHtml, /上次读数：/);
+});
