@@ -7,7 +7,7 @@ import { Script } from 'node:vm';
 import test from 'node:test';
 import { createAntigravityController } from './src/providers/antigravity/controller.mjs';
 import { checkTcpPort, checkTcpPortDetailed } from './src/providers/antigravity/proxy-pool.mjs';
-import { createWorker, orcaCommandEnv, parseAccountResult, readProviderState, resolveOrcaBinary, writeProviderMode } from './src/worker.mjs';
+import { createWorker, openExternalBrowserUrl, orcaCommandEnv, parseAccountResult, readProviderState, resolveOrcaBinary, writeProviderMode } from './src/worker.mjs';
 import {
   chooseAutomaticTarget,
   DEFAULT_SWITCH_STRATEGY,
@@ -1407,4 +1407,70 @@ test('refreshProxyHealth debounces timeouts, immediately marks refused offline, 
     defaultUrl: urlA,
   });
   assert.equal((await ctrl.read()).proxyHealth[urlB], true);
+});
+
+test('openExternalBrowserUrl validates strictly, spawns shell-free per platform, registers IPC handler, and binds panel links', () => {
+  const calls = [];
+  let unrefCount = 0;
+  const mockSpawn = (cmd, args, opts) => {
+    calls.push({ cmd, args, opts });
+    return { unref: () => { unrefCount += 1; } };
+  };
+
+  // ① Windows uses rundll32.exe without shell and preserves query string
+  const winUrl = 'https://x.com/tibo/status/123?a=1&b=2';
+  const winRes = openExternalBrowserUrl(winUrl, { platform: 'win32', spawnFn: mockSpawn });
+  assert.deepEqual(winRes, { ok: true, url: winUrl });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].cmd, 'rundll32.exe');
+  assert.deepEqual(calls[0].args, ['url.dll,FileProtocolHandler', winUrl]);
+  assert.equal(calls[0].opts.shell, false);
+  assert.equal(calls[0].opts.detached, true);
+  assert.equal(calls[0].opts.windowsHide, true);
+  assert.equal(unrefCount, 1);
+
+  // ② Unsafe protocols / empty / control chars / quotes / backticks / >2048 chars rejected with 0 spawn calls
+  calls.length = 0;
+  for (const bad of [
+    '',
+    '   ',
+    null,
+    'javascript:alert(1)',
+    'file:///C:/Windows/win.ini',
+    'data:text/html,<h1>hi</h1>',
+    'https://x.com/a\nwhoami',
+    'https://x.com/a\r\nfoo',
+    'https://x.com/a`calc`',
+    'https://x.com/a"b',
+    "https://x.com/a'b",
+    'https://user:pass@x.com/a',
+    `https://x.com/${'a'.repeat(2050)}`,
+  ]) {
+    const r = openExternalBrowserUrl(bad, { platform: 'win32', spawnFn: mockSpawn });
+    assert.equal(r.ok, false, `expected rejection for ${String(bad).slice(0, 40)}`);
+  }
+  assert.equal(calls.length, 0);
+
+  // ③ macOS / Linux use open / xdg-open without shell
+  assert.equal(openExternalBrowserUrl('https://si-reset.com/', { platform: 'darwin', spawnFn: mockSpawn }).ok, true);
+  assert.equal(calls[0].cmd, 'open');
+  assert.deepEqual(calls[0].args, ['https://si-reset.com/']);
+  assert.equal(calls[0].opts.shell, false);
+
+  assert.equal(openExternalBrowserUrl('https://codex-reset.com.cn/', { platform: 'linux', spawnFn: mockSpawn }).ok, true);
+  assert.equal(calls[1].cmd, 'xdg-open');
+  assert.deepEqual(calls[1].args, ['https://codex-reset.com.cn/']);
+  assert.equal(calls[1].opts.shell, false);
+
+  // ④ Worker registers policy.openExternalUrl and panel wires bindExternalLink across links & source pills
+  const workerSrc = readFileSync(new URL('./src/worker.mjs', import.meta.url), 'utf8');
+  assert.match(workerSrc, /orca\.panels\.handle\('policy\.openExternalUrl'/);
+  const panelHtml = readFileSync(new URL('./panel/index.html', import.meta.url), 'utf8');
+  assert.match(panelHtml, /function bindExternalLink\(a, url\)/);
+  assert.match(panelHtml, /policy\.openExternalUrl/);
+  assert.match(panelHtml, /bindExternalLink\(a, safeUrl\)/);
+  assert.match(panelHtml, /bindExternalLink\(pill, srcUrl\)/);
+  assert.match(panelHtml, /https:\/\/codex-reset\.com\.cn\//);
+  assert.match(panelHtml, /https:\/\/www\.geminireset\.net\//);
+  assert.match(panelHtml, /https:\/\/si-reset\.com\//);
 });

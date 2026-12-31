@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { createCockpitCli, resolveCockpitCliPath } from './clients/cockpit-cli.mjs';
 import { createCockpitCodexSource, createCockpitSource } from './clients/cockpit-client.mjs';
@@ -28,6 +29,7 @@ import {
   summarizePlatformPool,
 } from './core/concurrency-policy.mjs';
 import { createControlServer, DEFAULT_CONTROL_PORT } from './core/control-server.mjs';
+import { sanitizeSafeUrl } from './core/redact.mjs';
 import {
   classifyIntelEvent,
   createResetIntel,
@@ -226,6 +228,54 @@ export {
   withCodexOrcaIdentity,
   writeProviderMode,
 };
+
+const EXTERNAL_URL_MAX_LEN = 2048;
+const EXTERNAL_URL_FORBIDDEN_RE = /[\u0000-\u001f\u007f\s`"'<>]/;
+
+export function openExternalBrowserUrl(rawUrl, { platform = process.platform, spawnFn = spawn } = {}) {
+  if (typeof rawUrl !== 'string') return { ok: false, reason: 'invalid_url' };
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > EXTERNAL_URL_MAX_LEN) return { ok: false, reason: 'invalid_url' };
+  if (EXTERNAL_URL_FORBIDDEN_RE.test(trimmed)) return { ok: false, reason: 'unsafe_url_chars' };
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, reason: 'invalid_url' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return { ok: false, reason: 'unsupported_protocol' };
+  if (!parsed.hostname) return { ok: false, reason: 'invalid_url' };
+  if (parsed.username || parsed.password) return { ok: false, reason: 'credentials_not_allowed' };
+  const normalizedUrl = parsed.toString();
+  if (normalizedUrl.length > EXTERNAL_URL_MAX_LEN || EXTERNAL_URL_FORBIDDEN_RE.test(normalizedUrl)) {
+    return { ok: false, reason: 'invalid_url' };
+  }
+  if (!sanitizeSafeUrl(normalizedUrl)) return { ok: false, reason: 'rejected_url' };
+
+  let cmd;
+  let args;
+  let opts;
+  if (platform === 'win32') {
+    cmd = 'rundll32.exe';
+    args = ['url.dll,FileProtocolHandler', normalizedUrl];
+    opts = { detached: true, stdio: 'ignore', windowsHide: true, shell: false };
+  } else if (platform === 'darwin') {
+    cmd = 'open';
+    args = [normalizedUrl];
+    opts = { detached: true, stdio: 'ignore', shell: false };
+  } else {
+    cmd = 'xdg-open';
+    args = [normalizedUrl];
+    opts = { detached: true, stdio: 'ignore', shell: false };
+  }
+  try {
+    const child = spawnFn(cmd, args, opts);
+    child?.unref?.();
+    return { ok: true, url: normalizedUrl };
+  } catch (err) {
+    return { ok: false, reason: String(err?.message || 'open_failed').slice(0, 120) };
+  }
+}
 
 export function createWorker(orca, {
   run = runOrca,
@@ -550,6 +600,7 @@ export function createWorker(orca, {
     orca.panels.handle('policy.clearLogs', () => (
       policyEngine ? policyEngine.clearLogs() : { success: false, snapshot: disabledPolicySnapshot() }
     )),
+    orca.panels.handle('policy.openExternalUrl', (input) => openExternalBrowserUrl(input?.url)),
   ];
 
   const agyInit = antigravity.refresh(false, false);

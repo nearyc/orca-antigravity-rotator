@@ -347,7 +347,9 @@
   .policy-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
   .policy-head-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
   .policy-sources { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; min-width: 0; }
-  .policy-source-pill { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg); font-size: 10px; font-weight: 500; color: var(--quiet); white-space: nowrap; }
+  .policy-source-pill { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg); font-size: 10px; font-weight: 500; color: var(--quiet); white-space: nowrap; text-decoration: none; }
+  a.policy-source-pill { cursor: pointer; }
+  a.policy-source-pill:hover { border-color: color-mix(in srgb, var(--accent, #2563eb) 50%, var(--border)); color: var(--fg); }
   .policy-source-pill.ok { color: var(--fg); }
   .policy-source-pill.fail { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); color: var(--danger); }
   .message.jump-good { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-color: color-mix(in srgb, var(--healthy) 48%, var(--border)); background: color-mix(in srgb, var(--healthy) 10%, var(--card)); color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -2022,10 +2024,13 @@
 
   /* ==================== Pool Monitor ==================== */
   const POLICY_DEFAULT_SOURCES = [
-    { id: 'codex-reset-cn', name: 'codex-reset.com.cn' },
-    { id: 'geminireset', name: 'geminireset.net' },
-    { id: 'si-reset', name: 'si-reset.com' },
+    { id: 'codex-reset-cn', name: 'codex-reset.com.cn', url: 'https://codex-reset.com.cn/' },
+    { id: 'geminireset', name: 'geminireset.net', url: 'https://www.geminireset.net/' },
+    { id: 'si-reset', name: 'si-reset.com', url: 'https://si-reset.com/' },
   ];
+  const POLICY_SOURCE_URLS = Object.fromEntries(
+    POLICY_DEFAULT_SOURCES.map((s) => [s.id, s.url]),
+  );
   const DEFAULT_QUOTA_CALIBRATION = {
     codexPlusWeeklyTokens: 140_000_000,
     codexFiveHourRatio: 0.16,
@@ -2044,6 +2049,23 @@
     } catch {
       return null;
     }
+  }
+
+  function bindExternalLink(a, url) {
+    const safeUrl = safeHttpUrl(url);
+    if (!a || !safeUrl) return false;
+    a.href = safeUrl;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    if (!a.title) a.title = safeUrl;
+    a.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (host?.request) {
+        Promise.resolve(host.request('policy.openExternalUrl', { url: safeUrl }, { timeoutMs: 10_000 })).catch(() => {});
+      }
+    });
+    return true;
   }
 
   function formatTokensCn(n) {
@@ -2352,12 +2374,10 @@
     const safeUrl = safeHttpUrl(intel.sourceUrl);
     if (safeUrl) {
       const a = document.createElement('a');
-      a.href = safeUrl;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
       a.className = 'policy-event-link';
       a.textContent = '↗';
       a.title = '查看情报来源';
+      bindExternalLink(a, safeUrl);
       kids.push(a);
     }
     if (intel.judgedBy === 'aux' && platform) {
@@ -3159,7 +3179,11 @@
       ? state.intel.sources
       : POLICY_DEFAULT_SOURCES.map((s) => ({ ...s, ok: null, itemCount: 0, error: null, fetchedAt: null }));
     $('policy-intel-sources').replaceChildren(...sources.map((src) => {
-      const pill = node('span', null, `policy-source-pill${src.ok === true ? ' ok' : src.ok === false ? ' fail' : ''}`);
+      const srcUrl = safeHttpUrl(src.url || POLICY_SOURCE_URLS[src.id] || '');
+      const pill = srcUrl
+        ? document.createElement('a')
+        : node('span', null, '');
+      pill.className = `policy-source-pill${src.ok === true ? ' ok' : src.ok === false ? ' fail' : ''}`;
       const dotCls = src.ok === true ? 'dot good' : src.ok === false ? 'dot danger' : 'dot';
       pill.append(node('span', null, dotCls), node('span', shortSourceName(src.name || src.id)));
       const tipParts = [src.name || src.id || '情报源'];
@@ -3167,7 +3191,9 @@
       else if (src.ok === false) tipParts.push(`异常${src.error ? `：${src.error}` : ''}`);
       else tipParts.push('等待拉取');
       if (Number.isFinite(src.fetchedAt)) tipParts.push(ageText(src.fetchedAt, now));
+      if (srcUrl) tipParts.push('点击打开源站');
       pill.title = tipParts.join(' · ');
+      if (srcUrl) bindExternalLink(pill, srcUrl);
       return pill;
     }));
 
@@ -3288,11 +3314,9 @@
         const safeUrl = safeHttpUrl(ev.url);
         if (safeUrl) {
           const a = document.createElement('a');
-          a.href = safeUrl;
-          a.target = '_blank';
-          a.rel = 'noopener noreferrer';
           a.className = 'policy-event-link';
           a.textContent = '原帖 ↗';
+          bindExternalLink(a, safeUrl);
           foot.append(a);
         }
         li.append(foot);
