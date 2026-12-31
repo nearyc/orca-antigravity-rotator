@@ -21,7 +21,7 @@ import {
   sanitizeModelRegistryOverrides,
 } from './src/core/model-registry.mjs';
 import { createPoolMonitor } from './src/core/concurrency-policy.mjs';
-import { mapAgentToModelInfo } from './src/core/session-dispatcher.mjs';
+import { defaultResolveAgySubModel, mapAgentToModelInfo } from './src/core/session-dispatcher.mjs';
 import { readLocalTokenUsage } from './src/core/usage-estimator.mjs';
 
 const NOW = Date.parse('2026-12-31T16:00:00+08:00');
@@ -252,18 +252,21 @@ test('live-sessions: parses agent list, groups models dynamically, scrubs privac
   assert.equal(s1.totalWorking, 3);
   assert.equal(s1.totalWaiting, 1);
   assert.equal(s1.sessions.length, 4, 'done session should be excluded by default');
-  assert.equal(s1.sessions[0].modelId, 'helium');
-  assert.equal(s1.sessions[0].jumpMode, 'terminal');
-  assert.equal(s1.sessions[1].jumpMode, 'workspace');
+  assert.equal(s1.sessions.find((x) => x.orcaSessionId === 'sess-1')?.modelId, 'helium');
+  assert.equal(s1.sessions.find((x) => x.orcaSessionId === 'sess-1')?.jumpMode, 'terminal');
+  assert.equal(s1.sessions.find((x) => x.orcaSessionId === 'sess-2')?.jumpMode, 'workspace');
   assert.equal(s1.sessions.find((x) => x.orcaSessionId === 'sess-4')?.modelId, 'new-agent');
 
-  // Privacy: no lastAssistantMessage, no paneKey, no absolute local path, truncated <= 100 chars
+  // Privacy: no lastAssistantMessage, no paneKey, no raw worktreeId/terminalId, no absolute local path, truncated <= 100 chars
   const serialized = JSON.stringify(s1);
   assert.doesNotMatch(serialized, /TOP_SECRET_CHAT_BODY/);
   assert.doesNotMatch(serialized, /pane:hel-12345678/);
   assert.doesNotMatch(serialized, /C:\\\\Users\\\\alice/i);
-  assert.equal(s1.sessions[0].workspace, 'demo-app');
-  assert.ok(s1.sessions[0].title.length <= 100);
+  assert.equal('worktreeId' in s1.sessions[0], false);
+  assert.equal('terminalId' in s1.sessions[0], false);
+  const s1Item = s1.sessions.find((x) => x.orcaSessionId === 'sess-1');
+  assert.equal(s1Item.workspace, 'demo-app');
+  assert.ok(s1Item.title.length <= 100);
 
   // Cache hit within 8s TTL
   clock += 3_000;
@@ -291,7 +294,7 @@ test('live-sessions: parses agent list, groups models dynamically, scrubs privac
       return m === 'terminal.focus' ? { focused: true } : { opened: true };
     },
   };
-  assert.deepEqual(await focusSessionTarget({ terminalId: 'term-1', worktreeId: 'wt-1' }, hostBoth), { ok: true, mode: 'terminal', terminalId: 'term-1' });
+  assert.deepEqual(await focusSessionTarget({ terminalId: 'term-1', worktreeId: 'wt-1' }, hostBoth), { ok: true, mode: 'terminal' });
   assert.deepEqual(calls, [['terminal.focus', { terminalId: 'term-1' }]]);
 
   // Fallback to workspace.open when terminal.focus is unavailable or returns focused:false
@@ -299,21 +302,160 @@ test('live-sessions: parses agent list, groups models dynamically, scrubs privac
     has: (m) => m === 'terminal.focus' || m === 'workspace.open',
     call: async (m) => (m === 'terminal.focus' ? { focused: false } : { opened: true }),
   };
-  assert.deepEqual(await focusSessionTarget({ terminalId: 'term-1', worktreeId: 'wt-1' }, hostWsFallback), { ok: true, mode: 'workspace', worktreeId: 'wt-1' });
+  assert.deepEqual(await focusSessionTarget({ terminalId: 'term-1', worktreeId: 'wt-1' }, hostWsFallback), { ok: true, mode: 'workspace' });
 
-  // Capability denied returns clear Chinese reason
+  // Capability denied returns clear Chinese reason including exact error code
   const hostDenied = {
     has: (m) => m === 'workspace.open',
     call: async () => { throw Object.assign(new Error('denied'), { code: 'capability_denied' }); },
   };
   const deniedRes = await focusSessionTarget({ worktreeId: 'wt-1' }, hostDenied);
   assert.equal(deniedRes.ok, false);
-  assert.match(deniedRes.reason, /权限/);
+  assert.equal(deniedRes.code, 'capability_denied');
+  assert.match(deniedRes.reason, /capability_denied/);
+
+  // Non-permission error preserves real code (does NOT falsely blame permissions)
+  const hostNotFound = {
+    has: (m) => m === 'workspace.open',
+    call: async () => { throw Object.assign(new Error('workspace missing'), { code: 'not_found' }); },
+  };
+  const nfRes = await focusSessionTarget({ worktreeId: 'wt-missing' }, hostNotFound);
+  assert.equal(nfRes.ok, false);
+  assert.equal(nfRes.code, 'not_found');
+  assert.doesNotMatch(nfRes.reason, /权限/);
 
   // Invalid IDs rejected
   assert.equal((await focusSessionTarget({ terminalId: 'bad id;rm', worktreeId: '' }, hostBoth)).ok, false);
   assert.equal((await focusSessionTarget({}, { has: () => false })).ok, false);
   monitor.dispose();
+});
+
+test('track C polish: worktree jump map, bot_window fallback, role/duration sorting, subModel cache, and 64KB/head transcript resolution', async (t) => {
+  let clock = NOW;
+  const orcaCalls = [];
+  let subModelNull = false;
+  const mon = createLiveSessionsMonitor({
+    now: () => clock,
+    getBoundSessions: () => ({ mainChatId: 'sid-main', mainBotName: 'Leader', auxChatId: 'sid-aux', auxBotName: 'Aux' }),
+    resolveSubModel: async ({ paneKey }) => {
+      if (subModelNull) return null;
+      return paneKey.includes('hel') ? 'helium' : null;
+    },
+    execOrca: async (args) => {
+      orcaCalls.push(args);
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return {
+          ok: true,
+          result: {
+            agents: [
+              {
+                orcaSessionId: 'sid-wt',
+                agent: 'antigravity',
+                state: 'working',
+                paneKey: 'pane:hel-99999999',
+                title: 'Scene UI',
+                workspace: 'item1585-scene-ui',
+                repo: 'demo-repo',
+                worktreeId: 'repo123::C:/worktrees/item1585-scene-ui',
+                updatedAt: clock - 20 * MINUTE,
+              },
+              {
+                orcaSessionId: 'sid-wait',
+                agent: 'codex',
+                state: 'waiting',
+                title: 'Need review',
+                workspace: 'item1585-wait',
+                repo: 'demo-repo',
+                worktreeId: 'repo123::C:/worktrees/item1585-wait',
+                updatedAt: clock - 2 * MINUTE,
+              },
+              {
+                orcaSessionId: 'sid-aux',
+                agent: 'antigravity',
+                state: 'working',
+                title: 'Aux chat',
+                workspace: 'Aux',
+                worktreeId: 'folder:aux-uuid-1',
+                updatedAt: clock - MINUTE,
+              },
+              {
+                orcaSessionId: 'sid-main',
+                agent: 'codex',
+                state: 'working',
+                title: 'Main chat',
+                workspace: 'Leader',
+                worktreeId: 'folder:main-uuid-1',
+                updatedAt: clock - 30_000,
+              },
+            ],
+          },
+        };
+      }
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return { ok: true, result: { bots: [{ id: 'b-main', name: 'Leader' }, { id: 'b-aux', name: 'Aux' }] } };
+      }
+      if (args[0] === 'open') {
+        return { ok: true, result: { opened: true } };
+      }
+      return { ok: true, result: {} };
+    },
+  });
+
+  // Record explicit host stateStartedAt before read
+  mon.recordStatusChange({ sessionId: 'sid-wt', state: 'working', stateStartedAt: clock - 25 * MINUTE });
+  const snap = await mon.read();
+  assert.deepEqual(snap.sessions.map((s) => s.orcaSessionId), ['sid-main', 'sid-aux', 'sid-wait', 'sid-wt']);
+  assert.equal(snap.sessions[0].role, 'main');
+  assert.equal(snap.sessions[1].role, 'aux');
+  assert.equal(snap.sessions[3].jumpMode, 'workspace', 'git worktreeId containing :: and / MUST be clickable');
+  assert.equal(snap.sessions[3].modelId, 'helium');
+  assert.equal(snap.sessions[3].runningDurationMs, 25 * MINUTE);
+  assert.doesNotMatch(JSON.stringify(snap), /repo123::|C:\/worktrees|folder:main-uuid-1/);
+
+  // subModelCache preserves confirmed helium even if subsequent probe returns null
+  subModelNull = true;
+  clock += 10_000;
+  const snap2 = await mon.read({ force: true });
+  assert.equal(snap2.sessions.find((s) => s.orcaSessionId === 'sid-wt')?.modelId, 'helium');
+
+  // Reconcile git worktree path via host workspace.list + focusSession using only { orcaSessionId }
+  const hostCalls = [];
+  const hostWt = {
+    has: (m) => m === 'workspace.list' || m === 'workspace.open' || m === 'agents.list' || m === 'terminal.focus',
+    call: async (m, p) => {
+      hostCalls.push([m, p]);
+      if (m === 'workspace.list') {
+        return { workspaces: [{ id: 'opaque-ws-42', kind: 'worktree', name: 'item1585-scene-ui', path: 'c:\\worktrees\\item1585-scene-ui' }] };
+      }
+      if (m === 'agents.list') return { agents: [{ sessionId: 'sid-wt', terminalId: 'term-wt-9' }] };
+      if (m === 'terminal.focus') return { focused: true };
+      return { opened: true };
+    },
+  };
+  const wtJump = await mon.focusSession({ orcaSessionId: 'sid-wt' }, hostWt);
+  assert.deepEqual(wtJump, { ok: true, mode: 'terminal' });
+  assert.ok(hostCalls.some(([m, p]) => m === 'terminal.focus' && p.terminalId === 'term-wt-9'));
+
+  // Bot folder falls back to verified `orca open --new-window --bot Leader` when workspace.open rejects
+  const hostRejectFolder = {
+    has: (m) => m === 'workspace.open',
+    call: async () => { throw Object.assign(new Error('unsupported folder'), { code: 'action_failed' }); },
+  };
+  const botJump = await mon.focusSession({ orcaSessionId: 'sid-main' }, hostRejectFolder);
+  assert.deepEqual(botJump, { ok: true, mode: 'bot_window' });
+  assert.ok(orcaCalls.some((args) => args[0] === 'open' && args[1] === '--new-window' && args[2] === '--bot' && args[3] === 'Leader'));
+
+  // defaultResolveAgySubModel falls back to head 8KB when tail exceeds 64KB of tool output
+  const root = mkdtempSync(join(tmpdir(), 'track-c-submodel-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sessHash = '8a8de97779f5f8f40ca3193a80ab4f1f';
+  const logDir = join(root, sessHash, 'brain', 'conv-12345678', '.system_generated', 'logs');
+  mkdirSync(logDir, { recursive: true });
+  const headLine = JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini-helium-xhigh' });
+  const hugeTail = JSON.stringify({ type: 'GENERIC', content: 'x'.repeat(75_000) });
+  writeFileSync(join(logDir, 'transcript.jsonl'), `${headLine}\n${hugeTail}\n`, 'utf8');
+  assert.equal(defaultResolveAgySubModel({ paneKey: `structured-agent-session-abc:${sessHash}` }, root), 'helium');
+  mon.dispose();
 });
 
 test('integration: usage-estimator byModel + legacy fields, policy monitor registry/slots/liveSessions, manifest, MCP isolation, and panel HTML', async (t) => {
@@ -401,17 +543,28 @@ test('integration: usage-estimator byModel + legacy fields, policy monitor regis
     assert.equal(mcpNames.has(forbidden), false);
   }
 
-  // ⑤ panel/index.html collapsible IDs, inline <script> syntax, and no hardcoded model-version card titles
+  // ⑤ panel/index.html collapsible IDs, flattened single-line headers, merged pools, AGY 待重刷 wording, inline <script> syntax, and no hardcoded model-version card titles
   const html = readFileSync(new URL('./panel/index.html', import.meta.url), 'utf8');
   for (const id of [
     'policy-live-sessions-details',
     'policy-rec-details',
-    'policy-pool-codex-details',
-    'policy-pool-agy-details',
+    'policy-pools-details',
     'policy-model-registry-details',
   ]) {
     assert.match(html, new RegExp(`id="${id}"[^>]*data-collapse-key=`));
   }
+  assert.match(html, /id="policy-intel-sources-pill"/);
+  assert.match(html, /id="policy-rec-collapsed-summary"/);
+  assert.match(html, /id="policy-pools-collapsed-summary"/);
+  assert.match(html, /id="policy-live-sort-toggle"/);
+  assert.equal(html.includes('id="policy-live-hint"'), false, 'static 2-line live-sessions hint should be moved to tooltip');
+  assert.doesNotMatch(html, /\.live-sessions-list\s*\{[^}]*(max-height|overflow-y)/, 'live-sessions list must expand naturally without internal scrollbar');
+  const agyStart = html.indexOf('function renderAgyAccounts');
+  const agyEnd = html.indexOf('function renderCodexAccounts', agyStart);
+  const agySlice = agyStart >= 0 && agyEnd > agyStart ? html.slice(agyStart, agyEnd) : html.slice(agyStart);
+  assert.match(agySlice, /待重刷/);
+  assert.match(agySlice, /读数偏旧/);
+  assert.equal(agySlice.includes("node('span', '过期', 'badge')"), false, 'AGY account card must not show misleading 过期 badge');
   assert.equal(html.includes('GPT-6.3 Astra'), false, 'panel/index.html must not hardcode GPT-6.3 Astra');
   assert.equal(html.includes('Gemini 4 Neon / Helium'), false, 'panel/index.html must not hardcode Gemini 4 Neon / Helium');
   const scripts = html.match(/<script>([\s\S]*?)<\/script>/g) || [];

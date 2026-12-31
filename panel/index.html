@@ -336,24 +336,41 @@
 
   /* Track C: collapsible top cards, live sessions, and model registry */
   details.card.rec-card > summary,
-  details.card.monitor-card > summary,
-  details.card.live-sessions-card > summary { list-style: none; }
+  details.card.monitor-pools-card > summary,
+  details.card.live-sessions-card > summary,
+  details.card.compact-summary-card > summary { list-style: none; min-height: 34px; padding-top: 7px; padding-bottom: 7px; flex-wrap: nowrap; align-items: center; }
   details.card.rec-card > summary::-webkit-details-marker,
-  details.card.monitor-card > summary::-webkit-details-marker,
-  details.card.live-sessions-card > summary::-webkit-details-marker { display: none; }
+  details.card.monitor-pools-card > summary::-webkit-details-marker,
+  details.card.live-sessions-card > summary::-webkit-details-marker,
+  details.card.compact-summary-card > summary::-webkit-details-marker { display: none; }
+  details.card.rec-card > summary > .summary-left,
+  details.card.monitor-pools-card > summary > .summary-left,
+  details.card.live-sessions-card > summary > .summary-left,
+  details.card.compact-summary-card > summary > .summary-left { white-space: nowrap; flex-shrink: 0; }
+  details.card.rec-card > summary > .monitor-summary-right,
+  details.card.monitor-pools-card > summary > .monitor-summary-right,
+  details.card.live-sessions-card > summary > .monitor-summary-right,
+  details.card.compact-summary-card > summary > .monitor-summary-right { flex-wrap: nowrap; overflow: hidden; min-width: 0; }
   .top-card-summary-meta { font-size: 11px; color: var(--quiet); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; font-variant-numeric: tabular-nums; }
-  .live-sessions-chips { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
-  .live-sessions-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; max-height: 240px; overflow-y: auto; }
-  .live-session-row { display: flex; align-items: center; gap: 7px; padding: 6px 8px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg); cursor: pointer; text-align: left; width: 100%; min-width: 0; color: var(--fg); font: inherit; }
+  .monitor-pools-stack { display: grid; gap: 8px; min-width: 0; }
+  .live-sessions-chips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; min-width: 0; }
+  .live-sessions-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; align-content: start; }
+  .live-session-row { display: flex; align-items: center; gap: 6px; padding: 4px 7px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); cursor: pointer; text-align: left; width: 100%; min-width: 0; color: var(--fg); font: inherit; line-height: 1.25; }
   .live-session-row:hover { border-color: color-mix(in srgb, var(--accent, #2563eb) 45%, var(--border)); background: color-mix(in srgb, var(--accent, #2563eb) 5%, var(--bg)); }
   .live-session-row:focus-visible { outline: 2px solid var(--accent, #2563eb); outline-offset: 1px; }
-  .live-state-dot { width: 7px; height: 7px; border-radius: 999px; flex-shrink: 0; background: var(--quiet); }
+  .live-state-dot { width: 6px; height: 6px; border-radius: 999px; flex-shrink: 0; background: var(--quiet); }
   .live-state-dot.working { background: var(--healthy); }
   .live-state-dot.blocked { background: var(--danger); }
   .live-state-dot.waiting { background: var(--warning); }
   .live-session-main { flex: 1; min-width: 0; display: grid; gap: 1px; }
-  .live-session-title { font-size: 11.5px; font-weight: 600; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .live-session-sub { font-size: 10.5px; color: var(--quiet); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .live-session-title-row { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .live-session-title { font-size: 11px; font-weight: 600; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .live-role-badge { font-size: 9.5px; font-weight: 700; line-height: 1.3; padding: 0 4px; border-radius: 4px; flex-shrink: 0; background: color-mix(in srgb, var(--info) 16%, transparent); color: var(--info); }
+  .live-role-badge.aux { background: color-mix(in srgb, var(--healthy) 16%, transparent); color: var(--healthy); }
+  .live-session-sub { font-size: 10px; color: var(--quiet); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .live-session-meta-right { display: flex; align-items: center; gap: 5px; flex-shrink: 0; white-space: nowrap; }
+  .live-dur { font-size: 10px; font-variant-numeric: tabular-nums; color: var(--quiet); font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, monospace); }
+  .live-dur.long { color: var(--warning); font-weight: 600; }
   .live-session-jump { font-size: 10px; color: var(--quiet); flex-shrink: 0; white-space: nowrap; }
   .registry-section-list { display: grid; gap: 7px; }
   .registry-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; padding: 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); align-items: end; }
@@ -1098,7 +1115,7 @@
 
     <div id="policy-local-jumps" class="message jump-good" role="status" hidden></div>
 
-    <details id="policy-live-sessions-details" class="card live-sessions-card" data-collapse-key="policy-live-sessions" open>
+    <details id="policy-live-sessions-details" class="card live-sessions-card" data-collapse-key="policy-live-sessions" open title="点击任意会话可跳转至对应终端或工作区（Bot 文件夹无可用 host API 时尝试新窗口打开 Bot）">
       <summary>
         <span class="summary-left"><span class="chev">▸</span><span>实时在跑会话</span><span id="policy-live-working-badge" class="badge number">0</span></span>
         <span class="monitor-summary-right">
@@ -1109,27 +1126,28 @@
         <div class="policy-card-head">
           <div id="policy-live-chips" class="live-sessions-chips" role="group" aria-label="按模型筛选在跑会话"></div>
           <div class="policy-head-actions">
+            <button id="policy-live-sort-toggle" class="filter-pill" type="button" title="切换排序：重要优先（主/辅 → 等待/阻塞 → 持续最久）或纯持续最久">重要优先</button>
             <span id="policy-live-updated" class="quiet number">—</span>
-            <button id="policy-live-refresh" class="compact" type="button" disabled>刷新会话</button>
+            <button id="policy-live-refresh" class="compact" type="button" disabled>刷新</button>
           </div>
         </div>
-        <p id="policy-live-hint" class="quiet" style="font-size:10.5px;">点击任意行尝试跳转到对应终端或工作区（多子对话暂不能精确定位时将打开所属工作区）。</p>
         <p id="policy-live-empty" class="quiet">当前无活跃在跑会话。</p>
-        <ul id="policy-live-list" class="live-sessions-list" hidden></ul>
+        <ul id="policy-live-list" class="live-sessions-list" title="点击任意行跳转到对应终端或工作区" hidden></ul>
       </div>
     </details>
 
     <details id="policy-rec-details" class="card rec-card" data-collapse-key="policy-rec" open aria-label="外派并发推荐（不含主会话）">
       <summary>
-        <span class="summary-left"><span class="chev">▸</span><span class="rec-title">外派并发推荐（不含主会话）</span><span id="policy-main-model-badge" class="badge info" hidden></span></span>
+        <span class="summary-left"><span class="chev">▸</span><span>外派并发推荐</span></span>
         <span class="monitor-summary-right">
           <span id="policy-rec-collapsed-summary" class="top-card-summary-meta">—</span>
-          <span id="policy-rec-source-badge" class="badge">未设定</span>
         </span>
       </summary>
       <div class="details-body">
         <div class="rec-head">
           <div class="rec-head-left">
+            <span id="policy-main-model-badge" class="badge info" hidden></span>
+            <span id="policy-rec-source-badge" class="badge">未设定</span>
             <span id="policy-rec-updated" class="sync-pill" hidden></span>
           </div>
           <button id="policy-rec-edit-btn" class="compact" type="button" disabled>手动覆盖</button>
@@ -1167,97 +1185,99 @@
       </div>
     </details>
 
-    <div class="monitor-pools" aria-label="双池客观现状">
-      <details id="policy-pool-codex-details" class="card monitor-card codex" data-collapse-key="policy-pool-codex" open aria-label="Codex 号池现状">
-        <summary>
-          <span class="summary-left"><span class="chev">▸</span><span id="policy-codex-title" class="monitor-card-title">Codex</span><span id="policy-codex-model" class="monitor-card-model">—</span></span>
-          <span class="monitor-summary-right">
-            <span id="policy-codex-collapsed-summary" class="top-card-summary-meta">—</span>
-            <span id="policy-codex-summary-q1" class="badge" hidden></span>
-          </span>
-        </summary>
-        <div class="details-body">
-          <div class="monitor-card-head">
+    <details id="policy-pools-details" class="card monitor-pools-card" data-collapse-key="policy-pools" open aria-label="号池配额与用量">
+      <summary>
+        <span class="summary-left"><span class="chev">▸</span><span>号池配额与用量</span></span>
+        <span class="monitor-summary-right">
+          <span id="policy-pools-collapsed-summary" class="top-card-summary-meta">—</span>
+          <span id="policy-codex-summary-q1" class="badge" hidden></span>
+        </span>
+      </summary>
+      <div class="details-body">
+        <div class="monitor-pools-stack" aria-label="双池客观现状">
+          <section id="policy-pool-codex" class="card monitor-card codex" aria-label="Codex 号池现状">
+            <div class="monitor-card-head">
+              <div class="monitor-card-title-group">
+                <span id="policy-codex-title" class="monitor-card-title">Codex</span>
+                <span id="policy-codex-model" class="monitor-card-model">—</span>
+              </div>
+              <div id="policy-codex-badges" class="badges"></div>
+            </div>
             <span id="policy-codex-meta" class="monitor-pool-meta number">—</span>
-            <div id="policy-codex-badges" class="badges"></div>
-          </div>
-          <div class="quota-sum-bars">
-            <div id="policy-codex-5h-wrap" class="quota-sum-bar">
-              <div class="quota-sum-bar-head"><span class="quiet">5h 均余</span><strong id="policy-codex-5h" class="number">—</strong></div>
-              <div class="track"><div id="policy-codex-5h-fill" class="fill old" style="width:0%"></div></div>
-            </div>
-            <div id="policy-codex-weekly-wrap" class="quota-sum-bar">
-              <div class="quota-sum-bar-head"><span class="quiet">周均余</span><strong id="policy-codex-weekly" class="number">—</strong></div>
-              <div class="track"><div id="policy-codex-weekly-fill" class="fill old" style="width:0%"></div></div>
-            </div>
-          </div>
-          <div class="monitor-kpi-grid">
-            <div class="monitor-kpi">
-              <div class="monitor-kpi-head">
-                <span class="monitor-kpi-label">今日已用（总 Token）</span>
-                <span id="policy-codex-cache-hit" class="monitor-kpi-pill" hidden></span>
+            <div class="quota-sum-bars">
+              <div id="policy-codex-5h-wrap" class="quota-sum-bar">
+                <div class="quota-sum-bar-head"><span class="quiet">5h 均余</span><strong id="policy-codex-5h" class="number">—</strong></div>
+                <div class="track"><div id="policy-codex-5h-fill" class="fill old" style="width:0%"></div></div>
               </div>
-              <span id="policy-codex-used-main" class="monitor-kpi-val">—</span>
-              <span id="policy-codex-used-sub" class="monitor-kpi-sub">—</span>
+              <div id="policy-codex-weekly-wrap" class="quota-sum-bar">
+                <div class="quota-sum-bar-head"><span class="quiet">周均余</span><strong id="policy-codex-weekly" class="number">—</strong></div>
+                <div class="track"><div id="policy-codex-weekly-fill" class="fill old" style="width:0%"></div></div>
+              </div>
             </div>
-            <div class="monitor-kpi">
-              <span class="monitor-kpi-label">预计周剩余</span>
-              <span id="policy-codex-rem-main" class="monitor-kpi-val">—</span>
-              <span id="policy-codex-rem-sub" class="monitor-kpi-sub">—</span>
+            <div class="monitor-kpi-grid">
+              <div class="monitor-kpi">
+                <div class="monitor-kpi-head">
+                  <span class="monitor-kpi-label">今日已用（总 Token）</span>
+                  <span id="policy-codex-cache-hit" class="monitor-kpi-pill" hidden></span>
+                </div>
+                <span id="policy-codex-used-main" class="monitor-kpi-val">—</span>
+                <span id="policy-codex-used-sub" class="monitor-kpi-sub">—</span>
+              </div>
+              <div class="monitor-kpi">
+                <span class="monitor-kpi-label">预计周剩余</span>
+                <span id="policy-codex-rem-main" class="monitor-kpi-val">—</span>
+                <span id="policy-codex-rem-sub" class="monitor-kpi-sub">—</span>
+              </div>
             </div>
-          </div>
-          <div id="policy-codex-intel" class="monitor-intel-strip" hidden></div>
-        </div>
-      </details>
+            <div id="policy-codex-intel" class="monitor-intel-strip" hidden></div>
+          </section>
 
-      <details id="policy-pool-agy-details" class="card monitor-card agy" data-collapse-key="policy-pool-agy" open aria-label="Antigravity 号池现状">
-        <summary>
-          <span class="summary-left"><span class="chev">▸</span><span id="policy-agy-title" class="monitor-card-title">Antigravity</span><span id="policy-agy-model" class="monitor-card-model">—</span></span>
-          <span class="monitor-summary-right">
-            <span id="policy-agy-collapsed-summary" class="top-card-summary-meta">—</span>
-          </span>
-        </summary>
-        <div class="details-body">
-          <div class="monitor-card-head">
+          <section id="policy-pool-agy" class="card monitor-card agy" aria-label="Antigravity 号池现状">
+            <div class="monitor-card-head">
+              <div class="monitor-card-title-group">
+                <span id="policy-agy-title" class="monitor-card-title">Antigravity</span>
+                <span id="policy-agy-model" class="monitor-card-model">—</span>
+              </div>
+              <div id="policy-agy-badges" class="badges"></div>
+            </div>
             <span id="policy-agy-meta" class="monitor-pool-meta number">—</span>
-            <div id="policy-agy-badges" class="badges"></div>
-          </div>
-          <div class="quota-sum-bars">
-            <div id="policy-agy-5h-wrap" class="quota-sum-bar">
-              <div class="quota-sum-bar-head"><span class="quiet">5h 均余</span><strong id="policy-agy-5h" class="number">—</strong></div>
-              <div class="track"><div id="policy-agy-5h-fill" class="fill old" style="width:0%"></div></div>
-            </div>
-            <div id="policy-agy-weekly-wrap" class="quota-sum-bar">
-              <div class="quota-sum-bar-head"><span class="quiet">周均余</span><strong id="policy-agy-weekly" class="number">—</strong></div>
-              <div class="track"><div id="policy-agy-weekly-fill" class="fill old" style="width:0%"></div></div>
-            </div>
-          </div>
-          <div class="monitor-kpi-grid">
-            <div class="monitor-kpi">
-              <div class="monitor-kpi-head">
-                <span class="monitor-kpi-label">今日已用（总 Token）</span>
-                <span id="policy-agy-cache-hit" class="monitor-kpi-pill" hidden></span>
+            <div class="quota-sum-bars">
+              <div id="policy-agy-5h-wrap" class="quota-sum-bar">
+                <div class="quota-sum-bar-head"><span class="quiet">5h 均余</span><strong id="policy-agy-5h" class="number">—</strong></div>
+                <div class="track"><div id="policy-agy-5h-fill" class="fill old" style="width:0%"></div></div>
               </div>
-              <span id="policy-agy-used-main" class="monitor-kpi-val">—</span>
-              <span id="policy-agy-used-sub" class="monitor-kpi-sub">—</span>
+              <div id="policy-agy-weekly-wrap" class="quota-sum-bar">
+                <div class="quota-sum-bar-head"><span class="quiet">周均余</span><strong id="policy-agy-weekly" class="number">—</strong></div>
+                <div class="track"><div id="policy-agy-weekly-fill" class="fill old" style="width:0%"></div></div>
+              </div>
             </div>
-            <div class="monitor-kpi">
-              <span class="monitor-kpi-label">预计周剩余</span>
-              <span id="policy-agy-rem-main" class="monitor-kpi-val">—</span>
-              <span id="policy-agy-rem-sub" class="monitor-kpi-sub">—</span>
+            <div class="monitor-kpi-grid">
+              <div class="monitor-kpi">
+                <div class="monitor-kpi-head">
+                  <span class="monitor-kpi-label">今日已用（总 Token）</span>
+                  <span id="policy-agy-cache-hit" class="monitor-kpi-pill" hidden></span>
+                </div>
+                <span id="policy-agy-used-main" class="monitor-kpi-val">—</span>
+                <span id="policy-agy-used-sub" class="monitor-kpi-sub">—</span>
+              </div>
+              <div class="monitor-kpi">
+                <span class="monitor-kpi-label">预计周剩余</span>
+                <span id="policy-agy-rem-main" class="monitor-kpi-val">—</span>
+                <span id="policy-agy-rem-sub" class="monitor-kpi-sub">—</span>
+              </div>
             </div>
-          </div>
-          <div id="policy-agy-intel" class="monitor-intel-strip" hidden></div>
+            <div id="policy-agy-intel" class="monitor-intel-strip" hidden></div>
+          </section>
         </div>
-      </details>
-    </div>
+      </div>
+    </details>
 
-    <details id="policy-intel-details" class="card" data-collapse-key="policy-intel">
+    <details id="policy-intel-details" class="card compact-summary-card" data-collapse-key="policy-intel">
       <summary>
         <span class="summary-left"><span class="chev">▸</span><span>四源重置情报</span></span>
         <span class="monitor-summary-right">
-          <span id="policy-intel-sources" class="policy-sources"></span>
-          <span id="policy-intel-summary" class="quiet number">—</span>
+          <span id="policy-intel-sources-pill" class="badge number">—</span>
+          <span id="policy-intel-summary" class="top-card-summary-meta number">—</span>
         </span>
       </summary>
       <div class="details-body">
@@ -1273,6 +1293,7 @@
             <button id="policy-wake-aux" class="compact" type="button" disabled>派辅会话研判</button>
           </div>
         </div>
+        <div id="policy-intel-sources" class="policy-sources"></div>
 
         <p id="policy-intel-empty" class="quiet">暂无重置情报事件。</p>
         <ul id="policy-intel-events" class="policy-event-list" hidden></ul>
@@ -1751,6 +1772,7 @@
   let policyRecError = '';
   let liveSessionsState = null;
   let liveSessionsFilter = 'all';
+  let liveSessionsSort = 'priority'; // 'priority' | 'duration'
   let liveSessionsBusy = false;
   let policyRegistryDraft = null;
   let policyRegistryDirty = false;
@@ -2544,9 +2566,6 @@
     sumQ1.textContent = q1Text;
     sumQ1.className = `badge${q1Tone ? ` ${q1Tone}` : ''}`;
     sumQ1.title = q1Badge.title || '';
-    const sum5h = Number.isFinite(pool.avgFiveHour) ? `${Math.round(pool.avgFiveHour)}%` : '—';
-    const sumWk = Number.isFinite(pool.avgWeekly) ? `${Math.round(pool.avgWeekly)}%` : '—';
-    $('policy-codex-collapsed-summary').textContent = `5h ${sum5h} · 周 ${sumWk} · 可用 ${pool.usableCount ?? 0}/${pool.eligibleCount ?? 0}`;
     if (pool.stale === true) {
       const staleBadge = node('span', '数据陈旧', 'badge warn');
       staleBadge.title = '当前平台快照数据已偏旧，请刷新核对';
@@ -2655,9 +2674,6 @@
     $('policy-agy-title').textContent = agyPlat.displayName || 'Antigravity';
     $('policy-agy-model').textContent = agyPlat.subtitle || '—';
     const multText = formatMultiplierText(cap.heliumMultiplier, 2.0);
-    const agySum5h = Number.isFinite(pool.avgFiveHour) ? `${Math.round(pool.avgFiveHour)}%` : '—';
-    const agySumWk = Number.isFinite(pool.avgWeekly) ? `${Math.round(pool.avgWeekly)}%` : '—';
-    $('policy-agy-collapsed-summary').textContent = `5h ${agySum5h} · 周 ${agySumWk} · 可用 ${pool.usableCount ?? 0}/${pool.eligibleCount ?? 0}`;
     const badges = [];
     const planText = formatPlanBreakdown(cap.planBreakdown, true, cap.accountCount ?? pool.usableCount);
     const planParts = [planText];
@@ -3102,7 +3118,15 @@
     const updEl = $('policy-live-updated');
     updEl.textContent = Number.isFinite(snap?.updatedAt) ? ageText(snap.updatedAt, Date.now()) : '—';
     const refreshBtn = $('policy-live-refresh');
-    if (refreshBtn && !liveSessionsBusy) refreshBtn.disabled = !host;
+    if (refreshBtn && !liveSessionsBusy) {
+      refreshBtn.disabled = !host;
+      refreshBtn.textContent = '刷新';
+    }
+    const sortBtn = $('policy-live-sort-toggle');
+    if (sortBtn) {
+      sortBtn.textContent = liveSessionsSort === 'duration' ? '持续最久' : '重要优先';
+      sortBtn.setAttribute('aria-pressed', liveSessionsSort === 'duration' ? 'true' : 'false');
+    }
 
     const chipsEl = $('policy-live-chips');
     const chipItems = [{ id: 'all', label: `全部 ${totalWorking + totalWaiting}` }];
@@ -3125,9 +3149,25 @@
       return btn;
     }));
 
-    const filtered = liveSessionsFilter === 'all'
+    const baseFiltered = liveSessionsFilter === 'all'
       ? sessions
       : sessions.filter((s) => s.modelId === liveSessionsFilter);
+    const filtered = [...baseFiltered].sort((a, b) => {
+      if (liveSessionsSort === 'duration') {
+        const dDiff = (b.runningDurationMs || 0) - (a.runningDurationMs || 0);
+        if (dDiff !== 0) return dDiff;
+        return (b.updatedAt || 0) - (a.updatedAt || 0);
+      }
+      const rRank = (r) => (r === 'main' ? 0 : (r === 'aux' ? 1 : 2));
+      const sRank = (st) => (st === 'blocked' ? 0 : (st === 'waiting' ? 1 : 2));
+      const rDiff = rRank(a.role) - rRank(b.role);
+      if (rDiff !== 0) return rDiff;
+      const sDiff = sRank(a.state) - sRank(b.state);
+      if (sDiff !== 0) return sDiff;
+      const dDiff = (b.runningDurationMs || 0) - (a.runningDurationMs || 0);
+      if (dDiff !== 0) return dDiff;
+      return (b.updatedAt || 0) - (a.updatedAt || 0);
+    });
     const emptyEl = $('policy-live-empty');
     const listEl = $('policy-live-list');
     emptyEl.hidden = filtered.length > 0;
@@ -3136,32 +3176,56 @@
       listEl.replaceChildren();
       return;
     }
+    const formatLiveDur = (ms) => {
+      if (!Number.isFinite(ms) || ms <= 0) return '';
+      const sec = Math.floor(ms / 1000);
+      if (sec < 60) return `${sec}s`;
+      const min = Math.floor(sec / 60);
+      if (min < 60) return `${min}m`;
+      const h = Math.floor(min / 60);
+      return `${h}h${min % 60}m`;
+    };
     listEl.replaceChildren(...filtered.map((s) => {
       const row = document.createElement('button');
       row.type = 'button';
       row.className = 'live-session-row';
       const dotCls = s.state === 'working' ? 'working' : (s.state === 'blocked' ? 'blocked' : 'waiting');
       const main = node('div', null, 'live-session-main');
+      const titleRow = node('div', null, 'live-session-title-row');
+      if (s.role === 'main') titleRow.append(node('span', '主', 'live-role-badge'));
+      else if (s.role === 'aux') titleRow.append(node('span', '辅', 'live-role-badge aux'));
       const titleText = s.title || s.workspace || s.agent || '未命名会话';
+      titleRow.append(node('span', titleText, 'live-session-title'));
       const subParts = [s.workspace || s.repo || '', s.modelLabel || s.agent || '', s.state === 'working' ? '运行中' : (s.state === 'blocked' ? '阻塞' : '等待')].filter(Boolean);
-      main.append(node('span', titleText, 'live-session-title'), node('span', subParts.join(' · '), 'live-session-sub'));
-      const jumpLabel = s.jumpMode === 'terminal' ? '跳终端 ↗' : (s.jumpMode === 'workspace' ? '开工作区 ↗' : '—');
-      row.append(node('span', null, `live-state-dot ${dotCls}`), main, node('span', jumpLabel, 'live-session-jump'));
-      row.title = [titleText, subParts.join(' · ')].filter(Boolean).join('\n');
+      main.append(titleRow, node('span', subParts.join(' · '), 'live-session-sub'));
+      const metaRight = node('div', null, 'live-session-meta-right');
+      const durMs = Number.isFinite(s.runningSince) && s.runningSince > 0
+        ? Math.max(s.runningDurationMs || 0, Date.now() - s.runningSince)
+        : (s.runningDurationMs || 0);
+      const durText = formatLiveDur(durMs);
+      if (durText) {
+        metaRight.append(node('span', durText, `live-dur${durMs >= 15 * 60_000 ? ' long' : ''}`));
+      }
+      const jumpLabel = s.jumpMode === 'terminal' ? '终端↗' : (s.jumpMode === 'workspace' ? '工作区↗' : '—');
+      metaRight.append(node('span', jumpLabel, 'live-session-jump'));
+      row.append(node('span', null, `live-state-dot ${dotCls}`), main, metaRight);
+      row.title = [titleText, subParts.join(' · '), durText ? `持续 ${durText}` : ''].filter(Boolean).join('\n');
       row.addEventListener('click', async () => {
         if (!host) return;
         try {
           const res = await host.request('policy.focusSession', {
-            terminalId: s.terminalId || undefined,
-            worktreeId: s.worktreeId || undefined,
-          }, { timeoutMs: 10_000 });
+            orcaSessionId: s.orcaSessionId || undefined,
+          }, { timeoutMs: 12_000 });
           if (res?.ok) {
-            showCtxToast(row, res.mode === 'terminal' ? '已聚焦终端' : '已打开工作区', 'good');
+            const okMsg = res.mode === 'terminal' ? '已聚焦终端' : (res.mode === 'bot_window' ? '已打开 Bot 窗口' : '已打开工作区');
+            showCtxToast(row, okMsg, 'good');
           } else {
-            showCtxToast(row, res?.reason || '当前宿主不支持直接跳转', 'warn');
+            const detail = res?.reason || (res?.code ? `错误码 ${res.code}` : '当前宿主不支持直接跳转');
+            showCtxToast(row, detail, 'warn');
           }
-        } catch {
-          showCtxToast(row, '跳转失败（可能缺少权限）', 'warn');
+        } catch (err) {
+          const errDetail = err?.code || err?.message || '未知错误';
+          showCtxToast(row, `跳转失败：${errDetail}`, 'warn');
         }
       });
       return row;
@@ -3348,8 +3412,8 @@
     }));
 
     const recNums = recModels.map((m) => formatRecValue(getRecSlotValue(rec, m))).join('/');
-    const mainShort = mainFamily ? `主: ${mainMs?.label || mainFamily} · ` : '';
-    $('policy-rec-collapsed-summary').textContent = `${mainShort}推荐 ${recNums || '—'}`;
+    const mainShort = mainFamily ? `主:${mainMs?.label || mainFamily} · ` : '';
+    $('policy-rec-collapsed-summary').textContent = `${mainShort}${recNums || '—'}`;
 
     const noteEl = $('policy-rec-note');
     noteEl.textContent = '仅计外派 Bot / worker，不含主会话（主会话另按 ~2 槽消耗计）· 仅软推荐';
@@ -3559,6 +3623,13 @@
     renderRecommendationCard(state, blocked, now);
     renderCodexMonitorCard(state.platforms?.codex, now);
     renderAgyMonitorCard(state.platforms?.antigravity, now);
+    const cPool = state.platforms?.codex;
+    const aPool = state.platforms?.antigravity;
+    const c5h = Number.isFinite(cPool?.avgFiveHour) ? `${Math.round(cPool.avgFiveHour)}%` : '—';
+    const cWk = Number.isFinite(cPool?.avgWeekly) ? `${Math.round(cPool.avgWeekly)}%` : '—';
+    const a5h = Number.isFinite(aPool?.avgFiveHour) ? `${Math.round(aPool.avgFiveHour)}%` : '—';
+    const aWk = Number.isFinite(aPool?.avgWeekly) ? `${Math.round(aPool.avgWeekly)}%` : '—';
+    $('policy-pools-collapsed-summary').textContent = `Codex ${c5h}/${cWk} · AGY ${a5h}/${aWk}`;
     renderRecommendationHistory(state, now);
     const codexPlatMeta = getPolicyPlatformMeta('codex', state);
     const agyPlatMeta = getPolicyPlatformMeta('antigravity', state);
@@ -3568,10 +3639,27 @@
     $('policy-cal-agy-subtitle').textContent = agyPlatMeta.subtitle || '—';
     renderModelRegistryEditor(state, blocked);
 
-    // Intel sources (shown inside collapsed <summary>)
+    // Intel sources summary pill (single line in <summary>) + full clickable buttons inside expanded toolbar
     const sources = Array.isArray(state.intel?.sources) && state.intel.sources.length
       ? state.intel.sources
       : POLICY_DEFAULT_SOURCES.map((s) => ({ ...s, ok: null, itemCount: 0, error: null, fetchedAt: null }));
+    const okCount = sources.filter((s) => s.ok === true).length;
+    const failCount = sources.filter((s) => s.ok === false).length;
+    const srcPill = $('policy-intel-sources-pill');
+    if (failCount > 0) {
+      srcPill.textContent = `${okCount}/${sources.length} 正常 · ${failCount} 异常`;
+      srcPill.className = 'badge number warn';
+    } else if (okCount > 0) {
+      srcPill.textContent = `${okCount}/${sources.length} 正常`;
+      srcPill.className = 'badge number good';
+    } else {
+      srcPill.textContent = `${sources.length} 源待拉取`;
+      srcPill.className = 'badge number';
+    }
+    srcPill.title = sources.map((src) => {
+      const statusText = src.ok === true ? `正常 ${src.itemCount ?? 0}条` : (src.ok === false ? `异常${src.error ? `（${src.error}）` : ''}` : '待拉取');
+      return `${src.name || src.id}: ${statusText}`;
+    }).join('\n');
     $('policy-intel-sources').replaceChildren(...sources.map((src) => {
       const srcUrl = safeHttpUrl(POLICY_SOURCE_URLS[src.id] || src.url || '');
       const pill = srcUrl
@@ -4206,8 +4294,27 @@
         if (tip) eb.title = tip;
         badges.append(eb);
       }
-      if (!item.fiveHour || !item.weekly) badges.append(node('span', '未知', 'badge'));
-      else if (!item.valid || !live) badges.append(node('span', '过期', 'badge'));
+      if (!item.fiveHour || !item.weekly) {
+        badges.append(node('span', '未知', 'badge'));
+      } else if (!live) {
+        const b = node('span', '读数偏旧', 'badge');
+        b.title = '当前面板数据偏旧，等待下轮同步';
+        badges.append(b);
+      } else if (!item.valid) {
+        const maxAge = item.active ? 10 * 60_000 : 5 * 3_600_000;
+        const isTimeAged = !Number.isFinite(item.updatedAt) || (now - item.updatedAt) > maxAge;
+        const isResetDue = (Number.isFinite(item.fiveHour?.resetsAt) && item.fiveHour.resetsAt <= now)
+          || (Number.isFinite(item.weekly?.resetsAt) && item.weekly.resetsAt <= now);
+        if (isTimeAged || isResetDue) {
+          const b = node('span', '读数偏旧', 'badge');
+          b.title = isResetDue ? '配额重置窗口已到，等待拉取新一轮读数' : '配额读数已超过缓存有效期，等待刷新';
+          badges.append(b);
+        } else {
+          const b = node('span', '待重刷', 'badge warn');
+          b.title = '账号本身未失效，单次拉取配额失败待自动重试';
+          badges.append(b);
+        }
+      }
       if (!item.active && !item.switchable && state.source === 'cockpit') {
         const [text, tip] = unswitchableLabel(item.unswitchableReason);
         const b = node('span', text, 'badge');
@@ -5550,6 +5657,10 @@
 
   // Live sessions & model registry bindings
   $('policy-live-refresh').addEventListener('click', () => { void refreshLiveSessions(true); });
+  $('policy-live-sort-toggle').addEventListener('click', () => {
+    liveSessionsSort = liveSessionsSort === 'duration' ? 'priority' : 'duration';
+    renderLiveSessionsCard();
+  });
   $('policy-registry-discover').addEventListener('click', async () => {
     if (!host) return;
     const btn = $('policy-registry-discover');

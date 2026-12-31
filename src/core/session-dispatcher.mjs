@@ -12,7 +12,8 @@ const LIST_CACHE_TTL_MS = 60_000;
 const MAIN_MODEL_CACHE_TTL_MS = 60_000;
 const MAIN_MODEL_STALE_FALLBACK_TTL_MS = 5 * MINUTE_MS;
 const MAIN_MODEL_SHOW_TIMEOUT_MS = 8_000;
-const AGY_TRANSCRIPT_TAIL_BYTES = 16 * 1024;
+const AGY_TRANSCRIPT_TAIL_BYTES = 64 * 1024;
+const AGY_TRANSCRIPT_HEAD_BYTES = 8 * 1024;
 const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9_-]{8,128}$/;
 const DISPATCHED_IDS_LIMIT = 100;
 const AUX_REDISPATCH_BACKOFF_MS = 60 * MINUTE_MS;
@@ -183,6 +184,31 @@ export function resolveAgySessionDir(root, sessionHash) {
   return null;
 }
 
+function extractAgyModelFromChunk(text, { requirePlannerTag = true } = {}) {
+  const lines = String(text ?? '').split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    if (requirePlannerTag && !line.includes('PLANNER_RESPONSE')) continue;
+    try {
+      const obj = JSON.parse(line);
+      const model = String(obj?.model ?? obj?.data?.model ?? obj?.plannerResponse?.model ?? '').toLowerCase();
+      if (model) {
+        if (model.includes('helium')) return 'helium';
+        if (model.includes('neon')) return 'neon';
+      }
+    } catch {
+      const m = line.match(/"model"\s*:\s*"([^"]+)"/);
+      if (m) {
+        const lower = m[1].toLowerCase();
+        if (lower.includes('helium')) return 'helium';
+        if (lower.includes('neon')) return 'neon';
+      }
+    }
+  }
+  return null;
+}
+
 export function defaultResolveAgySubModel({ paneKey } = {}, sessionsRoot = defaultAgySessionsRoot()) {
   const sessionHash = extractSafeSessionHash(paneKey);
   if (!sessionHash) return null;
@@ -207,24 +233,27 @@ export function defaultResolveAgySubModel({ paneKey } = {}, sessionsRoot = defau
     }
     if (!bestPath) return null;
     const st = statSync(bestPath);
-    const readLen = Math.min(st.size, AGY_TRANSCRIPT_TAIL_BYTES);
-    if (readLen <= 0) return null;
+    if (st.size <= 0) return null;
     fd = openSync(bestPath, 'r');
-    const buf = Buffer.allocUnsafe(readLen);
-    const bytesRead = readSync(fd, buf, 0, readLen, st.size - readLen);
-    const tail = buf.subarray(0, bytesRead).toString('utf8');
-    const lines = tail.split(/\r?\n/);
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const line = lines[i].trim();
-      if (!line || !line.includes('PLANNER_RESPONSE')) continue;
-      try {
-        const obj = JSON.parse(line);
-        const model = String(obj?.model ?? obj?.data?.model ?? obj?.plannerResponse?.model ?? '').toLowerCase();
-        if (model) return model.includes('helium') ? 'helium' : 'neon';
-      } catch {
-        const m = line.match(/"model"\s*:\s*"([^"]+)"/);
-        if (m) return m[1].toLowerCase().includes('helium') ? 'helium' : 'neon';
-      }
+
+    // 1. Read up to 64KB tail (handles consecutive long tool outputs or large PLANNER_RESPONSE lines).
+    const tailLen = Math.min(st.size, AGY_TRANSCRIPT_TAIL_BYTES);
+    const tailBuf = Buffer.allocUnsafe(tailLen);
+    const tailRead = readSync(fd, tailBuf, 0, tailLen, st.size - tailLen);
+    const tail = tailBuf.subarray(0, tailRead).toString('utf8');
+    const fromTail = extractAgyModelFromChunk(tail, { requirePlannerTag: true })
+      || extractAgyModelFromChunk(tail, { requirePlannerTag: false });
+    if (fromTail) return fromTail;
+
+    // 2. Fallback to first 8KB when tail only held tool outputs without model metadata.
+    if (st.size > tailLen) {
+      const headLen = Math.min(st.size, AGY_TRANSCRIPT_HEAD_BYTES);
+      const headBuf = Buffer.allocUnsafe(headLen);
+      const headRead = readSync(fd, headBuf, 0, headLen, 0);
+      const head = headBuf.subarray(0, headRead).toString('utf8');
+      const fromHead = extractAgyModelFromChunk(head, { requirePlannerTag: true })
+        || extractAgyModelFromChunk(head, { requirePlannerTag: false });
+      if (fromHead) return fromHead;
     }
     return null;
   } catch {

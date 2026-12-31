@@ -452,6 +452,18 @@ export function createWorker(orca, {
   liveSessionsMonitor = createLiveSessionsMonitor({
     execOrca: policyExecOrca ?? run,
     getRegistry: () => modelRegistryStore.getRegistry(),
+    getBoundSessions: () => {
+      const cfg = policyEngine?.getConfig?.();
+      if (!cfg) return null;
+      return {
+        mainBotId: cfg.mainBotId,
+        mainBotName: cfg.mainBotName,
+        mainChatId: cfg.mainChatId,
+        auxBotId: cfg.auxBotId,
+        auxBotName: cfg.auxBotName,
+        auxChatId: cfg.auxChatId,
+      };
+    },
     now,
     onLog: (msg) => orca.log(msg),
   });
@@ -557,7 +569,8 @@ export function createWorker(orca, {
     orca.commands.register('rotate-codex-now', () => codex.manualSelect('recommended')),
     // This contribution wakes the worker; it does not start another polling path.
     orca.events.on('workspace.changed', () => {}),
-    orca.events.on('agent.status.changed', () => {
+    orca.events.on('agent.status.changed', (payload) => {
+      liveSessionsMonitor?.recordStatusChange?.(payload);
       if (policyActive || liveSessionsMonitor) scheduleLiveSessionsRefresh({ delayMs: 600, force: true });
     }),
     orca.panels.handle('accounts.read', () => antigravity.read()),

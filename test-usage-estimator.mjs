@@ -450,3 +450,21 @@ test('createWorker schedules 10-minute AGY usage refresh timer when policy engin
   worker.dispose();
   assert.ok(cancelled.includes(usageTimer.id), 'expected usage timer to be cancelled on dispose');
 });
+
+test('track C polish: numeric model_enum maps to other in byModel and cold worker scan does not abort at 8s', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-enum-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const convDir = join(dir, 'sessEnum', 'conversations');
+  mkdirSync(convDir, { recursive: true });
+  const db = new DatabaseSync(join(convDir, 'enum-1.db'));
+  db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);');
+  db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(1, buildStepMetadata(BASE_NOW - 2 * MINUTE));
+  db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(1, buildGenMetadata({ stepIdxs: [1], input: 400, output: 100, model: '1535', requestId: 'num-1' }));
+  db.close();
+
+  const res = await readLocalTokenUsage({ agySessionDirs: [dir], now: () => BASE_NOW });
+  assert.equal(res.antigravity.available, true);
+  assert.equal('1535' in res.antigravity.byModel, false);
+  assert.equal(res.antigravity.byModel.other.tokens, 500);
+  assert.equal(res.antigravity.todayOtherTokens, 500);
+});

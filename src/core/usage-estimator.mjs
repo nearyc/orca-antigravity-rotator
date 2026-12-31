@@ -399,16 +399,26 @@ function resolveScanString(strings, idx) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-function classifyScanModel(modelName, modelRegistry = null) {
+const NUMERIC_MODEL_ENUM_RE = /^\d+$/;
+
+function classifyScanModel(modelName, modelRegistry = null, memo = null) {
   const raw = String(modelName ?? '').trim();
-  if (!raw) return 'other';
+  if (!raw || NUMERIC_MODEL_ENUM_RE.test(raw)) return 'other';
+  if (memo && memo.has(raw)) return memo.get(raw);
   const entry = resolveUsageModelEntry(modelRegistry || DEFAULT_MODEL_REGISTRY, raw);
-  if (!entry) return 'other';
-  if (entry.matched && entry.id) return entry.id;
-  const lower = raw.toLowerCase();
-  if (lower.includes('neon')) return 'neon';
-  if (lower.includes('helium')) return 'helium';
-  return entry.id || 'other';
+  let bucket = 'other';
+  if (entry) {
+    if (entry.matched && entry.id) {
+      bucket = entry.id;
+    } else {
+      const lower = raw.toLowerCase();
+      if (lower.includes('neon')) bucket = 'neon';
+      else if (lower.includes('helium')) bucket = 'helium';
+      else bucket = entry.id || 'other';
+    }
+  }
+  if (memo) memo.set(raw, bucket);
+  return bucket;
 }
 
 function buildUsageModelMeta(bucket, modelRegistry = null, heliumMultiplier = DEFAULT_QUOTA_CALIBRATION.agyHeliumMultiplier) {
@@ -731,6 +741,7 @@ function scanAgyLiveDbs(DatabaseSync, agySessionDirs, {
   state = null,
   cacheMaxTsByConv = null,
   modelRegistry = null,
+  modelMemo = null,
 } = {}) {
   const empty = { anyRootExists: false, usedAny: false, partial: false, liveByConv: new Map(), aliasToConv: new Map() };
   if (!DatabaseSync || !Array.isArray(agySessionDirs) || agySessionDirs.length === 0) return empty;
@@ -848,7 +859,7 @@ function scanAgyLiveDbs(DatabaseSync, agySessionDirs, {
 
         const { inputTokens, outputTokens, thinkingTokens, cacheReadTokens, cacheWriteTokens } = parsed.usage;
         const tokens = inputTokens + outputTokens + thinkingTokens + cacheReadTokens + cacheWriteTokens;
-        const bucket = classifyScanModel(parsed.modelName, modelRegistry);
+        const bucket = classifyScanModel(parsed.modelName, modelRegistry, modelMemo);
         const recKey = parsed.requestId
           ? `req:${parsed.requestId}`
           : `ci:${convId}:${rowIdxNum}`;
@@ -948,7 +959,7 @@ function collectScanCacheFiles(cockpitDir, usageDir, start7dMs) {
  * [5]=msg_hash_hi/exact_turns, [6]=msg_hash_lo/est_turns,
  * [7]=input, [8]=output, [9]=thinking, [10]=cache_read, [11]=cache_write.
  */
-function parseScanCachePayloadByConv(obj, convMap, maxTsByConv, convId = '', { start7dMs = -Infinity, at = Infinity, modelRegistry = null } = {}) {
+function parseScanCachePayloadByConv(obj, convMap, maxTsByConv, convId = '', { start7dMs = -Infinity, at = Infinity, modelRegistry = null, modelMemo = null } = {}) {
   if (!obj || typeof obj !== 'object') return false;
   const strings = Array.isArray(obj.strings) ? obj.strings : [];
   const container = obj.entry && typeof obj.entry === 'object' ? obj.entry : obj;
@@ -980,7 +991,7 @@ function parseScanCachePayloadByConv(obj, convMap, maxTsByConv, convId = '', { s
       + cacheReadTokens
       + cacheWriteTokens;
     // Cross-replica stable key: no filePath and no volatile row index i.
-    const bucket = classifyScanModel(modelName, modelRegistry);
+    const bucket = classifyScanModel(modelName, modelRegistry, modelMemo);
     const key = useT
       ? `t:${row[5]}:${row[6]}`
       : (stableConvId
@@ -1118,6 +1129,8 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, agySessionDirs, startTodayM
 
   const scanCacheByConv = new Map();
   const cacheMaxTsByConv = new Map();
+  const modelMemo = new Map();
+  const labelMemo = new Map();
   let scanParsedAny = false;
   if (DatabaseSync && hasCockpitDir && usageDir) {
     const scanFiles = collectScanCacheFiles(cockpitDir, usageDir, start7dMs);
@@ -1138,7 +1151,7 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, agySessionDirs, startTodayM
         mergeCachedConvMaps(scanCacheByConv, cacheMaxTsByConv, cached);
         continue;
       }
-      const res = readScanCacheSqlite(DatabaseSync, file.path, { start7dMs, at: Infinity, modelRegistry });
+      const res = readScanCacheSqlite(DatabaseSync, file.path, { start7dMs, at: Infinity, modelRegistry, modelMemo });
       if (res.sawAny) scanParsedAny = true;
       if (res.failed) partial = true;
       const entry = {
@@ -1167,6 +1180,7 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, agySessionDirs, startTodayM
     state,
     cacheMaxTsByConv,
     modelRegistry,
+    modelMemo,
   });
   if (liveRes.partial) partial = true;
   if (state) state.dayKey = todayKey;
@@ -1213,7 +1227,7 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, agySessionDirs, startTodayM
   const accumulate = (entry) => {
     if (entry.tsMs < start7dMs || entry.tsMs > at) return;
     scanWeekTotal += entry.tokens;
-    const effBucket = entry.modelName ? classifyScanModel(entry.modelName, modelRegistry) : entry.bucket;
+    const effBucket = entry.bucket || (entry.modelName ? classifyScanModel(entry.modelName, modelRegistry, modelMemo) : 'other');
     if (effBucket === 'neon') weekNeonTokens += entry.tokens;
     else if (effBucket === 'helium') weekHeliumTokens += entry.tokens;
     weekBucketTokens.set(effBucket, (weekBucketTokens.get(effBucket) || 0) + entry.tokens);
@@ -1227,9 +1241,13 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, agySessionDirs, startTodayM
       else if (effBucket === 'helium') todayHeliumTokens += entry.tokens;
       else todayOtherTokens += entry.tokens;
       todayBucketTokens.set(effBucket, (todayBucketTokens.get(effBucket) || 0) + entry.tokens);
-      if (!bucketLabels.has(effBucket) && entry.modelName) {
-        const meta = resolveUsageModelEntry(modelRegistry || DEFAULT_MODEL_REGISTRY, entry.modelName);
-        if (meta?.label) bucketLabels.set(effBucket, meta.label);
+      if (!bucketLabels.has(effBucket) && effBucket !== 'other' && entry.modelName && !NUMERIC_MODEL_ENUM_RE.test(entry.modelName)) {
+        if (!labelMemo.has(entry.modelName)) {
+          const meta = resolveUsageModelEntry(modelRegistry || DEFAULT_MODEL_REGISTRY, entry.modelName);
+          labelMemo.set(entry.modelName, meta?.label || '');
+        }
+        const lbl = labelMemo.get(entry.modelName);
+        if (lbl) bucketLabels.set(effBucket, lbl);
       }
     }
   };
@@ -1368,7 +1386,7 @@ export function createLocalUsageReader({
   now = Date.now,
   cacheTtlMs = 60_000,
   useWorkerThread = true,
-  workerTimeoutMs = 8_000,
+  workerTimeoutMs = 25_000,
   scanFn = null,
 } = {}) {
   let cachedAt = null;
@@ -1490,10 +1508,11 @@ export function createLocalUsageReader({
         return;
       }
       const reqId = ++workerReqSeq;
+      const effectiveTimeoutMs = cachedResult ? workerTimeoutMs : Math.max(workerTimeoutMs, 25_000);
       const timer = setTimeout(() => {
         if (!pendingWorkerReqs.has(reqId)) return;
         resetPersistentWorker(new Error('USAGE_WORKER_TIMEOUT'));
-      }, workerTimeoutMs);
+      }, effectiveTimeoutMs);
       if (typeof timer.unref === 'function') timer.unref();
       pendingWorkerReqs.set(reqId, {
         timer,
