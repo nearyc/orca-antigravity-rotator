@@ -2,6 +2,7 @@ import { closeSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { runOrca } from '../clients/orca-cli.mjs';
+import { DEFAULT_MODEL_REGISTRY, resolveModelFromRegistry } from './model-registry.mjs';
 import { cleanRedactedText, mapOrcaCliError, sanitizeSafeUrl } from './redact.mjs';
 import { cleanText } from './switch-history.mjs';
 
@@ -114,23 +115,18 @@ export function formatAlertPushBody({ headline, factsLine }) {
   ].join('\n');
 }
 
-export function mapAgentToModelInfo(agent, agySubModel = null) {
-  const normalized = cleanText(agent).toLowerCase();
-  if (!normalized || normalized === 'unknown') return null;
-  if (normalized === 'codex') {
-    return { modelFamily: 'astra', pool: 'codex', label: 'Astra', equivalentSlots: 2 };
-  }
-  if (normalized === 'antigravity') {
-    const sub = cleanText(agySubModel).toLowerCase();
-    if (sub.includes('helium')) {
-      return { modelFamily: 'helium', pool: 'antigravity', label: 'Helium', equivalentSlots: 2 };
-    }
-    return { modelFamily: 'neon', pool: 'antigravity', label: 'Neon', equivalentSlots: 2 };
-  }
-  if (normalized === 'dsh') {
-    return { modelFamily: 'webNeon', pool: 'web', label: 'Web Neon', equivalentSlots: 2 };
-  }
-  return { modelFamily: 'external', pool: 'external', label: '外部 API', equivalentSlots: 0 };
+export function mapAgentToModelInfo(agent, agySubModel = null, registry = null) {
+  const resolved = resolveModelFromRegistry(registry || DEFAULT_MODEL_REGISTRY, {
+    agent,
+    subModel: agySubModel || '',
+  });
+  if (!resolved) return null;
+  return {
+    modelFamily: resolved.modelFamily,
+    pool: resolved.pool,
+    label: resolved.label,
+    equivalentSlots: resolved.equivalentSlots,
+  };
 }
 
 export function formatMainSessionWakeLine(mainSession) {
@@ -160,7 +156,7 @@ export function extractSafeSessionHash(paneKey) {
   return '';
 }
 
-function resolveAgySessionDir(root, sessionHash) {
+export function resolveAgySessionDir(root, sessionHash) {
   const direct = join(root, sessionHash);
   try {
     if (statSync(direct).isDirectory()) return direct;
@@ -383,6 +379,7 @@ export function createSessionDispatcher({
   listCacheTtlMs = LIST_CACHE_TTL_MS,
   mainModelCacheTtlMs = MAIN_MODEL_CACHE_TTL_MS,
   resolveAgySubModel = defaultResolveAgySubModel,
+  getModelRegistry = null,
   maxDailyAutoAuxWakes = DEFAULT_MAX_DAILY_AUTO_AUX_WAKES,
 } = {}) {
   let state = {
@@ -637,7 +634,7 @@ export function createSessionDispatcher({
               subModel = null;
             }
           }
-          const mapped = mapAgentToModelInfo(agent, subModel);
+          const mapped = mapAgentToModelInfo(agent, subModel, getModelRegistry?.() ?? null);
           if (mapped) {
             resolved = {
               ...(liveBotId ? { botId: liveBotId } : {}),
@@ -684,7 +681,7 @@ export function createSessionDispatcher({
                 subModel = null;
               }
             }
-            const mapped = mapAgentToModelInfo(agent, subModel);
+            const mapped = mapAgentToModelInfo(agent, subModel, getModelRegistry?.() ?? null);
             if (mapped) {
               resolved = {
                 ...(liveBotId ? { botId: liveBotId } : {}),

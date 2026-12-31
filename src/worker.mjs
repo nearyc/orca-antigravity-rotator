@@ -29,6 +29,14 @@ import {
   summarizePlatformPool,
 } from './core/concurrency-policy.mjs';
 import { createControlServer, DEFAULT_CONTROL_PORT } from './core/control-server.mjs';
+import { createLiveSessionsMonitor, LIVE_SESSIONS_CACHE_TTL_MS } from './core/live-sessions.mjs';
+import {
+  createModelRegistryStore,
+  DEFAULT_MODEL_REGISTRY,
+  MODEL_REGISTRY_STORAGE_KEY,
+  resolveModelFromRegistry,
+  sanitizeModelRegistryOverrides,
+} from './core/model-registry.mjs';
 import { sanitizeSafeUrl } from './core/redact.mjs';
 import {
   classifyIntelEvent,
@@ -145,7 +153,9 @@ export {
   createConcurrencyPolicy,
   createControlServer,
   createDeepSeekController,
+  createLiveSessionsMonitor,
   createLocalUsageReader,
+  createModelRegistryStore,
   createPoolMonitor,
   createQ1Monitor,
   createQ1Proxy,
@@ -155,6 +165,7 @@ export {
   DEFAULT_CONTROL_PORT,
   DEFAULT_DISPATCH_CONFIG,
   DEFAULT_IQ_CONFIG,
+  DEFAULT_MODEL_REGISTRY,
   DEFAULT_POLICY_CONFIG,
   DEFAULT_POLICY_SNAPSHOT_PATH,
   DEFAULT_Q1_CONFIG,
@@ -185,9 +196,11 @@ export {
   INTEL_SOURCES,
   isCodexApiKeyAccount,
   isRateLimitPausedTurn,
+  LIVE_SESSIONS_CACHE_TTL_MS,
   matchesBlockedModel,
   mergeCordisPatchEntries,
   mergeProfilePackageJson,
+  MODEL_REGISTRY_STORAGE_KEY,
   orcaCommandEnv,
   parseAccountResult,
   parseCodexOrcaSnapshot,
@@ -218,11 +231,13 @@ export {
   resolveCodexAccountHome,
   resolveCodexCliCommand,
   resolveCodexPlanSpec,
+  resolveModelFromRegistry,
   resolveOrcaBinary,
   restoreCustomProviderFallback,
   restoreDshSnapshot,
   restoreOpenAiRelayFallback,
   sanitizeIqConfig,
+  sanitizeModelRegistryOverrides,
   sanitizePolicyConfig,
   sanitizeQ1Config,
   sanitizeQuotaCalibration,
@@ -376,6 +391,9 @@ export function createWorker(orca, {
   let controlServer = null;
   let policyEngine = null;
   let usageReader = null;
+  let modelRegistryStore = null;
+  let liveSessionsMonitor = null;
+  let liveSessionsDebounceTimer = null;
   let intelTimer = null;
   let intelTimerMs = null;
   let usageTimer = null;
@@ -404,6 +422,40 @@ export function createWorker(orca, {
     });
   }
 
+  function scheduleLiveSessionsRefresh({ delayMs = 600, force = true } = {}) {
+    if (workerDisposed || !liveSessionsMonitor) return;
+    if (liveSessionsDebounceTimer !== null) {
+      cancelOnce(liveSessionsDebounceTimer);
+      liveSessionsDebounceTimer = null;
+    }
+    liveSessionsDebounceTimer = scheduleOnce(() => {
+      liveSessionsDebounceTimer = null;
+      if (workerDisposed || !liveSessionsMonitor) return;
+      void liveSessionsMonitor.read({ force }).then((snap) => {
+        if (!workerDisposed && snap) {
+          orca.panels.post('liveSessions.changed', snap);
+        }
+      }).catch(() => {});
+    }, delayMs);
+  }
+
+  modelRegistryStore = createModelRegistryStore({
+    storage: orca.storage,
+    execOrca: policyExecOrca ?? run,
+    now,
+    onChanged: () => {
+      if (workerDisposed) return;
+      if (policyEngine) orca.panels.post('policy.changed', policyEngine.snapshot());
+      scheduleLiveSessionsRefresh({ delayMs: 80, force: true });
+    },
+  });
+  liveSessionsMonitor = createLiveSessionsMonitor({
+    execOrca: policyExecOrca ?? run,
+    getRegistry: () => modelRegistryStore.getRegistry(),
+    now,
+    onLog: (msg) => orca.log(msg),
+  });
+
   if (policyActive) {
     const resetIntel = createResetIntel({
       storage: orca.storage,
@@ -419,6 +471,7 @@ export function createWorker(orca, {
       execOrca: policyExecOrca ?? run,
       now,
       getConfig: () => policyEngine?.getConfig?.() ?? DEFAULT_POLICY_CONFIG,
+      getModelRegistry: () => modelRegistryStore.getRegistry(),
       onLog: (msg) => {
         policyEngine?.appendLog?.('dispatch', msg);
         orca.log(msg);
@@ -437,6 +490,8 @@ export function createWorker(orca, {
       intel: resetIntel,
       dispatcher: sessionDispatcher,
       usageReader,
+      modelRegistryStore,
+      liveSessionsMonitor,
       snapshotPath: resolvedSnapshotPath,
       getControlPort: () => controlServer?.getPort?.() ?? null,
       now,
@@ -502,6 +557,9 @@ export function createWorker(orca, {
     orca.commands.register('rotate-codex-now', () => codex.manualSelect('recommended')),
     // This contribution wakes the worker; it does not start another polling path.
     orca.events.on('workspace.changed', () => {}),
+    orca.events.on('agent.status.changed', () => {
+      if (policyActive || liveSessionsMonitor) scheduleLiveSessionsRefresh({ delayMs: 600, force: true });
+    }),
     orca.panels.handle('accounts.read', () => antigravity.read()),
     orca.panels.handle('accounts.refresh', () => {
       triggerBackgroundUsageRefresh();
@@ -604,6 +662,7 @@ export function createWorker(orca, {
             ...(input.helium !== undefined ? { helium: input.helium } : {}),
             ...(input.neon !== undefined ? { neon: input.neon } : {}),
             ...(input.webNeon !== undefined ? { webNeon: input.webNeon } : {}),
+            ...(input.slots && typeof input.slots === 'object' && !Array.isArray(input.slots) ? { slots: input.slots } : {}),
             ...(input.reason !== undefined ? { reason: input.reason } : {}),
             ...(input.updatedBy !== undefined ? { updatedBy: input.updatedBy } : {}),
             ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
@@ -636,6 +695,29 @@ export function createWorker(orca, {
       policyEngine ? policyEngine.clearLogs() : { success: false, snapshot: disabledPolicySnapshot() }
     )),
     orca.panels.handle('policy.openExternalUrl', (input) => openExternalBrowserUrl(input?.url)),
+    orca.panels.handle('policy.getLiveSessions', (input) => (
+      liveSessionsMonitor
+        ? liveSessionsMonitor.read({ force: Boolean(input?.refresh), includeDone: Boolean(input?.includeDone) })
+        : { updatedAt: null, totalWorking: 0, totalWaiting: 0, byModel: [], sessions: [], stale: true }
+    )),
+    orca.panels.handle('policy.focusSession', (input) => (
+      liveSessionsMonitor
+        ? liveSessionsMonitor.focusSession(input, orca.host)
+        : { ok: false, reason: '实时会话模块未启用' }
+    )),
+    orca.panels.handle('policy.getModelRegistry', async () => {
+      await modelRegistryStore.ready;
+      return {
+        ok: true,
+        registry: modelRegistryStore.getSummary(),
+        overrides: modelRegistryStore.getOverrides(),
+      };
+    }),
+    orca.panels.handle('policy.saveModelRegistry', (input) => modelRegistryStore.saveOverrides(input)),
+    orca.panels.handle('policy.discoverAgentModels', (input) => modelRegistryStore.discoverAgentModels({
+      agents: Array.isArray(input?.agents) ? input.agents : undefined,
+      force: Boolean(input?.force),
+    })),
   ];
 
   const agyInit = antigravity.refresh(false, false);
@@ -684,7 +766,13 @@ export function createWorker(orca, {
   return {
     dispose() {
       workerDisposed = true;
+      if (liveSessionsDebounceTimer !== null) {
+        cancelOnce(liveSessionsDebounceTimer);
+        liveSessionsDebounceTimer = null;
+      }
       policyEngine?.dispose?.();
+      modelRegistryStore?.dispose?.();
+      liveSessionsMonitor?.dispose?.();
       antigravity.dispose();
       codex.dispose();
       deepseek.dispose();

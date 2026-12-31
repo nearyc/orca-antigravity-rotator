@@ -333,6 +333,33 @@
   .monitor-kpi-pill.good { background: color-mix(in srgb, var(--healthy) 14%, transparent); color: var(--healthy); }
   .monitor-kpi-pill.warn { background: color-mix(in srgb, var(--warning) 16%, transparent); color: var(--warning); }
   .monitor-kpi-label { font-size: 10.5px; color: var(--quiet); white-space: nowrap; }
+
+  /* Track C: collapsible top cards, live sessions, and model registry */
+  details.card.rec-card > summary,
+  details.card.monitor-card > summary,
+  details.card.live-sessions-card > summary { list-style: none; }
+  details.card.rec-card > summary::-webkit-details-marker,
+  details.card.monitor-card > summary::-webkit-details-marker,
+  details.card.live-sessions-card > summary::-webkit-details-marker { display: none; }
+  .top-card-summary-meta { font-size: 11px; color: var(--quiet); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; font-variant-numeric: tabular-nums; }
+  .live-sessions-chips { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+  .live-sessions-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; max-height: 240px; overflow-y: auto; }
+  .live-session-row { display: flex; align-items: center; gap: 7px; padding: 6px 8px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg); cursor: pointer; text-align: left; width: 100%; min-width: 0; color: var(--fg); font: inherit; }
+  .live-session-row:hover { border-color: color-mix(in srgb, var(--accent, #2563eb) 45%, var(--border)); background: color-mix(in srgb, var(--accent, #2563eb) 5%, var(--bg)); }
+  .live-session-row:focus-visible { outline: 2px solid var(--accent, #2563eb); outline-offset: 1px; }
+  .live-state-dot { width: 7px; height: 7px; border-radius: 999px; flex-shrink: 0; background: var(--quiet); }
+  .live-state-dot.working { background: var(--healthy); }
+  .live-state-dot.blocked { background: var(--danger); }
+  .live-state-dot.waiting { background: var(--warning); }
+  .live-session-main { flex: 1; min-width: 0; display: grid; gap: 1px; }
+  .live-session-title { font-size: 11.5px; font-weight: 600; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .live-session-sub { font-size: 10.5px; color: var(--quiet); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .live-session-jump { font-size: 10px; color: var(--quiet); flex-shrink: 0; white-space: nowrap; }
+  .registry-section-list { display: grid; gap: 7px; }
+  .registry-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; padding: 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); align-items: end; }
+  .registry-row-wide { grid-column: span 2; }
+  .registry-discover-list { display: flex; flex-wrap: wrap; gap: 5px; }
+  @media (max-width: 520px) { .registry-row { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .monitor-kpi-val { font-size: 17px; font-weight: 700; line-height: 1.25; font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, monospace); font-variant-numeric: tabular-nums; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .monitor-kpi-unit { font-size: 11px; font-weight: 550; color: var(--quiet); margin-left: 3px; font-family: var(--orca-font-sans, "Geist", system-ui, sans-serif); }
   .monitor-kpi-sub { font-size: 10.5px; color: var(--quiet); line-height: 1.35; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
@@ -1071,168 +1098,158 @@
 
     <div id="policy-local-jumps" class="message jump-good" role="status" hidden></div>
 
-    <section id="policy-rec-card" class="card rec-card" aria-label="外派并发推荐（不含主会话）">
-      <div class="rec-head">
-        <div class="rec-head-left">
-          <span class="rec-title">外派并发推荐（不含主会话）</span>
-          <span id="policy-main-model-badge" class="badge info" hidden></span>
+    <details id="policy-live-sessions-details" class="card live-sessions-card" data-collapse-key="policy-live-sessions" open>
+      <summary>
+        <span class="summary-left"><span class="chev">▸</span><span>实时在跑会话</span><span id="policy-live-working-badge" class="badge number">0</span></span>
+        <span class="monitor-summary-right">
+          <span id="policy-live-summary" class="top-card-summary-meta">加载中…</span>
+        </span>
+      </summary>
+      <div class="details-body">
+        <div class="policy-card-head">
+          <div id="policy-live-chips" class="live-sessions-chips" role="group" aria-label="按模型筛选在跑会话"></div>
+          <div class="policy-head-actions">
+            <span id="policy-live-updated" class="quiet number">—</span>
+            <button id="policy-live-refresh" class="compact" type="button" disabled>刷新会话</button>
+          </div>
+        </div>
+        <p id="policy-live-hint" class="quiet" style="font-size:10.5px;">点击任意行尝试跳转到对应终端或工作区（多子对话暂不能精确定位时将打开所属工作区）。</p>
+        <p id="policy-live-empty" class="quiet">当前无活跃在跑会话。</p>
+        <ul id="policy-live-list" class="live-sessions-list" hidden></ul>
+      </div>
+    </details>
+
+    <details id="policy-rec-details" class="card rec-card" data-collapse-key="policy-rec" open aria-label="外派并发推荐（不含主会话）">
+      <summary>
+        <span class="summary-left"><span class="chev">▸</span><span class="rec-title">外派并发推荐（不含主会话）</span><span id="policy-main-model-badge" class="badge info" hidden></span></span>
+        <span class="monitor-summary-right">
+          <span id="policy-rec-collapsed-summary" class="top-card-summary-meta">—</span>
           <span id="policy-rec-source-badge" class="badge">未设定</span>
-          <span id="policy-rec-updated" class="sync-pill" hidden></span>
+        </span>
+      </summary>
+      <div class="details-body">
+        <div class="rec-head">
+          <div class="rec-head-left">
+            <span id="policy-rec-updated" class="sync-pill" hidden></span>
+          </div>
+          <button id="policy-rec-edit-btn" class="compact" type="button" disabled>手动覆盖</button>
         </div>
-        <button id="policy-rec-edit-btn" class="compact" type="button" disabled>手动覆盖</button>
-      </div>
 
-      <div class="rec-grid">
-        <div id="policy-rec-item-astra" class="rec-item">
-          <div class="rec-item-top">
-            <span class="rec-item-label">Astra 外派</span>
-            <span id="policy-rec-active-astra" class="rec-main-tag" hidden>主会话在用</span>
-          </div>
-          <span id="policy-rec-val-astra" class="rec-item-val">—</span>
-        </div>
-        <div id="policy-rec-item-helium" class="rec-item">
-          <div class="rec-item-top">
-            <span class="rec-item-label">Helium 外派</span>
-            <span id="policy-rec-active-helium" class="rec-main-tag" hidden>主会话在用</span>
-          </div>
-          <span id="policy-rec-val-helium" class="rec-item-val">—</span>
-        </div>
-        <div id="policy-rec-item-neon" class="rec-item">
-          <div class="rec-item-top">
-            <span class="rec-item-label">Neon 外派</span>
-            <span id="policy-rec-active-neon" class="rec-main-tag" hidden>主会话在用</span>
-          </div>
-          <span id="policy-rec-val-neon" class="rec-item-val">—</span>
-        </div>
-        <div id="policy-rec-item-webneon" class="rec-item">
-          <div class="rec-item-top">
-            <span class="rec-item-label">Web Neon 外派</span>
-            <span id="policy-rec-active-webneon" class="rec-main-tag" hidden>主会话在用</span>
-          </div>
-          <span id="policy-rec-val-webneon" class="rec-item-val">—</span>
-        </div>
-      </div>
+        <div id="policy-rec-grid" class="rec-grid"></div>
 
-      <p id="policy-rec-note" class="quiet rec-note">仅计外派 Bot / worker，不含主会话（主会话另按 ~2 槽消耗计）· 仅软推荐</p>
-      <p id="policy-rec-reason" class="rec-reason" hidden></p>
+        <p id="policy-rec-note" class="quiet rec-note">仅计外派 Bot / worker，不含主会话（主会话另按 ~2 槽消耗计）· 仅软推荐</p>
+        <p id="policy-rec-reason" class="rec-reason" hidden></p>
 
-      <div id="policy-rec-editor" class="rec-editor" hidden>
-        <div class="rec-input-grid">
-          <label class="policy-field" for="policy-rec-in-astra">
-            <span>Astra 外派</span>
-            <input id="policy-rec-in-astra" type="number" min="0" max="20" step="1" placeholder="不设">
+        <div id="policy-rec-editor" class="rec-editor" hidden>
+          <div id="policy-rec-input-grid" class="rec-input-grid"></div>
+          <p class="quiet rec-note">填写的是外派并发（不含主会话），所见即所得。</p>
+          <label class="policy-field" for="policy-rec-in-reason">
+            <span>覆盖原因（可选）</span>
+            <input id="policy-rec-in-reason" type="text" maxlength="200" placeholder="可选：覆盖原因">
           </label>
-          <label class="policy-field" for="policy-rec-in-helium">
-            <span>Helium 外派</span>
-            <input id="policy-rec-in-helium" type="number" min="0" max="20" step="1" placeholder="不设">
-          </label>
-          <label class="policy-field" for="policy-rec-in-neon">
-            <span>Neon 外派</span>
-            <input id="policy-rec-in-neon" type="number" min="0" max="20" step="1" placeholder="不设">
-          </label>
-          <label class="policy-field" for="policy-rec-in-webneon">
-            <span>Web Neon 外派</span>
-            <input id="policy-rec-in-webneon" type="number" min="0" max="20" step="1" placeholder="不设">
-          </label>
+          <div class="rec-actions">
+            <button id="policy-rec-cancel" class="compact" type="button">取消</button>
+            <button id="policy-rec-next" class="primary compact" type="button">下一步：确认覆盖</button>
+          </div>
         </div>
-        <p class="quiet rec-note">填写的是外派并发（不含主会话），所见即所得。</p>
-        <label class="policy-field" for="policy-rec-in-reason">
-          <span>覆盖原因（可选）</span>
-          <input id="policy-rec-in-reason" type="text" maxlength="200" placeholder="可选：覆盖原因，如「元旦冲刺多开 Helium」">
-        </label>
-        <div class="rec-actions">
-          <button id="policy-rec-cancel" class="compact" type="button">取消</button>
-          <button id="policy-rec-next" class="primary compact" type="button">下一步：确认覆盖</button>
+
+        <div id="policy-rec-confirm-box" class="message warn rec-confirm" role="alert" hidden>
+          <p class="alert-title">请确认手动覆盖外派并发（不含主会话）</p>
+          <p id="policy-rec-diff" class="rec-diff-line">—</p>
+          <p id="policy-rec-confirm-reason" class="quiet" hidden></p>
+          <p id="policy-rec-confirm-target" class="quiet">—</p>
+          <p id="policy-rec-confirm-error" class="message error" role="alert" hidden></p>
+          <div class="rec-actions">
+            <button id="policy-rec-back" class="compact" type="button">返回修改</button>
+            <button id="policy-rec-submit" class="primary compact" type="button">保存并交辅会话整理</button>
+          </div>
         </div>
       </div>
-
-      <div id="policy-rec-confirm-box" class="message warn rec-confirm" role="alert" hidden>
-        <p class="alert-title">请确认手动覆盖外派并发（不含主会话）</p>
-        <p id="policy-rec-diff" class="rec-diff-line">—</p>
-        <p id="policy-rec-confirm-reason" class="quiet" hidden></p>
-        <p id="policy-rec-confirm-target" class="quiet">—</p>
-        <p id="policy-rec-confirm-error" class="message error" role="alert" hidden></p>
-        <div class="rec-actions">
-          <button id="policy-rec-back" class="compact" type="button">返回修改</button>
-          <button id="policy-rec-submit" class="primary compact" type="button">保存并交辅会话整理</button>
-        </div>
-      </div>
-    </section>
+    </details>
 
     <div class="monitor-pools" aria-label="双池客观现状">
-      <section id="policy-pool-codex" class="card monitor-card codex" aria-label="Codex 号池现状">
-        <div class="monitor-card-head">
-          <div class="monitor-card-title-group">
-            <span class="monitor-card-title">Codex</span>
-            <span id="policy-codex-model" class="monitor-card-model">GPT-6.3 Astra</span>
+      <details id="policy-pool-codex-details" class="card monitor-card codex" data-collapse-key="policy-pool-codex" open aria-label="Codex 号池现状">
+        <summary>
+          <span class="summary-left"><span class="chev">▸</span><span id="policy-codex-title" class="monitor-card-title">Codex</span><span id="policy-codex-model" class="monitor-card-model">—</span></span>
+          <span class="monitor-summary-right">
+            <span id="policy-codex-collapsed-summary" class="top-card-summary-meta">—</span>
+            <span id="policy-codex-summary-q1" class="badge" hidden></span>
+          </span>
+        </summary>
+        <div class="details-body">
+          <div class="monitor-card-head">
+            <span id="policy-codex-meta" class="monitor-pool-meta number">—</span>
+            <div id="policy-codex-badges" class="badges"></div>
           </div>
-          <div id="policy-codex-badges" class="badges"></div>
-        </div>
-        <span id="policy-codex-meta" class="monitor-pool-meta number">—</span>
-        <div class="quota-sum-bars">
-          <div id="policy-codex-5h-wrap" class="quota-sum-bar">
-            <div class="quota-sum-bar-head"><span class="quiet">5h 均余</span><strong id="policy-codex-5h" class="number">—</strong></div>
-            <div class="track"><div id="policy-codex-5h-fill" class="fill old" style="width:0%"></div></div>
-          </div>
-          <div id="policy-codex-weekly-wrap" class="quota-sum-bar">
-            <div class="quota-sum-bar-head"><span class="quiet">周均余</span><strong id="policy-codex-weekly" class="number">—</strong></div>
-            <div class="track"><div id="policy-codex-weekly-fill" class="fill old" style="width:0%"></div></div>
-          </div>
-        </div>
-        <div class="monitor-kpi-grid">
-          <div class="monitor-kpi">
-            <div class="monitor-kpi-head">
-              <span class="monitor-kpi-label">今日已用（总 Token）</span>
-              <span id="policy-codex-cache-hit" class="monitor-kpi-pill" hidden></span>
+          <div class="quota-sum-bars">
+            <div id="policy-codex-5h-wrap" class="quota-sum-bar">
+              <div class="quota-sum-bar-head"><span class="quiet">5h 均余</span><strong id="policy-codex-5h" class="number">—</strong></div>
+              <div class="track"><div id="policy-codex-5h-fill" class="fill old" style="width:0%"></div></div>
             </div>
-            <span id="policy-codex-used-main" class="monitor-kpi-val">—</span>
-            <span id="policy-codex-used-sub" class="monitor-kpi-sub">—</span>
+            <div id="policy-codex-weekly-wrap" class="quota-sum-bar">
+              <div class="quota-sum-bar-head"><span class="quiet">周均余</span><strong id="policy-codex-weekly" class="number">—</strong></div>
+              <div class="track"><div id="policy-codex-weekly-fill" class="fill old" style="width:0%"></div></div>
+            </div>
           </div>
-          <div class="monitor-kpi">
-            <span class="monitor-kpi-label">预计周剩余</span>
-            <span id="policy-codex-rem-main" class="monitor-kpi-val">—</span>
-            <span id="policy-codex-rem-sub" class="monitor-kpi-sub">—</span>
+          <div class="monitor-kpi-grid">
+            <div class="monitor-kpi">
+              <div class="monitor-kpi-head">
+                <span class="monitor-kpi-label">今日已用（总 Token）</span>
+                <span id="policy-codex-cache-hit" class="monitor-kpi-pill" hidden></span>
+              </div>
+              <span id="policy-codex-used-main" class="monitor-kpi-val">—</span>
+              <span id="policy-codex-used-sub" class="monitor-kpi-sub">—</span>
+            </div>
+            <div class="monitor-kpi">
+              <span class="monitor-kpi-label">预计周剩余</span>
+              <span id="policy-codex-rem-main" class="monitor-kpi-val">—</span>
+              <span id="policy-codex-rem-sub" class="monitor-kpi-sub">—</span>
+            </div>
           </div>
+          <div id="policy-codex-intel" class="monitor-intel-strip" hidden></div>
         </div>
-        <div id="policy-codex-intel" class="monitor-intel-strip" hidden></div>
-      </section>
+      </details>
 
-      <section id="policy-pool-agy" class="card monitor-card agy" aria-label="Antigravity 号池现状">
-        <div class="monitor-card-head">
-          <div class="monitor-card-title-group">
-            <span class="monitor-card-title">Antigravity</span>
-            <span id="policy-agy-model" class="monitor-card-model">Gemini 4 Neon / Helium</span>
+      <details id="policy-pool-agy-details" class="card monitor-card agy" data-collapse-key="policy-pool-agy" open aria-label="Antigravity 号池现状">
+        <summary>
+          <span class="summary-left"><span class="chev">▸</span><span id="policy-agy-title" class="monitor-card-title">Antigravity</span><span id="policy-agy-model" class="monitor-card-model">—</span></span>
+          <span class="monitor-summary-right">
+            <span id="policy-agy-collapsed-summary" class="top-card-summary-meta">—</span>
+          </span>
+        </summary>
+        <div class="details-body">
+          <div class="monitor-card-head">
+            <span id="policy-agy-meta" class="monitor-pool-meta number">—</span>
+            <div id="policy-agy-badges" class="badges"></div>
           </div>
-          <div id="policy-agy-badges" class="badges"></div>
-        </div>
-        <span id="policy-agy-meta" class="monitor-pool-meta number">—</span>
-        <div class="quota-sum-bars">
-          <div id="policy-agy-5h-wrap" class="quota-sum-bar">
-            <div class="quota-sum-bar-head"><span class="quiet">5h 均余</span><strong id="policy-agy-5h" class="number">—</strong></div>
-            <div class="track"><div id="policy-agy-5h-fill" class="fill old" style="width:0%"></div></div>
-          </div>
-          <div id="policy-agy-weekly-wrap" class="quota-sum-bar">
-            <div class="quota-sum-bar-head"><span class="quiet">周均余</span><strong id="policy-agy-weekly" class="number">—</strong></div>
-            <div class="track"><div id="policy-agy-weekly-fill" class="fill old" style="width:0%"></div></div>
-          </div>
-        </div>
-        <div class="monitor-kpi-grid">
-          <div class="monitor-kpi">
-            <div class="monitor-kpi-head">
-              <span class="monitor-kpi-label">今日已用（总 Token）</span>
-              <span id="policy-agy-cache-hit" class="monitor-kpi-pill" hidden></span>
+          <div class="quota-sum-bars">
+            <div id="policy-agy-5h-wrap" class="quota-sum-bar">
+              <div class="quota-sum-bar-head"><span class="quiet">5h 均余</span><strong id="policy-agy-5h" class="number">—</strong></div>
+              <div class="track"><div id="policy-agy-5h-fill" class="fill old" style="width:0%"></div></div>
             </div>
-            <span id="policy-agy-used-main" class="monitor-kpi-val">—</span>
-            <span id="policy-agy-used-sub" class="monitor-kpi-sub">—</span>
+            <div id="policy-agy-weekly-wrap" class="quota-sum-bar">
+              <div class="quota-sum-bar-head"><span class="quiet">周均余</span><strong id="policy-agy-weekly" class="number">—</strong></div>
+              <div class="track"><div id="policy-agy-weekly-fill" class="fill old" style="width:0%"></div></div>
+            </div>
           </div>
-          <div class="monitor-kpi">
-            <span class="monitor-kpi-label">预计周剩余</span>
-            <span id="policy-agy-rem-main" class="monitor-kpi-val">—</span>
-            <span id="policy-agy-rem-sub" class="monitor-kpi-sub">—</span>
+          <div class="monitor-kpi-grid">
+            <div class="monitor-kpi">
+              <div class="monitor-kpi-head">
+                <span class="monitor-kpi-label">今日已用（总 Token）</span>
+                <span id="policy-agy-cache-hit" class="monitor-kpi-pill" hidden></span>
+              </div>
+              <span id="policy-agy-used-main" class="monitor-kpi-val">—</span>
+              <span id="policy-agy-used-sub" class="monitor-kpi-sub">—</span>
+            </div>
+            <div class="monitor-kpi">
+              <span class="monitor-kpi-label">预计周剩余</span>
+              <span id="policy-agy-rem-main" class="monitor-kpi-val">—</span>
+              <span id="policy-agy-rem-sub" class="monitor-kpi-sub">—</span>
+            </div>
           </div>
+          <div id="policy-agy-intel" class="monitor-intel-strip" hidden></div>
         </div>
-        <div id="policy-agy-intel" class="monitor-intel-strip" hidden></div>
-      </section>
+      </details>
     </div>
 
     <details id="policy-intel-details" class="card" data-collapse-key="policy-intel">
@@ -1279,12 +1296,12 @@
     <details id="policy-quota-cfg-details" class="card" data-collapse-key="policy-quota-cfg">
       <summary>
         <span class="summary-left"><span class="chev">▸</span><span>每周额度基线（手动校准）</span></span>
-        <span id="policy-quota-summary" class="summary-meta number">Plus 1.4亿 · AGY 2.6亿 Neon (2×)</span>
+        <span id="policy-quota-summary" class="summary-meta number">Plus 1.4亿 · Pro 2.6亿 (2×)</span>
       </summary>
       <div class="details-body">
         <div class="monitor-cal-groups">
           <div class="monitor-cal-group">
-            <div class="monitor-cal-group-head"><span>Codex</span><span class="quiet">GPT-6.3 Astra</span></div>
+            <div class="monitor-cal-group-head"><span id="policy-cal-codex-title">Codex</span><span id="policy-cal-codex-subtitle" class="quiet">—</span></div>
             <div class="monitor-cal-grid">
               <label class="policy-field" for="policy-cal-codex-weekly">
                 <span>Plus 周额度 (亿)</span>
@@ -1297,14 +1314,14 @@
             </div>
           </div>
           <div class="monitor-cal-group">
-            <div class="monitor-cal-group-head"><span>Antigravity</span><span class="quiet">Gemini 4 Neon / Helium</span></div>
+            <div class="monitor-cal-group-head"><span id="policy-cal-agy-title">Antigravity</span><span id="policy-cal-agy-subtitle" class="quiet">—</span></div>
             <div class="monitor-cal-grid three">
               <label class="policy-field" for="policy-cal-agy-weekly">
-                <span>Pro 周额度 (亿 Neon)</span>
+                <span>Pro 周额度 (亿基线)</span>
                 <input id="policy-cal-agy-weekly" type="number" min="0.1" max="50" step="0.1" value="2.6" disabled>
               </label>
               <label class="policy-field" for="policy-cal-agy-mult">
-                <span>Helium 倍率 (×)</span>
+                <span>副模倍率 (×)</span>
                 <input id="policy-cal-agy-mult" type="number" min="0.5" max="10" step="0.1" value="2" disabled>
               </label>
               <label class="policy-field" for="policy-cal-agy-5h">
@@ -1321,6 +1338,31 @@
           <button id="policy-cal-reset" class="compact" type="button" disabled>恢复默认</button>
           <button id="policy-cal-save" class="primary compact" type="button" disabled>保存基线</button>
         </div>
+      </div>
+    </details>
+
+    <details id="policy-model-registry-details" class="card" data-collapse-key="policy-model-registry">
+      <summary>
+        <span class="summary-left"><span class="chev">▸</span><span>模型与号池注册表（换代迁移）</span></span>
+        <span id="policy-registry-summary" class="summary-meta number">默认注册表</span>
+      </summary>
+      <div class="details-body">
+        <p class="quiet" style="font-size:10.5px;">改模型名、倍率或新增 Agent 模型只需在此保存，面板标题、并发推荐、用量权重与实时会话分组会同步更新。</p>
+        <div class="policy-card-head">
+          <button id="policy-registry-discover" class="compact" type="button" disabled>探测 Orca 模型</button>
+          <div class="policy-head-actions">
+            <button id="policy-registry-add" class="compact" type="button" disabled>+ 新增模型</button>
+            <button id="policy-registry-reset" class="ghost compact" type="button" disabled>恢复默认</button>
+            <button id="policy-registry-save" class="primary compact" type="button" disabled>保存注册表</button>
+          </div>
+        </div>
+        <div id="policy-registry-discover-box" class="rec-editor" hidden>
+          <span id="policy-registry-discover-status" class="quiet" style="font-size:10.5px;">—</span>
+          <div id="policy-registry-discover-list" class="registry-discover-list"></div>
+        </div>
+        <div id="policy-registry-platforms" class="monitor-cal-grid"></div>
+        <div id="policy-registry-models" class="registry-section-list"></div>
+        <p id="policy-registry-error" class="message error" role="alert" hidden></p>
       </div>
     </details>
 
@@ -1707,6 +1749,13 @@
   let policyRecDraft = null;
   let policyRecExpectedVersion = null;
   let policyRecError = '';
+  let liveSessionsState = null;
+  let liveSessionsFilter = 'all';
+  let liveSessionsBusy = false;
+  let policyRegistryDraft = null;
+  let policyRegistryDirty = false;
+  let policyRegistryError = '';
+  let policyRegistryDiscover = null;
   let agyBusy = false;
   let agyPending = null;
   let agyNoticeId = 0;
@@ -2463,9 +2512,9 @@
     const cap = pool.capacity || {};
     const usage = pool.usage || {};
     const q1 = pool.q1 || {};
-    if (cap.model) {
-      $('policy-codex-model').textContent = cap.model === 'gpt-6.3-astra' ? 'GPT-6.3 Astra' : String(cap.model);
-    }
+    const codexPlat = getPolicyPlatformMeta('codex');
+    $('policy-codex-title').textContent = codexPlat.displayName || 'Codex';
+    $('policy-codex-model').textContent = codexPlat.subtitle || (cap.model ? String(cap.model) : '—');
     const badges = [];
     const planText = formatPlanBreakdown(cap.planBreakdown, false, cap.accountCount ?? pool.usableCount);
     const planParts = [planText];
@@ -2490,6 +2539,14 @@
     if (Number.isFinite(q1.lastCheckedAt)) q1Tip.push(`测于 ${ageText(q1.lastCheckedAt, now)}`);
     if (q1Tip.length) q1Badge.title = q1Tip.join(' · ');
     badges.push(q1Badge);
+    const sumQ1 = $('policy-codex-summary-q1');
+    sumQ1.hidden = false;
+    sumQ1.textContent = q1Text;
+    sumQ1.className = `badge${q1Tone ? ` ${q1Tone}` : ''}`;
+    sumQ1.title = q1Badge.title || '';
+    const sum5h = Number.isFinite(pool.avgFiveHour) ? `${Math.round(pool.avgFiveHour)}%` : '—';
+    const sumWk = Number.isFinite(pool.avgWeekly) ? `${Math.round(pool.avgWeekly)}%` : '—';
+    $('policy-codex-collapsed-summary').textContent = `5h ${sum5h} · 周 ${sumWk} · 可用 ${pool.usableCount ?? 0}/${pool.eligibleCount ?? 0}`;
     if (pool.stale === true) {
       const staleBadge = node('span', '数据陈旧', 'badge warn');
       staleBadge.title = '当前平台快照数据已偏旧，请刷新核对';
@@ -2590,14 +2647,24 @@
 
     const cap = pool.capacity || {};
     const usage = pool.usage || {};
+    const agyPlat = getPolicyPlatformMeta('antigravity');
+    const agyBaseLabel = agyPlat.unitLabel || '基线';
+    const agyModels = getPolicyRecModels(policyState).filter((m) => m.pool === 'antigravity');
+    const agyAltModel = agyModels.find((m) => m.id === 'helium') || agyModels.find((m) => m.costWeight < 1) || null;
+    const agyAltLabel = agyAltModel?.label || '副模';
+    $('policy-agy-title').textContent = agyPlat.displayName || 'Antigravity';
+    $('policy-agy-model').textContent = agyPlat.subtitle || '—';
     const multText = formatMultiplierText(cap.heliumMultiplier, 2.0);
+    const agySum5h = Number.isFinite(pool.avgFiveHour) ? `${Math.round(pool.avgFiveHour)}%` : '—';
+    const agySumWk = Number.isFinite(pool.avgWeekly) ? `${Math.round(pool.avgWeekly)}%` : '—';
+    $('policy-agy-collapsed-summary').textContent = `5h ${agySum5h} · 周 ${agySumWk} · 可用 ${pool.usableCount ?? 0}/${pool.eligibleCount ?? 0}`;
     const badges = [];
     const planText = formatPlanBreakdown(cap.planBreakdown, true, cap.accountCount ?? pool.usableCount);
     const planParts = [planText];
     if ((pool.quarantinedCount ?? 0) > 0) planParts.push(`隔离 ${pool.quarantinedCount}`);
     badges.push(node('span', planParts.filter(Boolean).join(' · ') || '—', 'badge outline number'));
-    const multBadge = node('span', `Helium ${multText}×`, 'badge info number');
-    multBadge.title = `1 Neon ≈ ${multText} Helium`;
+    const multBadge = node('span', `${agyAltLabel} ${multText}×`, 'badge info number');
+    multBadge.title = `1 ${agyBaseLabel} ≈ ${multText} ${agyAltLabel}`;
     badges.push(multBadge);
     if (pool.stale === true) {
       const staleBadge = node('span', '数据陈旧', 'badge warn');
@@ -2667,10 +2734,17 @@
         Number.isFinite(usage.avgDailyTokens) ? `日均总计 ${formatTokensCn(usage.avgDailyTokens)}` : '',
       ].filter(Boolean).join(' · ');
       const parts = [];
-      if (Number.isFinite(usage.todayNeonTokens)) parts.push(`Neon ${formatTokensCn(usage.todayNeonTokens)}`);
-      if (Number.isFinite(usage.todayHeliumTokens)) parts.push(`Helium ${formatTokensCn(usage.todayHeliumTokens)}`);
+      if (Number.isFinite(usage.todayNeonTokens)) parts.push(`${agyBaseLabel} ${formatTokensCn(usage.todayNeonTokens)}`);
+      if (Number.isFinite(usage.todayHeliumTokens)) parts.push(`${agyAltLabel} ${formatTokensCn(usage.todayHeliumTokens)}`);
+      if (usage.byModel && typeof usage.byModel === 'object' && Object.keys(usage.byModel).length > 0) {
+        parts.length = 0;
+        for (const entry of Object.values(usage.byModel)) {
+          if (!entry || !Number.isFinite(entry.tokens) || entry.tokens <= 0) continue;
+          parts.push(`${entry.label || '模型'} ${formatTokensCn(entry.tokens)}`);
+        }
+      }
       if (Number.isFinite(usage.weekTotalTokens)) {
-        const weekSuffix = Number.isFinite(weekNeonEq) && weekNeonEq > 0 ? `（≈${formatTokensCn(weekNeonEq)} Neon）` : '';
+        const weekSuffix = Number.isFinite(weekNeonEq) && weekNeonEq > 0 ? `（≈${formatTokensCn(weekNeonEq)} ${agyBaseLabel}）` : '';
         parts.push(`7日 ${formatTokensCn(usage.weekTotalTokens)}${weekSuffix}`);
       }
       const subParts = [parts.join(' · ') || 'Cockpit 只读统计'];
@@ -2928,6 +3002,46 @@
     updatePolicyTestPushState();
   }
 
+  function getPolicyRegistry(state = policyState) {
+    const reg = state?.modelRegistry;
+    if (reg && typeof reg === 'object' && Array.isArray(reg.models) && reg.models.length > 0) return reg;
+    return {
+      version: 1,
+      hasOverrides: false,
+      platforms: {
+        codex: { id: 'codex', displayName: 'Codex', subtitle: 'Codex', baseModelId: '', unitLabel: 'Codex' },
+        antigravity: { id: 'antigravity', displayName: 'Antigravity', subtitle: 'Antigravity', baseModelId: '', unitLabel: 'AGY' },
+      },
+      models: [
+        { id: 'astra', pool: 'codex', label: 'Astra', recLabel: 'Astra 外派', legacyKey: 'astra', costWeight: 1, slotWeight: 2, agentIds: ['codex'], matchPatterns: ['gpt-*'] },
+        { id: 'helium', pool: 'antigravity', label: 'Helium', recLabel: 'Helium 外派', legacyKey: 'helium', costWeight: 0.5, slotWeight: 2, agentIds: ['antigravity'], matchPatterns: ['*helium*'] },
+        { id: 'neon', pool: 'antigravity', label: 'Neon', recLabel: 'Neon 外派', legacyKey: 'neon', costWeight: 1, slotWeight: 2, agentIds: ['antigravity'], matchPatterns: ['*neon*'] },
+        { id: 'webNeon', pool: 'web', label: 'Web Neon', recLabel: 'Web Neon 外派', legacyKey: 'webNeon', costWeight: 1, slotWeight: 2, agentIds: ['dsh'], matchPatterns: ['*web*'] },
+      ],
+    };
+  }
+
+  function getPolicyPlatformMeta(platformId, state = policyState) {
+    const reg = getPolicyRegistry(state);
+    return reg.platforms?.[platformId] || { id: platformId, displayName: platformId, subtitle: '—', unitLabel: platformId };
+  }
+
+  function getPolicyRecModels(state = policyState) {
+    const reg = getPolicyRegistry(state);
+    return reg.models.filter((m) => m && m.pool !== 'external');
+  }
+
+  function getRecSlotValue(rec, model) {
+    if (!rec || !model) return null;
+    if (rec.slots && typeof rec.slots === 'object' && Object.hasOwn(rec.slots, model.id)) {
+      return Number.isInteger(rec.slots[model.id]) ? rec.slots[model.id] : null;
+    }
+    if (model.legacyKey && Object.hasOwn(rec, model.legacyKey)) {
+      return Number.isInteger(rec[model.legacyKey]) ? rec[model.legacyKey] : null;
+    }
+    return Number.isInteger(rec[model.id]) ? rec[model.id] : null;
+  }
+
   function formatRecValue(val) {
     return Number.isFinite(val) ? String(val) : '—';
   }
@@ -2935,12 +3049,238 @@
   function formatRecDiffLine(prev, next, sep = ' · ') {
     const p = prev || {};
     const n = next || {};
-    return [
-      `Astra: ${formatRecValue(p.astra)} → ${formatRecValue(n.astra)}`,
-      `Helium: ${formatRecValue(p.helium)} → ${formatRecValue(n.helium)}`,
-      `Neon: ${formatRecValue(p.neon)} → ${formatRecValue(n.neon)}`,
-      `Web: ${formatRecValue(p.webNeon)} → ${formatRecValue(n.webNeon)}`,
-    ].join(sep);
+    return getPolicyRecModels(policyState).map((m) => {
+      const pv = getRecSlotValue(p, m);
+      const nv = getRecSlotValue(n, m);
+      return `${m.label}: ${formatRecValue(pv)} → ${formatRecValue(nv)}`;
+    }).join(sep);
+  }
+
+  function receiveLiveSessions(snap) {
+    if (!snap || typeof snap !== 'object') return;
+    liveSessionsState = snap;
+    renderLiveSessionsCard();
+  }
+
+  async function refreshLiveSessions(force = false) {
+    if (!host || liveSessionsBusy) return;
+    liveSessionsBusy = true;
+    const btn = $('policy-live-refresh');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '刷新中…';
+    }
+    try {
+      const snap = await host.request('policy.getLiveSessions', { refresh: force }, { timeoutMs: 12_000 });
+      receiveLiveSessions(snap);
+    } catch {
+      /* keep previous snapshot */
+    } finally {
+      liveSessionsBusy = false;
+      if (btn) {
+        btn.disabled = !host;
+        btn.textContent = '刷新会话';
+      }
+    }
+  }
+
+  function renderLiveSessionsCard() {
+    const snap = liveSessionsState || policyState?.liveSessions || null;
+    const totalWorking = Number.isFinite(snap?.totalWorking) ? snap.totalWorking : 0;
+    const totalWaiting = Number.isFinite(snap?.totalWaiting) ? snap.totalWaiting : 0;
+    const byModel = Array.isArray(snap?.byModel) ? snap.byModel : [];
+    const sessions = Array.isArray(snap?.sessions) ? snap.sessions : [];
+
+    $('policy-live-working-badge').textContent = String(totalWorking);
+    $('policy-live-working-badge').className = `badge number${totalWorking > 0 ? ' good' : ''}`;
+    const bySummary = byModel.filter((m) => (m.workingCount || 0) > 0).map((m) => `${m.label} ${m.workingCount}`).join(' / ');
+    const sumParts = [`在跑 ${totalWorking}`];
+    if (bySummary) sumParts.push(bySummary);
+    else if (totalWaiting > 0) sumParts.push(`等待 ${totalWaiting}`);
+    $('policy-live-summary').textContent = sumParts.join(' · ');
+
+    const updEl = $('policy-live-updated');
+    updEl.textContent = Number.isFinite(snap?.updatedAt) ? ageText(snap.updatedAt, Date.now()) : '—';
+    const refreshBtn = $('policy-live-refresh');
+    if (refreshBtn && !liveSessionsBusy) refreshBtn.disabled = !host;
+
+    const chipsEl = $('policy-live-chips');
+    const chipItems = [{ id: 'all', label: `全部 ${totalWorking + totalWaiting}` }];
+    const seenChip = new Set();
+    for (const m of byModel) {
+      if (seenChip.has(m.modelId)) continue;
+      seenChip.add(m.modelId);
+      const count = (m.workingCount || 0) + (m.waitingCount || 0);
+      if (count > 0) chipItems.push({ id: m.modelId, label: `${m.label} ${m.workingCount || 0}${m.waitingCount ? `+${m.waitingCount}` : ''}` });
+    }
+    if (liveSessionsFilter !== 'all' && !seenChip.has(liveSessionsFilter)) liveSessionsFilter = 'all';
+    chipsEl.replaceChildren(...chipItems.map((c) => {
+      const btn = node('button', c.label, 'filter-pill');
+      btn.type = 'button';
+      btn.setAttribute('aria-pressed', liveSessionsFilter === c.id ? 'true' : 'false');
+      btn.addEventListener('click', () => {
+        liveSessionsFilter = c.id;
+        renderLiveSessionsCard();
+      });
+      return btn;
+    }));
+
+    const filtered = liveSessionsFilter === 'all'
+      ? sessions
+      : sessions.filter((s) => s.modelId === liveSessionsFilter);
+    const emptyEl = $('policy-live-empty');
+    const listEl = $('policy-live-list');
+    emptyEl.hidden = filtered.length > 0;
+    listEl.hidden = filtered.length === 0;
+    if (!filtered.length) {
+      listEl.replaceChildren();
+      return;
+    }
+    listEl.replaceChildren(...filtered.map((s) => {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'live-session-row';
+      const dotCls = s.state === 'working' ? 'working' : (s.state === 'blocked' ? 'blocked' : 'waiting');
+      const main = node('div', null, 'live-session-main');
+      const titleText = s.title || s.workspace || s.agent || '未命名会话';
+      const subParts = [s.workspace || s.repo || '', s.modelLabel || s.agent || '', s.state === 'working' ? '运行中' : (s.state === 'blocked' ? '阻塞' : '等待')].filter(Boolean);
+      main.append(node('span', titleText, 'live-session-title'), node('span', subParts.join(' · '), 'live-session-sub'));
+      const jumpLabel = s.jumpMode === 'terminal' ? '跳终端 ↗' : (s.jumpMode === 'workspace' ? '开工作区 ↗' : '—');
+      row.append(node('span', null, `live-state-dot ${dotCls}`), main, node('span', jumpLabel, 'live-session-jump'));
+      row.title = [titleText, subParts.join(' · ')].filter(Boolean).join('\n');
+      row.addEventListener('click', async () => {
+        if (!host) return;
+        try {
+          const res = await host.request('policy.focusSession', {
+            terminalId: s.terminalId || undefined,
+            worktreeId: s.worktreeId || undefined,
+          }, { timeoutMs: 10_000 });
+          if (res?.ok) {
+            showCtxToast(row, res.mode === 'terminal' ? '已聚焦终端' : '已打开工作区', 'good');
+          } else {
+            showCtxToast(row, res?.reason || '当前宿主不支持直接跳转', 'warn');
+          }
+        } catch {
+          showCtxToast(row, '跳转失败（可能缺少权限）', 'warn');
+        }
+      });
+      return row;
+    }));
+  }
+
+  function ensureRegistryDraftFromState(state = policyState) {
+    if (policyRegistryDraft && policyRegistryDirty) return;
+    const reg = getPolicyRegistry(state);
+    policyRegistryDraft = {
+      platforms: {
+        codex: { ...(reg.platforms?.codex || { id: 'codex', displayName: 'Codex', subtitle: '' }) },
+        antigravity: { ...(reg.platforms?.antigravity || { id: 'antigravity', displayName: 'Antigravity', subtitle: '' }) },
+      },
+      models: (reg.models || []).map((m) => ({
+        ...m,
+        agentIds: [...(m.agentIds || [])],
+        matchPatterns: [...(m.matchPatterns || [])],
+      })),
+    };
+  }
+
+  function renderModelRegistryEditor(state, blocked) {
+    const reg = getPolicyRegistry(state);
+    $('policy-registry-summary').textContent = reg.hasOverrides
+      ? `已自定义 · ${reg.models.length} 项`
+      : `默认 · ${reg.models.length} 项`;
+    for (const id of ['policy-registry-discover', 'policy-registry-add', 'policy-registry-reset', 'policy-registry-save']) {
+      $(id).disabled = blocked;
+    }
+    ensureRegistryDraftFromState(state);
+    const platWrap = $('policy-registry-platforms');
+    platWrap.replaceChildren(...['codex', 'antigravity'].map((pid) => {
+      const p = policyRegistryDraft.platforms[pid] || { id: pid, displayName: pid, subtitle: '' };
+      const labelEl = node('label', null, 'policy-field');
+      labelEl.append(node('span', `${p.displayName || pid} 副标题`));
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.maxLength = 80;
+      input.value = p.subtitle || '';
+      input.disabled = blocked;
+      input.addEventListener('input', () => {
+        policyRegistryDraft.platforms[pid].subtitle = input.value;
+        policyRegistryDirty = true;
+      });
+      labelEl.append(input);
+      return labelEl;
+    }));
+
+    const modelsWrap = $('policy-registry-models');
+    modelsWrap.replaceChildren(...policyRegistryDraft.models.map((m, idx) => {
+      const row = node('div', null, 'registry-row');
+      const mkField = (title, val, onChange, { type = 'text', wide = false } = {}) => {
+        const l = node('label', null, `policy-field${wide ? ' registry-row-wide' : ''}`);
+        l.append(node('span', title));
+        const inp = document.createElement('input');
+        inp.type = type;
+        inp.value = String(val ?? '');
+        inp.disabled = blocked;
+        if (type === 'number') { inp.step = '0.1'; inp.min = '0'; inp.max = '100'; }
+        inp.addEventListener('input', () => {
+          onChange(inp.value);
+          policyRegistryDirty = true;
+        });
+        l.append(inp);
+        return l;
+      };
+      row.append(
+        mkField(`ID (${m.pool || 'external'})`, m.label, (v) => { m.label = v; m.recLabel = `${v.trim() || m.id} 外派`; }),
+        mkField('成本权重', m.costWeight, (v) => { const n = Number(v); if (Number.isFinite(n)) m.costWeight = n; }, { type: 'number' }),
+        mkField('匹配规则 (逗号分隔)', (m.matchPatterns || []).join(', '), (v) => {
+          m.matchPatterns = v.split(',').map((s) => s.trim()).filter(Boolean);
+        }, { wide: true }),
+      );
+      row.title = `modelId=${m.id} · agents=${(m.agentIds || []).join(',')}`;
+      return row;
+    }));
+
+    const discBox = $('policy-registry-discover-box');
+    const discList = $('policy-registry-discover-list');
+    if (policyRegistryDiscover) {
+      discBox.hidden = false;
+      const items = Array.isArray(policyRegistryDiscover.models) ? policyRegistryDiscover.models : [];
+      const unmapped = items.filter((it) => !it.alreadyRegistered);
+      $('policy-registry-discover-status').textContent = `探测到 ${items.length} 个主机模型（${unmapped.length} 个未收录）${policyRegistryDiscover.errors?.length ? ` · 部分失败：${policyRegistryDiscover.errors.join('；')}` : ''}`;
+      discList.replaceChildren(...items.slice(0, 24).map((it) => {
+        const btn = node('button', `${it.agent}: ${it.id}${it.alreadyRegistered ? ' ✓' : ' +收录'}`, 'filter-pill');
+        btn.type = 'button';
+        btn.disabled = blocked || it.alreadyRegistered;
+        btn.title = it.alreadyRegistered ? `已映射至 ${it.mappedLabel || it.mappedModelId}` : '点击加入下方注册表草稿';
+        btn.addEventListener('click', () => {
+          const id = String(it.id).replace(/[^a-zA-Z0-9_.:-]+/g, '-').slice(0, 48);
+          if (!policyRegistryDraft.models.some((x) => x.id === id)) {
+            policyRegistryDraft.models.push({
+              id,
+              pool: it.agent === 'codex' ? 'codex' : (it.agent === 'antigravity' ? 'antigravity' : 'external'),
+              label: it.label || id,
+              displayName: it.label || id,
+              recLabel: `${it.label || id} 外派`,
+              agentIds: [it.agent],
+              matchPatterns: [it.id],
+              costWeight: 1,
+              slotWeight: it.agent === 'codex' || it.agent === 'antigravity' ? 2 : 0,
+              isDefaultForAgent: false,
+              legacyKey: null,
+            });
+            policyRegistryDirty = true;
+            renderModelRegistryEditor(policyState, false);
+          }
+        });
+        return btn;
+      }));
+    } else {
+      discBox.hidden = true;
+    }
+
+    const errEl = $('policy-registry-error');
+    errEl.hidden = !policyRegistryError;
+    errEl.textContent = policyRegistryError || '';
   }
 
   function recSourceMeta(source) {
@@ -2977,6 +3317,7 @@
       updEl.title = `更新于 ${stamp.format(rec.updatedAt)}${rec.updatedBy ? ` · ${rec.updatedBy}` : ''}`;
     }
 
+    const recModels = getPolicyRecModels(state);
     const mainMs = state?.mainSession && typeof state.mainSession === 'object' ? state.mainSession : null;
     const mainFamily = mainMs?.modelFamily || '';
     const mainBadgeEl = $('policy-main-model-badge');
@@ -2993,16 +3334,22 @@
       mainBadgeEl.hidden = true;
     }
 
-    for (const [family, key] of [['astra', 'astra'], ['helium', 'helium'], ['neon', 'neon'], ['webNeon', 'webneon']]) {
-      const isMain = Boolean(mainFamily && mainFamily === family);
-      $(`policy-rec-active-${key}`).hidden = !isMain;
-      $(`policy-rec-item-${key}`).classList.toggle('is-main', isMain);
-    }
+    const recGrid = $('policy-rec-grid');
+    recGrid.replaceChildren(...recModels.map((m) => {
+      const isMain = Boolean(mainFamily && (mainFamily === m.id || (m.legacyKey && mainFamily === m.legacyKey)));
+      const item = node('div', null, `rec-item${isMain ? ' is-main' : ''}`);
+      item.id = `policy-rec-item-${m.id.toLowerCase()}`;
+      const top = node('div', null, 'rec-item-top');
+      top.append(node('span', m.recLabel || `${m.label} 外派`, 'rec-item-label'));
+      if (isMain) top.append(node('span', '主会话在用', 'rec-main-tag'));
+      const val = node('span', formatRecValue(getRecSlotValue(rec, m)), 'rec-item-val');
+      item.append(top, val);
+      return item;
+    }));
 
-    $('policy-rec-val-astra').textContent = formatRecValue(rec.astra);
-    $('policy-rec-val-helium').textContent = formatRecValue(rec.helium);
-    $('policy-rec-val-neon').textContent = formatRecValue(rec.neon);
-    $('policy-rec-val-webneon').textContent = formatRecValue(rec.webNeon);
+    const recNums = recModels.map((m) => formatRecValue(getRecSlotValue(rec, m))).join('/');
+    const mainShort = mainFamily ? `主: ${mainMs?.label || mainFamily} · ` : '';
+    $('policy-rec-collapsed-summary').textContent = `${mainShort}推荐 ${recNums || '—'}`;
 
     const noteEl = $('policy-rec-note');
     noteEl.textContent = '仅计外派 Bot / worker，不含主会话（主会话另按 ~2 槽消耗计）· 仅软推荐';
@@ -3019,10 +3366,29 @@
 
     $('policy-rec-editor').hidden = policyRecStep !== 'edit';
     $('policy-rec-confirm-box').hidden = policyRecStep !== 'confirm';
-    for (const id of [
-      'policy-rec-in-astra', 'policy-rec-in-helium', 'policy-rec-in-neon', 'policy-rec-in-webneon',
-      'policy-rec-in-reason', 'policy-rec-cancel', 'policy-rec-next', 'policy-rec-back',
-    ]) {
+    const inGrid = $('policy-rec-input-grid');
+    if (policyRecStep === 'edit' && inGrid.children.length !== recModels.length) {
+      inGrid.replaceChildren(...recModels.map((m) => {
+        const lbl = node('label', null, 'policy-field');
+        lbl.append(node('span', m.recLabel || `${m.label} 外派`));
+        const inp = document.createElement('input');
+        inp.type = 'number';
+        inp.min = '0';
+        inp.max = '20';
+        inp.step = '1';
+        inp.placeholder = '不设';
+        inp.dataset.recModelId = m.id;
+        inp.value = Number.isInteger(getRecSlotValue(rec, m)) ? String(getRecSlotValue(rec, m)) : '';
+        inp.disabled = blocked;
+        lbl.append(inp);
+        return lbl;
+      }));
+    } else {
+      for (const inp of inGrid.querySelectorAll('input[data-rec-model-id]')) {
+        inp.disabled = blocked;
+      }
+    }
+    for (const id of ['policy-rec-in-reason', 'policy-rec-cancel', 'policy-rec-next', 'policy-rec-back']) {
       $(id).disabled = blocked;
     }
     const submitBtn = $('policy-rec-submit');
@@ -3189,10 +3555,18 @@
       jumpEl.replaceChildren();
     }
 
+    renderLiveSessionsCard();
     renderRecommendationCard(state, blocked, now);
     renderCodexMonitorCard(state.platforms?.codex, now);
     renderAgyMonitorCard(state.platforms?.antigravity, now);
     renderRecommendationHistory(state, now);
+    const codexPlatMeta = getPolicyPlatformMeta('codex', state);
+    const agyPlatMeta = getPolicyPlatformMeta('antigravity', state);
+    $('policy-cal-codex-title').textContent = codexPlatMeta.displayName || 'Codex';
+    $('policy-cal-codex-subtitle').textContent = codexPlatMeta.subtitle || '—';
+    $('policy-cal-agy-title').textContent = agyPlatMeta.displayName || 'Antigravity';
+    $('policy-cal-agy-subtitle').textContent = agyPlatMeta.subtitle || '—';
+    renderModelRegistryEditor(state, blocked);
 
     // Intel sources (shown inside collapsed <summary>)
     const sources = Array.isArray(state.intel?.sources) && state.intel.sources.length
@@ -5092,16 +5466,28 @@
       return;
     }
     const rec = policyState?.recommendation || {};
-    $('policy-rec-in-astra').value = Number.isFinite(rec.astra) ? String(rec.astra) : '';
-    $('policy-rec-in-helium').value = Number.isFinite(rec.helium) ? String(rec.helium) : '';
-    $('policy-rec-in-neon').value = Number.isFinite(rec.neon) ? String(rec.neon) : '';
-    $('policy-rec-in-webneon').value = Number.isFinite(rec.webNeon) ? String(rec.webNeon) : '';
+    const recModels = getPolicyRecModels(policyState);
+    const inGrid = $('policy-rec-input-grid');
+    inGrid.replaceChildren(...recModels.map((m) => {
+      const lbl = node('label', null, 'policy-field');
+      lbl.append(node('span', m.recLabel || `${m.label} 外派`));
+      const inp = document.createElement('input');
+      inp.type = 'number';
+      inp.min = '0';
+      inp.max = '20';
+      inp.step = '1';
+      inp.placeholder = '不设';
+      inp.dataset.recModelId = m.id;
+      inp.value = Number.isInteger(getRecSlotValue(rec, m)) ? String(getRecSlotValue(rec, m)) : '';
+      lbl.append(inp);
+      return lbl;
+    }));
     $('policy-rec-in-reason').value = '';
     policyRecExpectedVersion = getPolicyRecVersion(policyState);
     policyRecError = '';
     policyRecStep = 'edit';
     renderPolicy();
-    $('policy-rec-in-astra').focus();
+    inGrid.querySelector('input[data-rec-model-id]')?.focus();
   });
   $('policy-rec-cancel').addEventListener('click', () => {
     policyRecStep = 'idle';
@@ -5111,13 +5497,18 @@
     renderPolicy();
   });
   $('policy-rec-next').addEventListener('click', () => {
-    const astra = parseOptionalRecInt($('policy-rec-in-astra'));
-    const helium = parseOptionalRecInt($('policy-rec-in-helium'));
-    const neon = parseOptionalRecInt($('policy-rec-in-neon'));
-    const webNeon = parseOptionalRecInt($('policy-rec-in-webneon'));
-    if (!astra.ok || !helium.ok || !neon.ok || !webNeon.ok) {
-      showPolicyMessage('推荐并发请输入 0~20 的整数，或留空表示不设。', true);
-      return;
+    const recModels = getPolicyRecModels(policyState);
+    const slots = {};
+    const legacy = {};
+    for (const m of recModels) {
+      const inp = $('policy-rec-input-grid').querySelector(`input[data-rec-model-id="${m.id}"]`);
+      const parsed = inp ? parseOptionalRecInt(inp) : { ok: true, value: null };
+      if (!parsed.ok) {
+        showPolicyMessage('推荐并发请输入 0~20 的整数，或留空表示不设。', true);
+        return;
+      }
+      slots[m.id] = parsed.value;
+      if (m.legacyKey) legacy[m.legacyKey] = parsed.value;
     }
     showPolicyMessage('');
     policyRecError = '';
@@ -5125,10 +5516,8 @@
       policyRecExpectedVersion = getPolicyRecVersion(policyState);
     }
     policyRecDraft = {
-      astra: astra.value,
-      helium: helium.value,
-      neon: neon.value,
-      webNeon: webNeon.value,
+      ...legacy,
+      slots,
       reason: $('policy-rec-in-reason').value.trim(),
     };
     policyRecStep = 'confirm';
@@ -5143,10 +5532,11 @@
     if (!policyRecDraft) return;
     policyRecError = '';
     const payload = {
-      astra: policyRecDraft.astra,
-      helium: policyRecDraft.helium,
-      neon: policyRecDraft.neon,
-      webNeon: policyRecDraft.webNeon,
+      ...(policyRecDraft.astra !== undefined ? { astra: policyRecDraft.astra } : {}),
+      ...(policyRecDraft.helium !== undefined ? { helium: policyRecDraft.helium } : {}),
+      ...(policyRecDraft.neon !== undefined ? { neon: policyRecDraft.neon } : {}),
+      ...(policyRecDraft.webNeon !== undefined ? { webNeon: policyRecDraft.webNeon } : {}),
+      ...(policyRecDraft.slots ? { slots: policyRecDraft.slots } : {}),
       reason: policyRecDraft.reason,
       source: 'manual',
       updatedBy: '手动覆盖',
@@ -5156,6 +5546,101 @@
       payload.expectedVersion = policyRecExpectedVersion;
     }
     void policyAction('policy.setRecommendation', payload, '已覆盖推荐并发并写入变更记录。', { timeoutMs: 30_000 });
+  });
+
+  // Live sessions & model registry bindings
+  $('policy-live-refresh').addEventListener('click', () => { void refreshLiveSessions(true); });
+  $('policy-registry-discover').addEventListener('click', async () => {
+    if (!host) return;
+    const btn = $('policy-registry-discover');
+    btn.disabled = true;
+    btn.textContent = '探测中…';
+    try {
+      policyRegistryDiscover = await host.request('policy.discoverAgentModels', { force: true }, { timeoutMs: 15_000 });
+      policyRegistryError = '';
+      renderModelRegistryEditor(policyState, false);
+    } catch {
+      policyRegistryError = '探测 Orca 模型失败，请稍后重试。';
+      renderModelRegistryEditor(policyState, false);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '探测 Orca 模型';
+    }
+  });
+  $('policy-registry-add').addEventListener('click', () => {
+    ensureRegistryDraftFromState(policyState);
+    const seq = policyRegistryDraft.models.length + 1;
+    policyRegistryDraft.models.push({
+      id: `custom-${seq}`,
+      pool: 'external',
+      label: `自定义模型 ${seq}`,
+      displayName: `自定义模型 ${seq}`,
+      recLabel: `自定义 ${seq}`,
+      agentIds: [],
+      matchPatterns: [],
+      costWeight: 1,
+      slotWeight: 0,
+      isDefaultForAgent: false,
+      legacyKey: null,
+    });
+    policyRegistryDirty = true;
+    renderModelRegistryEditor(policyState, false);
+  });
+  $('policy-registry-reset').addEventListener('click', async () => {
+    if (!host) return;
+    policyRegistryError = '';
+    try {
+      const res = await host.request('policy.saveModelRegistry', { reset: true }, { timeoutMs: 15_000 });
+      if (!res?.ok) {
+        policyRegistryError = res?.error || '重置失败';
+      } else {
+        policyRegistryDirty = false;
+        policyRegistryDraft = null;
+        showPolicyMessage('已恢复默认模型注册表。');
+      }
+      renderModelRegistryEditor(policyState, false);
+    } catch {
+      policyRegistryError = '重置注册表失败';
+      renderModelRegistryEditor(policyState, false);
+    }
+  });
+  $('policy-registry-save').addEventListener('click', async () => {
+    if (!host || !policyRegistryDraft) return;
+    policyRegistryError = '';
+    const payload = {
+      platforms: {
+        codex: { subtitle: policyRegistryDraft.platforms.codex?.subtitle || '' },
+        antigravity: { subtitle: policyRegistryDraft.platforms.antigravity?.subtitle || '' },
+      },
+      models: policyRegistryDraft.models.map((m) => ({
+        id: m.id,
+        pool: m.pool,
+        label: m.label,
+        displayName: m.displayName || m.label,
+        recLabel: m.recLabel || `${m.label} 外派`,
+        agentIds: m.agentIds || [],
+        matchPatterns: m.matchPatterns || [],
+        costWeight: Number(m.costWeight) || 0,
+        slotWeight: Number(m.slotWeight) || 0,
+        isDefaultForAgent: Boolean(m.isDefaultForAgent),
+        legacyKey: m.legacyKey ?? null,
+      })),
+    };
+    try {
+      const res = await host.request('policy.saveModelRegistry', payload, { timeoutMs: 15_000 });
+      if (!res?.ok) {
+        policyRegistryError = res?.error || '保存失败（请检查匹配规则格式）';
+        renderModelRegistryEditor(policyState, false);
+        return;
+      }
+      policyRegistryDirty = false;
+      policyRegistryDraft = null;
+      showPolicyMessage('模型注册表已保存并即时生效。');
+      await policyReadSilent();
+    } catch {
+      policyRegistryError = '保存注册表失败';
+      renderModelRegistryEditor(policyState, false);
+    }
   });
 
   // Pool monitor bindings
@@ -6294,6 +6779,7 @@
     host.on('codex.changed', receiveCodex);
     host.on('deepseek.changed', receiveDsh);
     host.on('policy.changed', receivePolicy);
+    host.on('liveSessions.changed', receiveLiveSessions);
     host.on('proxyMonitor.changed', (state) => {
       pmScanBusy = Boolean(state?.mihomo?.scanning);
       renderProxyMonitor(state);
@@ -6328,6 +6814,7 @@
         $('dsh-empty').textContent = '请点击刷新重试。';
       }),
       policyReadSilent(),
+      refreshLiveSessions(false),
     ]);
 
     setInterval(() => {
@@ -6341,6 +6828,9 @@
       }
       if (activeTab === 'policy' || !policyState?.updatedAt || now - policyState.updatedAt > 60_000) {
         void policyReadSilent();
+      }
+      if (activeTab === 'policy') {
+        void refreshLiveSessions(false);
       }
     }, 30_000);
   }

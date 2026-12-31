@@ -1,6 +1,8 @@
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { buildLiveSessionsCompactSummary } from './live-sessions.mjs';
+import { buildModelRegistrySummary, DEFAULT_MODEL_REGISTRY, getRecModelsFromRegistry } from './model-registry.mjs';
 import { cleanRedactedText, redactSensitiveText, redactValue, sanitizeSafeUrl } from './redact.mjs';
 import { resolveBoundBot } from './session-dispatcher.mjs';
 import { cleanText } from './switch-history.mjs';
@@ -155,15 +157,37 @@ function cloneRecommendationSlots(obj) {
   };
 }
 
-function cloneRecommendation(rec, versionOverride = undefined) {
+function buildDynamicRecSlots(obj, registry = null) {
+  const regModels = getRecModelsFromRegistry(registry || DEFAULT_MODEL_REGISTRY);
+  const incomingSlots = obj?.slots && typeof obj.slots === 'object' && !Array.isArray(obj.slots) ? obj.slots : null;
+  const slots = {};
+  for (const m of regModels) {
+    const raw = incomingSlots && Object.hasOwn(incomingSlots, m.id)
+      ? incomingSlots[m.id]
+      : (m.legacyKey ? obj?.[m.legacyKey] : obj?.[m.id]);
+    slots[m.id] = Number.isInteger(raw) ? raw : null;
+  }
+  if (incomingSlots) {
+    for (const [k, v] of Object.entries(incomingSlots)) {
+      if (!Object.hasOwn(slots, k)) {
+        slots[k] = Number.isInteger(v) ? v : null;
+      }
+    }
+  }
+  return slots;
+}
+
+function cloneRecommendation(rec, versionOverride = undefined, registry = null) {
   const src = rec && typeof rec === 'object' ? rec : DEFAULT_RECOMMENDATION;
-  const slots = cloneRecommendationSlots(src);
+  const legacySlots = cloneRecommendationSlots(src);
+  const slots = buildDynamicRecSlots(src, registry);
   const source = src.source === 'main_session' || src.source === 'manual' ? src.source : 'unset';
   const version = Number.isInteger(versionOverride) && versionOverride >= 0
     ? versionOverride
     : (Number.isInteger(src.version) && src.version >= 0 ? src.version : 0);
   return {
-    ...slots,
+    ...legacySlots,
+    slots,
     version,
     source,
     updatedBy: cleanRedactedText(src.updatedBy || '', 80),
@@ -527,6 +551,9 @@ export function summarizePlatformPool(platform, state, at = Date.now(), staleMs 
   const rawUsage = options?.usage && typeof options.usage === 'object' ? options.usage : { available: false };
   const estimatedDaysLeft = computeEstimatedDaysLeft(platform, capacity, rawUsage, calibration);
   let usage = { ...rawUsage, estimatedDaysLeft };
+  const reg = options?.modelRegistry && Array.isArray(options.modelRegistry.models)
+    ? options.modelRegistry
+    : DEFAULT_MODEL_REGISTRY;
   if (platform === 'antigravity' && rawUsage.available) {
     const mult = sanitizeQuotaCalibration(calibration).agyHeliumMultiplier;
     const todayNeonEquivalentTokens = Math.round(
@@ -535,7 +562,37 @@ export function summarizePlatformPool(platform, state, at = Date.now(), staleMs 
     const weekNeonEquivalentTokens = Math.round(
       (Number(rawUsage.weekNeonTokens) || 0) + (Number(rawUsage.weekHeliumTokens) || 0) / mult,
     );
-    usage = { ...usage, todayNeonEquivalentTokens, weekNeonEquivalentTokens };
+    const rawByModel = rawUsage.byModel && typeof rawUsage.byModel === 'object' && !Array.isArray(rawUsage.byModel)
+      ? rawUsage.byModel
+      : null;
+    const byModel = {};
+    if (rawByModel && Object.keys(rawByModel).length > 0) {
+      for (const [mid, entry] of Object.entries(rawByModel)) {
+        const tokens = Number.isFinite(entry?.tokens) ? Math.round(entry.tokens) : 0;
+        const regMeta = reg.models.find((m) => m.id === mid || m.legacyKey === mid);
+        let weight = Number.isFinite(entry?.weight) ? entry.weight : (Number.isFinite(regMeta?.costWeight) ? regMeta.costWeight : 1);
+        if (mid === 'helium' && mult > 0) weight = Math.round((1 / mult) * 10000) / 10000;
+        byModel[mid] = {
+          label: regMeta?.label || entry?.label || (mid === 'other' ? '其他' : mid),
+          tokens,
+          weight,
+          equivalentTokens: Math.round(tokens * weight),
+        };
+      }
+    } else {
+      const neonTok = Number(rawUsage.todayNeonTokens) || 0;
+      const heliumTok = Number(rawUsage.todayHeliumTokens) || 0;
+      const otherTok = Number(rawUsage.todayOtherTokens) || 0;
+      const neonMeta = reg.models.find((m) => m.id === 'neon');
+      const heliumMeta = reg.models.find((m) => m.id === 'helium');
+      if (neonTok > 0) byModel.neon = { label: neonMeta?.label || 'Neon', tokens: Math.round(neonTok), weight: 1, equivalentTokens: Math.round(neonTok) };
+      if (heliumTok > 0) {
+        const hw = mult > 0 ? Math.round((1 / mult) * 10000) / 10000 : 0.5;
+        byModel.helium = { label: heliumMeta?.label || 'Helium', tokens: Math.round(heliumTok), weight: hw, equivalentTokens: Math.round(heliumTok * hw) };
+      }
+      if (otherTok > 0) byModel.other = { label: '其他', tokens: Math.round(otherTok), weight: 1, equivalentTokens: Math.round(otherTok) };
+    }
+    usage = { ...usage, todayNeonEquivalentTokens, weekNeonEquivalentTokens, byModel };
   }
 
   return {
@@ -681,6 +738,7 @@ export function evaluatePoolMonitor({
   antigravityState = null,
   intel = null,
   usage = null,
+  modelRegistry = null,
   config = DEFAULT_POLICY_CONFIG,
   now = Date.now(),
 } = {}) {
@@ -708,11 +766,13 @@ export function evaluatePoolMonitor({
     calibration: cfg.quotaCalibration,
     usage: codexUsage,
     resetIntel: codexIntelRaw,
+    modelRegistry,
   });
   const antigravity = summarizePlatformPool('antigravity', antigravityState, now, staleMs, {
     calibration: cfg.quotaCalibration,
     usage: agyUsage,
     resetIntel: agyIntelRaw,
+    modelRegistry,
   });
 
   const stalePlatforms = [codex, antigravity].filter((p) => p.stale).map((p) => p.platform);
@@ -1149,12 +1209,13 @@ function attachPlatformVerification(platforms, intelSource) {
   };
 }
 
-function toCompactMonitor(result, recommendation, recommendationVersion, recommendationHistory, platformFilter = null, at = Date.now(), intelSource = null, mainSession = null, notifyMainQuota = null) {
+function toCompactMonitor(result, recommendation, recommendationVersion, recommendationHistory, platformFilter = null, at = Date.now(), intelSource = null, mainSession = null, notifyMainQuota = null, modelRegistry = null, liveSessionsSummary = null) {
   const view = projectLiveEvalView(result, at, intelSource);
   const decorated = attachPlatformVerification(view.platforms, intelSource);
   const platforms = platformFilter
     ? { [platformFilter]: decorated[platformFilter] }
     : decorated;
+  const regSummary = buildModelRegistrySummary(modelRegistry || DEFAULT_MODEL_REGISTRY);
   return redactValue({
     updatedAt: view.updatedAt,
     stale: view.stale,
@@ -1164,9 +1225,11 @@ function toCompactMonitor(result, recommendation, recommendationVersion, recomme
     highlights: [...view.highlights],
     mainSession: sanitizeMainSession(mainSession),
     ...(notifyMainQuota ? { notifyMainQuota } : {}),
+    modelRegistry: regSummary,
+    liveSessions: buildLiveSessionsCompactSummary(liveSessionsSummary),
     platforms,
     recommendationVersion,
-    recommendation: cloneRecommendation(recommendation, recommendationVersion),
+    recommendation: cloneRecommendation(recommendation, recommendationVersion, regSummary),
     recommendationHistory: recommendationHistory.slice(0, COMPACT_HISTORY_LIMIT).map(cloneHistoryEntry),
   });
 }
@@ -1175,6 +1238,9 @@ function pickAllowedRecInput(input, allowManualOverride) {
   const out = {};
   for (const key of REC_ALLOWED_FIELDS) {
     if (input[key] !== undefined) out[key] = input[key];
+  }
+  if (input.slots && typeof input.slots === 'object' && !Array.isArray(input.slots)) {
+    out.slots = input.slots;
   }
   if (allowManualOverride) {
     if (input.source !== undefined) out.source = input.source;
@@ -1190,11 +1256,15 @@ export function createPoolMonitor({
   intel,
   dispatcher,
   usageReader = null,
+  modelRegistryStore = null,
+  liveSessionsMonitor = null,
   snapshotPath = DEFAULT_POLICY_SNAPSHOT_PATH,
   getControlPort = () => null,
   now = Date.now,
   onChanged = () => {},
 } = {}) {
+  const activeRegistry = () => modelRegistryStore?.getSummary?.() ?? buildModelRegistrySummary(DEFAULT_MODEL_REGISTRY);
+  const activeLiveSummary = () => liveSessionsMonitor?.getCompactSummary?.() ?? buildLiveSessionsCompactSummary(null);
   let config = sanitizePolicyConfig(DEFAULT_POLICY_CONFIG);
   let logs = [];
   let recommendationVersion = 0;
@@ -1482,7 +1552,7 @@ export function createPoolMonitor({
     const fp = buildDiskFingerprint(view, recommendation, recommendationVersion, recommendationHistory, lastMainSession);
     if (fp === lastDiskFingerprint) return;
     try {
-      writePolicySnapshotAtomic(snapshotPath, toCompactMonitor(view, recommendation, recommendationVersion, recommendationHistory, null, at, intel, lastMainSession));
+      writePolicySnapshotAtomic(snapshotPath, toCompactMonitor(view, recommendation, recommendationVersion, recommendationHistory, null, at, intel, lastMainSession, readNotifyMainQuota(), activeRegistry(), activeLiveSummary()));
       lastDiskFingerprint = fp;
     } catch (err) {
       appendLog('error', `无法写入监控快照：${cleanRedactedText(err?.message || 'IO_ERR', 120)}`);
@@ -1872,6 +1942,7 @@ export function createPoolMonitor({
       events: [],
       localJumps: [],
     };
+    const regSummary = activeRegistry();
     return redactValue({
       updatedAt: view.updatedAt,
       nextCheckAt,
@@ -1882,9 +1953,11 @@ export function createPoolMonitor({
       highlights: [...view.highlights],
       mainSession: sanitizeMainSession(lastMainSession),
       notifyMainQuota: readNotifyMainQuota(),
+      modelRegistry: regSummary,
+      liveSessions: activeLiveSummary(),
       platforms: attachPlatformVerification(view.platforms, intel),
       recommendationVersion,
-      recommendation: cloneRecommendation(recommendation, recommendationVersion),
+      recommendation: cloneRecommendation(recommendation, recommendationVersion, regSummary),
       recommendationHistory: recommendationHistory.map(cloneHistoryEntry),
       intel: {
         lastFetchedAt: intelSnap.lastFetchedAt ?? null,
@@ -1929,7 +2002,7 @@ export function createPoolMonitor({
     if (isEvalStale(at)) {
       await evaluate({ allowDispatch: false });
     }
-    return toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory, platform, now(), intel, lastMainSession, readNotifyMainQuota());
+    return toCompactMonitor(lastEval, recommendation, recommendationVersion, recommendationHistory, platform, now(), intel, lastMainSession, readNotifyMainQuota(), activeRegistry(), activeLiveSummary());
   }
 
   async function refreshIntel() {
@@ -2110,8 +2183,11 @@ export function createPoolMonitor({
       }
     }
 
+    const regSummary = activeRegistry();
     const prevSlots = cloneRecommendationSlots(recommendation);
     const nextSlots = { ...prevSlots };
+    const prevDynamicSlots = buildDynamicRecSlots(recommendation, regSummary);
+    const nextDynamicSlots = { ...prevDynamicSlots };
     let providedCount = 0;
     for (const key of REC_KEYS) {
       if (input[key] === undefined) continue;
@@ -2125,11 +2201,37 @@ export function createPoolMonitor({
           pushError: null,
           reason: parsed.reason,
           currentVersion: recommendationVersion,
-          recommendation: cloneRecommendation(recommendation, recommendationVersion),
+          recommendation: cloneRecommendation(recommendation, recommendationVersion, regSummary),
           snapshot: snapshot(),
         };
       }
       nextSlots[key] = parsed.value;
+      if (Object.hasOwn(nextDynamicSlots, key)) nextDynamicSlots[key] = parsed.value;
+    }
+    if (input.slots && typeof input.slots === 'object' && !Array.isArray(input.slots)) {
+      const allowedRecModels = new Map(getRecModelsFromRegistry(regSummary).map((m) => [m.id, m]));
+      for (const [slotId, rawVal] of Object.entries(input.slots)) {
+        const modelMeta = allowedRecModels.get(slotId);
+        if (!modelMeta) continue;
+        providedCount += 1;
+        const parsed = parseSlotValue(rawVal, slotId);
+        if (!parsed.ok) {
+          return {
+            success: false,
+            code: 'invalid_slot',
+            pushedToMain: false,
+            pushError: null,
+            reason: parsed.reason,
+            currentVersion: recommendationVersion,
+            recommendation: cloneRecommendation(recommendation, recommendationVersion, regSummary),
+            snapshot: snapshot(),
+          };
+        }
+        nextDynamicSlots[slotId] = parsed.value;
+        if (modelMeta.legacyKey && REC_KEYS.includes(modelMeta.legacyKey)) {
+          nextSlots[modelMeta.legacyKey] = parsed.value;
+        }
+      }
     }
 
     if (providedCount === 0) {
@@ -2160,12 +2262,13 @@ export function createPoolMonitor({
 
     const nextRecommendation = cloneRecommendation({
       ...nextSlots,
+      slots: nextDynamicSlots,
       version: nextVersion,
       source,
       updatedBy,
       updatedAt: at,
       reason,
-    }, nextVersion);
+    }, nextVersion, regSummary);
 
     const pendingEntry = cloneHistoryEntry({
       id: entryId,
@@ -2627,6 +2730,8 @@ export function createPoolMonitor({
     intel?.dispose?.();
     dispatcher?.dispose?.();
     usageReader?.dispose?.();
+    modelRegistryStore?.dispose?.();
+    liveSessionsMonitor?.dispose?.();
   }
 
   return {

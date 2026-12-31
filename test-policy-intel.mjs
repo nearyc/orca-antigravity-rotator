@@ -5580,10 +5580,8 @@ test('main-session-model: probe mapping/fallback/cache, cold-start silence, mode
   assert.match(panelHtml, /仅计外派 Bot \/ worker，不含主会话（主会话另按 ~2 槽消耗计）· 仅软推荐/);
   assert.match(panelHtml, /id="policy-main-model-badge"/);
   assert.match(panelHtml, /主会话在用/);
-  assert.match(panelHtml, /id="policy-rec-active-astra"/);
-  assert.match(panelHtml, /id="policy-rec-active-helium"/);
-  assert.match(panelHtml, /id="policy-rec-active-neon"/);
-  assert.match(panelHtml, /id="policy-rec-active-webneon"/);
+  assert.match(panelHtml, /id="policy-rec-grid"/);
+  assert.match(panelHtml, /policy-rec-item-\$\{m\.id\.toLowerCase\(\)\}/);
   assert.match(panelHtml, /请确认手动覆盖外派并发（不含主会话）/);
 
   // ⑥ Real paneKey format (structured-agent-session-...:<uuid>) resolves masked 32-hex Helium dir; refreshAll forces re-probe; rebinding resets baseline

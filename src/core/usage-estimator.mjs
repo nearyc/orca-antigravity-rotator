@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { DEFAULT_MODEL_REGISTRY, resolveUsageModelEntry } from './model-registry.mjs';
 
 const DAY_MS = 86_400_000;
 const MIN_WEEKLY_TOKENS = 10_000_000;
@@ -398,11 +399,30 @@ function resolveScanString(strings, idx) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-function classifyScanModel(modelName) {
-  const lower = String(modelName ?? '').toLowerCase();
+function classifyScanModel(modelName, modelRegistry = null) {
+  const raw = String(modelName ?? '').trim();
+  if (!raw) return 'other';
+  const entry = resolveUsageModelEntry(modelRegistry || DEFAULT_MODEL_REGISTRY, raw);
+  if (!entry) return 'other';
+  if (entry.matched && entry.id) return entry.id;
+  const lower = raw.toLowerCase();
   if (lower.includes('neon')) return 'neon';
   if (lower.includes('helium')) return 'helium';
-  return 'other';
+  return entry.id || 'other';
+}
+
+function buildUsageModelMeta(bucket, modelRegistry = null, heliumMultiplier = DEFAULT_QUOTA_CALIBRATION.agyHeliumMultiplier) {
+  const reg = modelRegistry && Array.isArray(modelRegistry.models) ? modelRegistry : DEFAULT_MODEL_REGISTRY;
+  const matched = reg.models.find((m) => m.id === bucket || m.legacyKey === bucket);
+  if (matched) {
+    let weight = Number.isFinite(matched.costWeight) ? matched.costWeight : 1;
+    if (matched.id === 'helium' && Number.isFinite(heliumMultiplier) && heliumMultiplier > 0) {
+      weight = Math.round((1 / heliumMultiplier) * 10000) / 10000;
+    }
+    return { label: matched.label || bucket, weight };
+  }
+  if (bucket === 'other') return { label: '其他', weight: 1 };
+  return { label: bucket, weight: 1 };
 }
 
 function statDbWithWal(filePath, hasWal = true) {
@@ -710,6 +730,7 @@ function scanAgyLiveDbs(DatabaseSync, agySessionDirs, {
   at,
   state = null,
   cacheMaxTsByConv = null,
+  modelRegistry = null,
 } = {}) {
   const empty = { anyRootExists: false, usedAny: false, partial: false, liveByConv: new Map(), aliasToConv: new Map() };
   if (!DatabaseSync || !Array.isArray(agySessionDirs) || agySessionDirs.length === 0) return empty;
@@ -827,13 +848,13 @@ function scanAgyLiveDbs(DatabaseSync, agySessionDirs, {
 
         const { inputTokens, outputTokens, thinkingTokens, cacheReadTokens, cacheWriteTokens } = parsed.usage;
         const tokens = inputTokens + outputTokens + thinkingTokens + cacheReadTokens + cacheWriteTokens;
-        const bucket = classifyScanModel(parsed.modelName);
+        const bucket = classifyScanModel(parsed.modelName, modelRegistry);
         const recKey = parsed.requestId
           ? `req:${parsed.requestId}`
           : `ci:${convId}:${rowIdxNum}`;
         const existing = nextRecords.get(recKey);
         if (!existing || tokens >= existing.tokens) {
-          nextRecords.set(recKey, { tsMs, bucket, tokens, inputTokens, cacheReadTokens, cacheWriteTokens });
+          nextRecords.set(recKey, { tsMs, bucket, modelName: parsed.modelName || '', tokens, inputTokens, cacheReadTokens, cacheWriteTokens });
         }
       }
 
@@ -927,7 +948,7 @@ function collectScanCacheFiles(cockpitDir, usageDir, start7dMs) {
  * [5]=msg_hash_hi/exact_turns, [6]=msg_hash_lo/est_turns,
  * [7]=input, [8]=output, [9]=thinking, [10]=cache_read, [11]=cache_write.
  */
-function parseScanCachePayloadByConv(obj, convMap, maxTsByConv, convId = '', { start7dMs = -Infinity, at = Infinity } = {}) {
+function parseScanCachePayloadByConv(obj, convMap, maxTsByConv, convId = '', { start7dMs = -Infinity, at = Infinity, modelRegistry = null } = {}) {
   if (!obj || typeof obj !== 'object') return false;
   const strings = Array.isArray(obj.strings) ? obj.strings : [];
   const container = obj.entry && typeof obj.entry === 'object' ? obj.entry : obj;
@@ -959,7 +980,7 @@ function parseScanCachePayloadByConv(obj, convMap, maxTsByConv, convId = '', { s
       + cacheReadTokens
       + cacheWriteTokens;
     // Cross-replica stable key: no filePath and no volatile row index i.
-    const bucket = classifyScanModel(modelName);
+    const bucket = classifyScanModel(modelName, modelRegistry);
     const key = useT
       ? `t:${row[5]}:${row[6]}`
       : (stableConvId
@@ -972,7 +993,7 @@ function parseScanCachePayloadByConv(obj, convMap, maxTsByConv, convId = '', { s
     }
     const prev = bucketMap.get(key);
     if (!prev || tokens > prev.tokens) {
-      bucketMap.set(key, { tsMs, bucket, tokens, inputTokens, cacheReadTokens, cacheWriteTokens, isTKey: useT });
+      bucketMap.set(key, { tsMs, bucket, modelName, tokens, inputTokens, cacheReadTokens, cacheWriteTokens, isTKey: useT });
     }
     if (stableConvId) {
       const prevMax = maxTsByConv.get(stableConvId) ?? -Infinity;
@@ -1076,7 +1097,7 @@ function mergeCachedConvMaps(targetConvMap, targetMaxTs, fileEntry) {
   }
 }
 
-function readAgyLocalUsage(DatabaseSync, cockpitDir, agySessionDirs, startTodayMs, start7dMs, at, state = null) {
+function readAgyLocalUsage(DatabaseSync, cockpitDir, agySessionDirs, startTodayMs, start7dMs, at, state = null, modelRegistry = null, calibration = DEFAULT_QUOTA_CALIBRATION) {
   const hasCockpitDir = Boolean(cockpitDir && typeof cockpitDir === 'string' && existsSync(cockpitDir));
   const usageDir = hasCockpitDir ? join(cockpitDir, 'antigravity_token_usage') : null;
   const todayKey = localDateKey(at);
@@ -1117,7 +1138,7 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, agySessionDirs, startTodayM
         mergeCachedConvMaps(scanCacheByConv, cacheMaxTsByConv, cached);
         continue;
       }
-      const res = readScanCacheSqlite(DatabaseSync, file.path, { start7dMs, at: Infinity });
+      const res = readScanCacheSqlite(DatabaseSync, file.path, { start7dMs, at: Infinity, modelRegistry });
       if (res.sawAny) scanParsedAny = true;
       if (res.failed) partial = true;
       const entry = {
@@ -1145,6 +1166,7 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, agySessionDirs, startTodayM
     at,
     state,
     cacheMaxTsByConv,
+    modelRegistry,
   });
   if (liveRes.partial) partial = true;
   if (state) state.dayKey = todayKey;
@@ -1183,22 +1205,32 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, agySessionDirs, startTodayM
   let scanWeekTotal = 0;
   let weekNeonTokens = 0;
   let weekHeliumTokens = 0;
+  const todayBucketTokens = new Map();
+  const weekBucketTokens = new Map();
+  const bucketLabels = new Map();
   let liveContributed = false;
 
   const accumulate = (entry) => {
     if (entry.tsMs < start7dMs || entry.tsMs > at) return;
     scanWeekTotal += entry.tokens;
-    if (entry.bucket === 'neon') weekNeonTokens += entry.tokens;
-    else if (entry.bucket === 'helium') weekHeliumTokens += entry.tokens;
+    const effBucket = entry.modelName ? classifyScanModel(entry.modelName, modelRegistry) : entry.bucket;
+    if (effBucket === 'neon') weekNeonTokens += entry.tokens;
+    else if (effBucket === 'helium') weekHeliumTokens += entry.tokens;
+    weekBucketTokens.set(effBucket, (weekBucketTokens.get(effBucket) || 0) + entry.tokens);
 
     if (entry.tsMs >= startTodayMs) {
       scanTodayTotal += entry.tokens;
       scanTodayInput += entry.inputTokens || 0;
       scanTodayCacheRead += entry.cacheReadTokens || 0;
       scanTodayCacheWrite += entry.cacheWriteTokens || 0;
-      if (entry.bucket === 'neon') todayNeonTokens += entry.tokens;
-      else if (entry.bucket === 'helium') todayHeliumTokens += entry.tokens;
+      if (effBucket === 'neon') todayNeonTokens += entry.tokens;
+      else if (effBucket === 'helium') todayHeliumTokens += entry.tokens;
       else todayOtherTokens += entry.tokens;
+      todayBucketTokens.set(effBucket, (todayBucketTokens.get(effBucket) || 0) + entry.tokens);
+      if (!bucketLabels.has(effBucket) && entry.modelName) {
+        const meta = resolveUsageModelEntry(modelRegistry || DEFAULT_MODEL_REGISTRY, entry.modelName);
+        if (meta?.label) bucketLabels.set(effBucket, meta.label);
+      }
     }
   };
 
@@ -1254,6 +1286,23 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, agySessionDirs, startTodayM
       : scanWeekTotal,
   );
 
+  const cal = sanitizeQuotaCalibration(calibration);
+  const mult = cal.agyHeliumMultiplier;
+  const byModel = {};
+  for (const [bucket, rawTok] of todayBucketTokens.entries()) {
+    const tokens = Math.round(rawTok);
+    const meta = buildUsageModelMeta(bucket, modelRegistry, mult);
+    const label = bucketLabels.get(bucket) || meta.label;
+    byModel[bucket] = {
+      label,
+      tokens,
+      weight: meta.weight,
+      equivalentTokens: Math.round(tokens * meta.weight),
+    };
+  }
+  const todayNeonEquivalentTokens = Math.round(todayNeonTokens + todayHeliumTokens / mult);
+  const weekNeonEquivalentTokens = Math.round(weekNeonTokens + weekHeliumTokens / mult);
+
   return {
     available: true,
     partial,
@@ -1264,10 +1313,13 @@ function readAgyLocalUsage(DatabaseSync, cockpitDir, agySessionDirs, startTodayM
     todayCacheHitRate,
     todayNeonTokens: Math.round(todayNeonTokens),
     todayHeliumTokens: Math.round(todayHeliumTokens),
+    todayNeonEquivalentTokens,
     todayOtherTokens: Math.round(todayOtherTokens),
+    byModel,
     weekTotalTokens,
     weekNeonTokens: Math.round(weekNeonTokens),
     weekHeliumTokens: Math.round(weekHeliumTokens),
+    weekNeonEquivalentTokens,
     avgDailyTokens: Math.round(weekTotalTokens / 7),
     updatedAt: at,
   };
@@ -1278,6 +1330,8 @@ export async function readLocalTokenUsage({
   agySessionDirs = null,
   now = Date.now,
   state = null,
+  modelRegistry = null,
+  calibration = DEFAULT_QUOTA_CALIBRATION,
 } = {}) {
   const empty = { codex: { available: false }, antigravity: { available: false } };
   let hasCockpitDir = false;
@@ -1304,7 +1358,7 @@ export async function readLocalTokenUsage({
     codex: hasCockpitDir
       ? readCodexLocalUsage(DatabaseSync, cockpitDir, startTodayMs, start7dMs, at)
       : { available: false },
-    antigravity: readAgyLocalUsage(DatabaseSync, hasCockpitDir ? cockpitDir : null, agySessionDirs, startTodayMs, start7dMs, at, state),
+    antigravity: readAgyLocalUsage(DatabaseSync, hasCockpitDir ? cockpitDir : null, agySessionDirs, startTodayMs, start7dMs, at, state, modelRegistry, calibration),
   };
 }
 
