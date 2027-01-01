@@ -441,6 +441,7 @@ test('panel/index.html inline script parses cleanly, has unique IDs, and include
     'codex-quota-sum',
     'codex-pool-filters',
     'codex-q1-card',
+    'codex-q1-cadence-badge',
     'codex-q1-pool-badge',
     'codex-q1-mode-ondemand',
     'codex-q1-mode-always',
@@ -485,6 +486,10 @@ test('panel/index.html inline script parses cleanly, has unique IDs, and include
   assert.match(html, /syncQ1ModeUi/);
   assert.match(html, /expectedAccountId/);
   assert.match(html, /需先点「立即测智」通过后再入池/);
+  assert.match(html, /<details\s+id="codex-q1-card"[^>]*data-collapse-key="codex-q1-card"[^>]*>/);
+  assert.doesNotMatch(html, /<details\s+id="codex-q1-card"[^>]*\bopen\b/);
+  assert.match(html, /\.q1-history\s*>\s*summary\s*\{[^}]*list-style:\s*none[^}]*display:\s*flex/);
+  assert.match(html, /\.q1-history\s*>\s*summary::-webkit-details-marker\s*\{\s*display:\s*none;\s*\}/);
   for (const [, code] of scriptMatches) {
     new Function(code);
   }

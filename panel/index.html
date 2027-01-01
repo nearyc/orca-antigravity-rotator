@@ -156,14 +156,25 @@
   .filter-pill[aria-pressed="true"] { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
   .account[data-frequent-offender="true"] { border-color: color-mix(in srgb, var(--danger) 72%, var(--border)); box-shadow: inset 3px 0 0 var(--danger), var(--shadow-xs); }
   .alert-strong { border-width: 1.5px; border-color: var(--danger); background: color-mix(in srgb, var(--danger) 11%, var(--card)); color: var(--danger); font-weight: 600; }
-  .q1-card { padding: 9px 11px; gap: 7px; }
+  .q1-card { padding: 0; gap: 0; }
+  .q1-card > summary { flex-wrap: nowrap; cursor: pointer; }
+  .q1-card > .details-body { padding: 9px 11px 11px; gap: 7px; }
+  .q1-summary-title { white-space: nowrap; flex-shrink: 0; }
+  .q1-summary-right { flex-wrap: nowrap; min-width: 0; overflow: hidden; gap: 4px; }
+  .q1-summary-right .badge { white-space: nowrap; flex-shrink: 0; }
+  .q1-summary-cadence { max-width: 116px; overflow: hidden; text-overflow: ellipsis; flex-shrink: 1 !important; }
+  @media (max-width: 430px) { .q1-summary-cadence { display: none; } }
   .q1-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
   .q1-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 8px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border); font-size: 11px; min-width: 0; flex-wrap: wrap; }
   .q1-banner-warn { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: 7px; border: 1px solid color-mix(in srgb, var(--warn) 65%, var(--border)); background: color-mix(in srgb, var(--warn) 12%, var(--card)); color: var(--fg); font-size: 11px; flex-wrap: wrap; }
   .q1-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .q1-history { border: 1px solid var(--border); border-radius: 7px; background: var(--bg); }
-  .q1-history > summary { padding: 5px 8px; font-size: 11px; }
-  .q1-history .details-body { padding: 6px 8px 8px; gap: 5px; }
+  .q1-history { border: 1px solid var(--border); border-radius: 7px; background: var(--bg); overflow: hidden; }
+  .q1-history > summary { list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 8px; font-size: 11px; font-weight: 550; color: var(--fg); cursor: pointer; user-select: none; min-width: 0; flex-wrap: nowrap; }
+  .q1-history > summary::-webkit-details-marker { display: none; }
+  .q1-history > summary:hover { background: var(--accent); }
+  .q1-history > summary .summary-left { white-space: nowrap; flex-shrink: 0; }
+  .q1-history > summary .badge { white-space: nowrap; flex-shrink: 0; }
+  .q1-history .details-body { padding: 6px 8px 8px; gap: 5px; border-top: 1px solid var(--border); }
   .iq-settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 8px; }
   .iq-field { display: grid; gap: 3px; font-size: 11px; color: var(--quiet); min-width: 0; }
   .iq-field input[type="text"], .iq-field input[type="number"] { height: 25px; font-size: 11.5px; padding: 0 7px; }
@@ -720,56 +731,63 @@
       </div>
     </section>
 
-    <section id="codex-q1-card" class="card q1-card" aria-label="q1 保底与号池管理" hidden>
-      <div class="q1-head">
-        <div class="badges">
-          <strong style="font-size:12px;">q1 保底与号池管理</strong>
+    <details id="codex-q1-card" class="card q1-card" data-collapse-key="codex-q1-card" aria-label="q1 保底与号池管理" hidden>
+      <summary>
+        <span class="summary-left"><span class="chev">▸</span><span class="q1-summary-title">q1 保底与号池管理</span></span>
+        <span class="summary-right q1-summary-right">
+          <span id="codex-q1-cadence-badge" class="badge outline number q1-summary-cadence" hidden>—</span>
           <span id="codex-q1-pool-badge" class="badge warn">未绑定</span>
           <span id="codex-q1-status-badge" class="badge">待检测</span>
-          <span id="codex-q1-hit-badge" class="badge number" hidden>—</span>
+        </span>
+      </summary>
+      <div class="details-body">
+        <div class="q1-head">
+          <div class="badges">
+            <span id="codex-q1-hit-badge" class="badge number" hidden>—</span>
+          </div>
+          <span id="codex-q1-checked" class="quiet number">—</span>
         </div>
-        <span id="codex-q1-checked" class="quiet number">—</span>
-      </div>
-      <div id="codex-q1-legacy-warning" class="q1-banner-warn" hidden>
-        <span>已移除本地 :28473 中转代理，请在 Cockpit → 模型供应商 → q1 中将 Base URL 改回真实上游地址。<span id="codex-q1-legacy-current" class="quiet"></span></span>
-        <button id="codex-q1-copy-upstream" class="compact" type="button" disabled>复制上游地址</button>
-      </div>
-      <div class="seg-sm" role="group" aria-label="q1 号池模式">
-        <button id="codex-q1-mode-ondemand" type="button" aria-pressed="true" disabled>按需兜底（见底入池）</button>
-        <button id="codex-q1-mode-always" type="button" aria-pressed="false" disabled>常驻池内（仅降智移出）</button>
-      </div>
-      <div id="codex-q1-thresholds-line" class="quiet number" style="font-size:11px;" hidden>等待号池快照 · 入 ≤1号/&lt;0.25亿 · 退 ≥3号/≥0.75亿</div>
-      <div class="q1-row" style="flex-wrap:nowrap;">
-        <span class="quiet" style="flex-shrink:0;">目标账号</span>
-        <span id="codex-q1-account-short" class="badge outline number" style="flex-shrink:0;">未绑定</span>
-        <select id="codex-q1-account-select" aria-label="选择 q1 API Key 账号" style="flex:1;min-width:0;height:24px;font-size:11.5px;padding:0 6px;" disabled>
-          <option value="">自动发现</option>
-        </select>
-      </div>
-      <div class="q1-row" style="flex-wrap:nowrap;">
-        <label class="quiet" for="codex-q1-card-upstream" style="flex-shrink:0;">测智上游</label>
-        <input id="codex-q1-card-upstream" type="text" placeholder="留空自动读取 Cockpit q1 非回环配置" style="flex:1;min-width:0;height:24px;font-size:11.5px;padding:0 7px;">
-        <button id="codex-q1-card-save-upstream" class="compact" type="button" style="flex-shrink:0;" disabled>保存</button>
-      </div>
-      <div class="q1-actions">
-        <button id="codex-q1-test" class="compact" type="button" disabled>立即测智</button>
-        <button id="codex-q1-return-standby" class="compact" type="button" hidden disabled>退回待命</button>
-        <button id="codex-q1-toggle-pool" class="compact" type="button" disabled>移出号池</button>
-        <button id="codex-q1-refresh-pool" class="ghost compact" type="button" disabled>刷新号池</button>
-        <label class="toggle" style="margin-left:auto;"><input id="codex-q1-card-enabled" type="checkbox" disabled><span>自动移入移出</span></label>
-      </div>
-      <span id="codex-q1-meta" class="quiet"></span>
-      <details id="codex-q1-history" class="q1-history" data-collapse-key="codex-q1-history">
-        <summary>
-          <span class="summary-left"><span class="chev">▸</span><span>检测日志</span></span>
-          <span id="codex-q1-history-count" class="badge number">0</span>
-        </summary>
-        <div class="details-body">
-          <p id="codex-q1-history-empty" class="quiet">暂无检测或号池移入移出记录。</p>
-          <ul id="codex-q1-history-list" class="history-list" hidden></ul>
+        <div id="codex-q1-legacy-warning" class="q1-banner-warn" hidden>
+          <span>已移除本地 :28473 中转代理，请在 Cockpit → 模型供应商 → q1 中将 Base URL 改回真实上游地址。<span id="codex-q1-legacy-current" class="quiet"></span></span>
+          <button id="codex-q1-copy-upstream" class="compact" type="button" disabled>复制上游地址</button>
         </div>
-      </details>
-    </section>
+        <div class="seg-sm" role="group" aria-label="q1 号池模式">
+          <button id="codex-q1-mode-ondemand" type="button" aria-pressed="true" disabled>按需兜底（见底入池）</button>
+          <button id="codex-q1-mode-always" type="button" aria-pressed="false" disabled>常驻池内（仅降智移出）</button>
+        </div>
+        <div id="codex-q1-thresholds-line" class="quiet number" style="font-size:11px;" hidden>等待号池快照 · 入 ≤1号/&lt;0.25亿 · 退 ≥3号/≥0.75亿</div>
+        <div class="q1-row" style="flex-wrap:nowrap;">
+          <span class="quiet" style="flex-shrink:0;">目标账号</span>
+          <span id="codex-q1-account-short" class="badge outline number" style="flex-shrink:0;">未绑定</span>
+          <select id="codex-q1-account-select" aria-label="选择 q1 API Key 账号" style="flex:1;min-width:0;height:24px;font-size:11.5px;padding:0 6px;" disabled>
+            <option value="">自动发现</option>
+          </select>
+        </div>
+        <div class="q1-row" style="flex-wrap:nowrap;">
+          <label class="quiet" for="codex-q1-card-upstream" style="flex-shrink:0;">测智上游</label>
+          <input id="codex-q1-card-upstream" type="text" placeholder="留空自动读取 Cockpit q1 非回环配置" style="flex:1;min-width:0;height:24px;font-size:11.5px;padding:0 7px;">
+          <button id="codex-q1-card-save-upstream" class="compact" type="button" style="flex-shrink:0;" disabled>保存</button>
+        </div>
+        <div class="q1-actions">
+          <button id="codex-q1-test" class="compact" type="button" disabled>立即测智</button>
+          <button id="codex-q1-return-standby" class="compact" type="button" hidden disabled>退回待命</button>
+          <button id="codex-q1-toggle-pool" class="compact" type="button" disabled>移出号池</button>
+          <button id="codex-q1-refresh-pool" class="ghost compact" type="button" disabled>刷新号池</button>
+          <label class="toggle" style="margin-left:auto;"><input id="codex-q1-card-enabled" type="checkbox" disabled><span>自动移入移出</span></label>
+        </div>
+        <span id="codex-q1-meta" class="quiet"></span>
+        <details id="codex-q1-history" class="q1-history" data-collapse-key="codex-q1-history">
+          <summary>
+            <span class="summary-left"><span class="chev">▸</span><span>检测日志</span></span>
+            <span id="codex-q1-history-count" class="badge number">0</span>
+          </summary>
+          <div class="details-body">
+            <p id="codex-q1-history-empty" class="quiet">暂无检测或号池移入移出记录。</p>
+            <ul id="codex-q1-history-list" class="history-list" hidden></ul>
+          </div>
+        </details>
+      </div>
+    </details>
 
     <details id="codex-settings" class="card" data-collapse-key="codex-settings">
       <summary>
@@ -5028,6 +5046,14 @@
       if (minM >= 60 && maxM >= 60 && minM % 60 === 0 && maxM % 60 === 0) return `${minM / 60}~${maxM / 60}h`;
       return `${minM}~${maxM}m`;
     };
+    const cadBadge = $('codex-q1-cadence-badge');
+    if (cadBadge) {
+      const cad = q1.cadence;
+      const cadText = cad ? `${cad.label || cad.tier} ${fmtQ1Range(cad.minMinutes, cad.maxMinutes)}`.trim() : '';
+      cadBadge.hidden = !cadText;
+      cadBadge.textContent = cadText || '—';
+      cadBadge.title = cad?.reason || '';
+    }
     const threshLine = $('codex-q1-thresholds-line');
     if (threshLine) {
       const cad = q1.cadence;
