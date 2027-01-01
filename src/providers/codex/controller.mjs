@@ -762,13 +762,23 @@ export function createCodexController(orca, {
       nextRecoveryLabel: recoveryLabel,
     };
 
-    const q1Blocked = Boolean(q1Snap?.gptBlocked || q1Snap?.status === 'blocked' || q1Snap?.inPool === false);
+    const q1Blocked = Boolean(
+      q1Snap?.gptBlocked ||
+      q1Snap?.status === 'blocked' ||
+      q1Snap?.inPool === false ||
+      q1Snap?.poolPaused === true,
+    );
+    const q1StatusText = q1Snap?.pendingPoolAction === 'remove' && q1Snap?.inPool === true
+      ? 'q1 降智但移出号池失败（仍在池中，重试中）'
+      : q1Snap?.poolPaused === true && q1Snap?.inPool === true
+        ? 'q1 已在号池中暂停，不可保底'
+        : 'q1 保底已移出号池';
     const noFallbackLowAlert = cockpitManaged && q1Blocked && (poolAvailableOAuthCount <= 2 || fiveHourTotal < 150)
       ? {
           active: true,
           poolAvailableOAuthCount,
           fiveHourTotal,
-          message: `q1 保底已移出号池，且托管池仅剩 ${poolAvailableOAuthCount} 个可用 OAuth（5h 汇总 ${fiveHourTotal}%），请立即关注或补充账号！`,
+          message: `${q1StatusText}，且托管池仅剩 ${poolAvailableOAuthCount} 个可用 OAuth（5h 汇总 ${fiveHourTotal}%），请立即关注或补充账号！`,
         }
       : null;
     if (noFallbackLowAlert && at - lowCapacityNotifiedAt >= LOW_CAPACITY_ALERT_COOLDOWN_MS) {
@@ -1630,6 +1640,11 @@ export function createCodexController(orca, {
         }
       }
       if (disposed || !(await readAccounts(true, forceQuota))) return;
+      if (!disposed && q1Monitor?.refreshPoolStateIfStale) {
+        try {
+          await q1Monitor.refreshPoolStateIfStale(forceQuota ? 0 : 15_000);
+        } catch { /* Non-fatal; q1Monitor already records sanitized errors. */ }
+      }
       if (checkAuto && prefs.autoRedeemExpiringCredit && !saving && !disposed) {
         const atRedeem = now();
         const rankedForCredits = rankAccounts(raw, atRedeem, rankingOptions());

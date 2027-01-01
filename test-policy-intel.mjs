@@ -53,6 +53,8 @@ const PASS_Q1 = {
   gptBlocked: false,
   status: 'ok',
   inPool: true,
+  poolPaused: false,
+  poolRoutable: true,
   accountId: 'codex_apikey_demo1',
   legacyProxyUrlDetected: false,
   lastCheckedAt: BASE_NOW,
@@ -3885,19 +3887,23 @@ test('intel-sprint-fix 5: q1 near_miss stays healthy (never q1_near_miss/有重�
 test('q1-health-matrix: 4-cell truth table for Codex pool vs q1 fallback and independent AGY low watermark', () => {
   const agyOk = makeState([makeAccount('g1', 80, 80, { planType: 'Google AI Pro' })]);
   const agyLow = makeState([makeAccount('g1', 12, 80, { planType: 'Google AI Pro' })]);
-  const q1Ok = { gptBlocked: false, status: 'ok', inPool: true, accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: false, lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'pass', totalValid: 10, totalDegraded: 0, hitRate: 1 } };
-  const q1Near = { gptBlocked: false, status: 'near_miss', inPool: true, accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: false, lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'near_miss', totalValid: 10, totalDegraded: 1, hitRate: 0.9 } };
-  const q1Blocked = { gptBlocked: true, status: 'blocked', inPool: false, accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: false, lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'fail', totalValid: 10, totalDegraded: 5, hitRate: 0.5 } };
-  const q1Removed = { gptBlocked: true, status: 'ok', inPool: false, accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: false, lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'pass', totalValid: 10, totalDegraded: 0, hitRate: 1 } };
-  const q1Legacy = { gptBlocked: false, status: 'ok', inPool: true, accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: true, lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'pass', totalValid: 10, totalDegraded: 0, hitRate: 1 } };
-  const q1Unknown = { gptBlocked: false, status: 'unknown', inPool: true, accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: false, lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'inconclusive', totalValid: 0, totalErrors: 2 } };
+  const q1Ok = { gptBlocked: false, status: 'ok', inPool: true, poolPaused: false, poolRoutable: true, accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: false, lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'pass', totalValid: 10, totalDegraded: 0, hitRate: 1 } };
+  const q1Near = { gptBlocked: false, status: 'near_miss', inPool: true, poolPaused: false, poolRoutable: true, accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: false, lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'near_miss', totalValid: 10, totalDegraded: 1, hitRate: 0.9 } };
+  const q1Blocked = { gptBlocked: true, status: 'blocked', inPool: false, poolPaused: null, poolRoutable: false, accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: false, lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'fail', totalValid: 10, totalDegraded: 5, hitRate: 0.5 } };
+  const q1Removed = { gptBlocked: true, status: 'ok', inPool: false, poolPaused: null, poolRoutable: false, accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: false, lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'pass', totalValid: 10, totalDegraded: 0, hitRate: 1 } };
+  const q1Paused = { gptBlocked: true, status: 'ok', inPool: true, poolPaused: true, poolRoutable: false, accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: false, lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'pass', totalValid: 10, totalDegraded: 0, hitRate: 1 } };
+  const q1Legacy = { gptBlocked: false, status: 'ok', inPool: true, poolPaused: false, poolRoutable: true, accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: true, lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'pass', totalValid: 10, totalDegraded: 0, hitRate: 1 } };
+  const q1Unknown = { gptBlocked: false, status: 'unknown', inPool: true, poolPaused: false, poolRoutable: true, accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: false, lastCheckedAt: BASE_NOW, lastSummary: { outcome: 'inconclusive', totalValid: 0, totalErrors: 2 } };
 
-  assert.equal(hasHealthyQ1Fallback({ status: 'ok', inPool: true, legacyProxyUrlDetected: false, gptBlocked: false }), true);
-  assert.equal(hasHealthyQ1Fallback({ status: 'near_miss', inPool: true, legacyProxyUrlDetected: false, gptBlocked: false }), true);
-  assert.equal(hasHealthyQ1Fallback({ status: 'blocked', inPool: true, legacyProxyUrlDetected: false, gptBlocked: true }), false);
-  assert.equal(hasHealthyQ1Fallback({ status: 'ok', inPool: false, legacyProxyUrlDetected: false, gptBlocked: false }), false);
-  assert.equal(hasHealthyQ1Fallback({ status: 'ok', inPool: true, legacyProxyUrlDetected: true, gptBlocked: false }), false);
-  assert.equal(hasHealthyQ1Fallback({ status: 'unknown', inPool: true, legacyProxyUrlDetected: false, gptBlocked: false }), false);
+  assert.equal(hasHealthyQ1Fallback({ status: 'ok', inPool: true, poolPaused: false, poolRoutable: true, legacyProxyUrlDetected: false, gptBlocked: false }), true);
+  assert.equal(hasHealthyQ1Fallback({ status: 'near_miss', inPool: true, poolPaused: false, poolRoutable: true, legacyProxyUrlDetected: false, gptBlocked: false }), true);
+  assert.equal(hasHealthyQ1Fallback({ status: 'blocked', inPool: true, poolPaused: false, poolRoutable: true, legacyProxyUrlDetected: false, gptBlocked: true }), false);
+  assert.equal(hasHealthyQ1Fallback({ status: 'ok', inPool: false, poolPaused: null, poolRoutable: false, legacyProxyUrlDetected: false, gptBlocked: false }), false);
+  assert.equal(hasHealthyQ1Fallback({ status: 'ok', inPool: true, poolPaused: true, poolRoutable: false, legacyProxyUrlDetected: false, gptBlocked: false }), false);
+  assert.equal(hasHealthyQ1Fallback({ status: 'ok', inPool: true, poolPaused: false, poolRoutable: false, legacyProxyUrlDetected: false, gptBlocked: false }), false);
+  assert.equal(hasHealthyQ1Fallback({ status: 'ok', inPool: null, poolPaused: null, poolRoutable: false, legacyProxyUrlDetected: false, gptBlocked: false }), false);
+  assert.equal(hasHealthyQ1Fallback({ status: 'ok', inPool: true, poolPaused: false, poolRoutable: true, legacyProxyUrlDetected: true, gptBlocked: false }), false);
+  assert.equal(hasHealthyQ1Fallback({ status: 'unknown', inPool: true, poolPaused: false, poolRoutable: true, legacyProxyUrlDetected: false, gptBlocked: false }), false);
 
   // ① Pool normal + q1 blocked -> healthy (retains highlight warning)
   const cNormalBlocked = evaluatePoolMonitor({
@@ -3938,8 +3944,8 @@ test('q1-health-matrix: 4-cell truth table for Codex pool vs q1 fallback and ind
     assert.ok(cZeroFallback.highlights.some((h) => h.includes('Codex 号池偏低（q1 正常保底）')));
   }
 
-  // ④ Pool low (still usable > 0) + q1 blocked / removed / legacy / unknown -> degraded
-  for (const [label, q1] of [['blocked', q1Blocked], ['removed', q1Removed], ['legacy', q1Legacy], ['unknown', q1Unknown]]) {
+  // ④ Pool low (still usable > 0) + q1 blocked / removed / paused / legacy / unknown -> degraded
+  for (const [label, q1] of [['blocked', q1Blocked], ['removed', q1Removed], ['paused', q1Paused], ['legacy', q1Legacy], ['unknown', q1Unknown]]) {
     const cLowNoFallback = evaluatePoolMonitor({
       codexState: makeState([makeAccount('c1', 15, 80, { planType: 'plus' })], { q1 }),
       antigravityState: agyOk,

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
@@ -43,28 +44,83 @@ export function defaultCockpitAccountGroupsPath(opts = {}) {
 
 const CODEX_ACCOUNT_GROUPS_SCOPE = 'codex_account_groups.json';
 
+function isLoopbackHostname(rawHost) {
+  const host = String(rawHost || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!host) return false;
+  return host === 'localhost'
+    || host.endsWith('.localhost')
+    || /^127\./.test(host)
+    || host === '0.0.0.0'
+    || host === '::1'
+    || host === '[::1]'
+    || host === '::'
+    || host === '[::]'
+    || /^\[?::ffff:127\./i.test(host)
+    || /^\[?::ffff:7f[0-9a-f]{2}:/i.test(host);
+}
+
+/**
+ * Unified pure validator for q1 upstream Base URLs across migration, setConfig, and check execution.
+ * Strictly allows only http(s) URLs with non-loopback hosts and NO userinfo, query string, or hash fragment.
+ */
+export function validateUpstreamBaseUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') {
+    return { ok: false, code: 'empty_upstream_url', reason: '未配置上游 Base URL' };
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { ok: false, code: 'empty_upstream_url', reason: '未配置上游 Base URL' };
+  }
+  if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) {
+    return { ok: false, code: 'invalid_upstream_url', reason: '上游 Base URL 含非法空白或控制字符' };
+  }
+  if (!/^https?:\/\//i.test(trimmed)) {
+    return { ok: false, code: 'invalid_upstream_url', reason: '上游 Base URL 必须以 http:// 或 https:// 开头' };
+  }
+  if (trimmed.includes('?') || trimmed.includes('#')) {
+    return { ok: false, code: 'unsafe_upstream_url', reason: '上游 Base URL 不允许包含查询参数（?）或片段（#）' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, code: 'invalid_upstream_url', reason: '上游 Base URL 格式无效' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, code: 'invalid_upstream_url', reason: '上游 Base URL 仅支持 http/https 协议' };
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return { ok: false, code: 'unsafe_upstream_url', reason: '上游 Base URL 不允许包含凭据、查询参数或片段' };
+  }
+  // Reject bare empty auth delimiter like https://@host or https://user:@host.
+  const authority = trimmed.replace(/^https?:\/\//i, '').split('/')[0] || '';
+  if (authority.includes('@')) {
+    return { ok: false, code: 'unsafe_upstream_url', reason: '上游 Base URL 不允许包含凭据信息' };
+  }
+  if (!parsed.hostname || isLoopbackHostname(parsed.hostname)) {
+    return { ok: false, code: 'loopback_upstream_forbidden', reason: '禁止使用本地回环地址作为 q1 上游 Base URL' };
+  }
+  return {
+    ok: true,
+    code: null,
+    normalizedUrl: parsed.toString().replace(/\/+$/, ''),
+    origin: parsed.origin,
+  };
+}
+
 export function isLoopbackHttpUrl(rawUrl) {
   if (typeof rawUrl !== 'string') return false;
   const trimmed = rawUrl.trim();
   if (!/^https?:\/\//i.test(trimmed)) return false;
   try {
-    const host = new URL(trimmed).hostname.toLowerCase();
-    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+    return isLoopbackHostname(new URL(trimmed).hostname);
   } catch {
     return false;
   }
 }
 
 export function isNonLoopbackHttpUrl(rawUrl) {
-  if (typeof rawUrl !== 'string') return false;
-  const trimmed = rawUrl.trim();
-  if (!/^https?:\/\//i.test(trimmed)) return false;
-  try {
-    const host = new URL(trimmed).hostname.toLowerCase();
-    return Boolean(host) && host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]';
-  } catch {
-    return false;
-  }
+  return validateUpstreamBaseUrl(rawUrl).ok;
 }
 
 function sanitizeBaseUrlSummary(rawUrl) {
@@ -82,23 +138,60 @@ function sanitizeBaseUrlSummary(rawUrl) {
   }
 }
 
+function extractProviderApiKey(entry) {
+  if (!entry || !Array.isArray(entry.apiKeys)) return null;
+  for (const item of entry.apiKeys) {
+    const candidate = typeof item === 'string'
+      ? item.trim()
+      : typeof item?.apiKey === 'string'
+        ? item.apiKey.trim()
+        : '';
+    if (candidate) return candidate;
+  }
+  return null;
+}
+
 /**
- * Strictly read-only inspection of the active `q1` provider in `codex_model_providers.json`.
- * Detects whether `q1.baseUrl` still points to a loopback address (legacy local proxy migration check).
- * NEVER reads, returns, or logs `apiKey`/`apiKeys` or URL query credentials.
+ * Atomically reads the single active `q1` record from `codex_model_providers.json` in ONE read
+ * so auto mode always pairs `(baseUrl, apiKey, fingerprint)` from the exact same provider snapshot.
+ * `apiKey` is strictly in-memory; NEVER pass the returned object directly to storage/logs/snapshots.
  */
-export function readQ1ProviderInfo(providersPath = defaultCockpitProvidersPath()) {
+export function readQ1ProviderSnapshot(providersPath = defaultCockpitProvidersPath()) {
   if (!providersPath) {
-    return { found: false, currentBaseUrl: null, cockpitBaseUrl: null, legacyProxyUrlDetected: false };
+    return {
+      found: false,
+      baseUrl: null,
+      cockpitBaseUrl: null,
+      legacyProxyUrlDetected: false,
+      baseUrlValidation: { ok: false, code: 'missing_upstream_url', reason: '未找到 Cockpit q1 供应商配置' },
+      apiKey: null,
+      fingerprint: 'missing',
+    };
   }
   let parsed;
   try {
     parsed = JSON.parse(readFileSync(providersPath, 'utf8'));
   } catch {
-    return { found: false, currentBaseUrl: null, cockpitBaseUrl: null, legacyProxyUrlDetected: false };
+    return {
+      found: false,
+      baseUrl: null,
+      cockpitBaseUrl: null,
+      legacyProxyUrlDetected: false,
+      baseUrlValidation: { ok: false, code: 'missing_upstream_url', reason: '未读取到 Cockpit q1 供应商配置' },
+      apiKey: null,
+      fingerprint: 'unreadable',
+    };
   }
   if (!Array.isArray(parsed)) {
-    return { found: false, currentBaseUrl: null, cockpitBaseUrl: null, legacyProxyUrlDetected: false };
+    return {
+      found: false,
+      baseUrl: null,
+      cockpitBaseUrl: null,
+      legacyProxyUrlDetected: false,
+      baseUrlValidation: { ok: false, code: 'missing_upstream_url', reason: 'Cockpit 供应商配置格式无效' },
+      apiKey: null,
+      fingerprint: 'invalid',
+    };
   }
   const entry = parsed.find((item) =>
     item && typeof item === 'object' &&
@@ -106,15 +199,49 @@ export function readQ1ProviderInfo(providersPath = defaultCockpitProvidersPath()
     typeof item.name === 'string' &&
     item.name.trim().toLowerCase() === 'q1');
   if (!entry) {
-    return { found: false, currentBaseUrl: null, cockpitBaseUrl: null, legacyProxyUrlDetected: false };
+    return {
+      found: false,
+      baseUrl: null,
+      cockpitBaseUrl: null,
+      legacyProxyUrlDetected: false,
+      baseUrlValidation: { ok: false, code: 'missing_upstream_url', reason: '未在 Cockpit 中找到 q1 供应商' },
+      apiKey: null,
+      fingerprint: 'not_found',
+    };
   }
-  const currentBaseUrl = sanitizeBaseUrlSummary(entry.baseUrl);
-  const legacyProxyUrlDetected = Boolean(entry.baseUrl && isLoopbackHttpUrl(entry.baseUrl));
+  const rawBaseUrl = typeof entry.baseUrl === 'string' ? entry.baseUrl.trim() : '';
+  const baseUrlValidation = validateUpstreamBaseUrl(rawBaseUrl);
+  const cockpitBaseUrl = sanitizeBaseUrlSummary(rawBaseUrl);
+  const legacyProxyUrlDetected = Boolean(rawBaseUrl && isLoopbackHttpUrl(rawBaseUrl));
+  const apiKey = extractProviderApiKey(entry);
+  const fingerprint = createHash('sha256')
+    .update(`${rawBaseUrl}\0${apiKey || ''}`)
+    .digest('hex')
+    .slice(0, 16);
   return {
     found: true,
-    currentBaseUrl,
-    cockpitBaseUrl: currentBaseUrl,
+    baseUrl: baseUrlValidation.ok ? baseUrlValidation.normalizedUrl : null,
+    cockpitBaseUrl,
     legacyProxyUrlDetected,
+    baseUrlValidation,
+    apiKey,
+    fingerprint,
+  };
+}
+
+/**
+ * Strictly read-only inspection of the active `q1` provider in `codex_model_providers.json`.
+ * Detects whether `q1.baseUrl` still points to a loopback address (legacy local proxy migration check).
+ * NEVER reads, returns, or logs `apiKey`/`apiKeys` or URL query credentials.
+ */
+export function readQ1ProviderInfo(providersPath = defaultCockpitProvidersPath()) {
+  const snap = readQ1ProviderSnapshot(providersPath);
+  return {
+    found: snap.found,
+    currentBaseUrl: snap.cockpitBaseUrl,
+    cockpitBaseUrl: snap.cockpitBaseUrl,
+    legacyProxyUrlDetected: snap.legacyProxyUrlDetected,
+    baseUrlErrorCode: snap.baseUrlValidation.ok ? null : snap.baseUrlValidation.code,
   };
 }
 

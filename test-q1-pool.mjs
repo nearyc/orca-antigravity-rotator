@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { hasHealthyQ1Fallback } from './src/core/concurrency-policy.mjs';
+import { hasHealthyQ1Fallback, summarizePlatformPool } from './src/core/concurrency-policy.mjs';
 import { findLatestLmfpdPackageDir, loadLmfpdExports, runBoundedSamples } from './src/providers/codex/lmfpd-batch-runner.mjs';
 import {
   defaultRunLmfpdBatch,
@@ -22,6 +22,9 @@ import {
   evaluateQ1Round,
   readQ1ApiKey,
   readQ1ProviderInfo,
+  readQ1ProviderSnapshot,
+  sanitizeSafeErrorMessage,
+  validateUpstreamBaseUrl,
 } from './src/worker.mjs';
 
 const NOW = 1_800_000_000_000;
@@ -181,6 +184,7 @@ test('readQ1ProviderInfo detects legacy loopback proxy URL without exposing secr
     currentBaseUrl: null,
     cockpitBaseUrl: null,
     legacyProxyUrlDetected: false,
+    baseUrlErrorCode: 'missing_upstream_url',
   });
 
   writeFileSync(providersPath, JSON.stringify([
@@ -523,7 +527,9 @@ test('q1Monitor auto-prefills non-loopback upstream URL, ignores loopback, and f
   });
   t.after(() => monPrefill.dispose());
   await monPrefill.ready;
-  assert.equal(monPrefill.snapshot().config.upstreamBaseUrl, 'https://api.example.com/v1');
+  assert.equal(monPrefill.snapshot().upstreamMode, 'auto');
+  assert.equal(monPrefill.snapshot().config.upstreamBaseUrl, '');
+  assert.equal(monPrefill.snapshot().cockpitBaseUrl, 'https://api.example.com/v1');
   assert.equal(monPrefill.snapshot().legacyProxyUrlDetected, false);
 
   const monLoopback = createQ1Monitor({
@@ -679,5 +685,396 @@ test('batch_error shortens nextCheckAt to 10-15 minutes without removing q1 from
   assert.equal(cli.memberMap.has(keyId), true);
   const deltaMin = (monitor.snapshot().nextCheckAt - clock) / MIN;
   assert.ok(deltaMin >= 10 && deltaMin <= 15);
-  assert.ok(logs.some((l) => l.message.includes('q1 测智异常（不误封）') && l.message.includes('signal=SIGTERM')));
+  assert.ok(logs.some((l) => l.message.includes('q1 测智异常（不误封）') && l.message.includes('LMFPD_TIMEOUT')));
+});
+
+// ==================== L1 R2 Counterexample Tests (P1-1 ~ P1-8) ====================
+
+test('R2 P1-1: in-flight check completing after manualBlock is discarded (never calls add, stays blocked & out of pool)', async (t) => {
+  const keyId = 'codex_apikey_epoch_1';
+  const cli = makeFakePoolCli({
+    accounts: [{ id: keyId, email: 'api-key-ep', plan: 'API_KEY', tags: '' }],
+    initialMembers: [keyId],
+  });
+  let resolveBatch;
+  const batchStarted = new Promise((res) => {
+    var mark = res;
+    globalThis.__q1MarkStarted = mark;
+  });
+  const batchPromise = new Promise((res) => { resolveBatch = res; });
+  const logs = [];
+  const monitor = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': { boundAccountId: keyId, status: 'blocked', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
+    }),
+    cockpitCli: cli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => NOW,
+    random: () => 0,
+    onLog: (e) => logs.push(e),
+    runBatch: async () => {
+      globalThis.__q1MarkStarted();
+      return batchPromise;
+    },
+  });
+  t.after(() => { delete globalThis.__q1MarkStarted; monitor.dispose(); });
+  await monitor.ready;
+  assert.equal(monitor.snapshot().inPool, false);
+
+  const checkPromise = monitor.runCheck({ manual: true });
+  await batchStarted;
+
+  // User manually confirms block while the recovery check is still in flight.
+  cli.memberMap.set(keyId, { accountId: keyId, mode: 'codex', paused: false, sourceAccountId: null });
+  const manualRes = await monitor.manualBlock();
+  assert.equal(manualRes.success, true);
+  assert.equal(monitor.snapshot().inPool, false);
+  assert.equal(monitor.snapshot().status, 'blocked');
+
+  // Old in-flight batch returns ALL PASS -> MUST be discarded!
+  resolveBatch(Array.from({ length: 5 }, () => ({ prediction: 'gpt-6.3-astra', firstByteMs: 500 })));
+  const staleRes = await checkPromise;
+  assert.equal(staleRes.discarded, true);
+  assert.equal(cli.calls.filter((c) => c.op === 'addApiServiceMembers').length, 0);
+  assert.equal(monitor.snapshot().status, 'blocked');
+  assert.equal(monitor.snapshot().inPool, false);
+  assert.ok(logs.some((l) => l.message.includes('已丢弃')));
+});
+
+test('R2 P1-2: switching accountId from blocked A to healthy B wipes state and never removes B', async (t) => {
+  const idA = 'codex_apikey_old_a';
+  const idB = 'codex_apikey_new_b';
+  const cli = makeFakePoolCli({
+    accounts: [
+      { id: idA, email: 'a', plan: 'API_KEY', tags: '' },
+      { id: idB, email: 'b', plan: 'API_KEY', tags: '' },
+    ],
+    initialMembers: [idB],
+  });
+  const monitor = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: idA,
+        status: 'blocked',
+        pendingPoolAction: 'remove',
+        blockedAt: NOW - 1000,
+        lastPoolActionError: 'old err',
+        config: { enabled: true, accountId: idA, upstreamBaseUrl: 'https://api.example.com/v1' },
+      },
+    }),
+    cockpitCli: cli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => NOW,
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+
+  const sw = await monitor.setConfig({ accountId: idB });
+  assert.equal(sw.success, true);
+  assert.equal(cli.calls.filter((c) => c.op === 'removeApiServiceMembers').length, 0);
+  const snap = monitor.snapshot();
+  assert.equal(snap.boundAccountId, idB);
+  assert.equal(snap.status, 'unknown');
+  assert.equal(snap.pendingPoolAction, null);
+  assert.equal(snap.blockedAt, null);
+  assert.equal(snap.poolActionError, null);
+  assert.equal(snap.inPool, true);
+  assert.equal(cli.memberMap.has(idB), true);
+});
+
+test('R2 P1-3: empty/non-JSON/non-array members throw; timeout sets inPool=null; paused member fails hasHealthyQ1Fallback', async (t) => {
+  for (const stdout of ['', '   ', 'not-json', '{}', 'null', '{"foo":1}']) {
+    const badCli = createCockpitCli({
+      cliPath: 'mock-cli.exe',
+      execCli: async () => ({ stdout }),
+    });
+    await assert.rejects(() => badCli.listApiServiceMembers(), /CLI_EMPTY_OUTPUT|CLI_INVALID_JSON|CLI_INVALID_MEMBERS/);
+  }
+
+  const keyId = 'codex_apikey_pause_1';
+  const cli = makeFakePoolCli({
+    accounts: [{ id: keyId, email: 'p', plan: 'API_KEY', tags: '' }],
+    initialMembers: [{ accountId: keyId, mode: 'codex', paused: true }],
+  });
+  const monitor = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': { boundAccountId: keyId, status: 'ok', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
+    }),
+    cockpitCli: cli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => NOW,
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+
+  assert.equal(monitor.snapshot().inPool, true);
+  assert.equal(monitor.snapshot().poolPaused, true);
+  assert.equal(monitor.snapshot().poolRoutable, false);
+  assert.equal(hasHealthyQ1Fallback(monitor.snapshot()), false);
+
+  // Now simulate members timeout -> inPool MUST become null (never retain old true!).
+  const timeoutCli = makeFakePoolCli({
+    accounts: [{ id: keyId, email: 'p', plan: 'API_KEY', tags: '' }],
+    initialMembers: [keyId],
+    failMembers: Object.assign(new Error('Command failed'), { killed: true, signal: 'SIGTERM' }),
+  });
+  const monTimeout = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': { boundAccountId: keyId, status: 'ok', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
+    }),
+    cockpitCli: timeoutCli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => NOW,
+  });
+  t.after(() => monTimeout.dispose());
+  await monTimeout.ready;
+  assert.equal(monTimeout.snapshot().inPool, null);
+  assert.equal(monTimeout.snapshot().poolPaused, null);
+  assert.equal(monTimeout.snapshot().poolRoutable, false);
+  assert.equal(hasHealthyQ1Fallback(monTimeout.snapshot()), false);
+});
+
+test('R2 P1-4: pendingPoolAction retries failed remove and failed add without lying about status', async (t) => {
+  let clock = NOW;
+  const keyId = 'codex_apikey_pending_1';
+  let failRemove = true;
+  let failAdd = true;
+  const memberMap = new Map([[keyId, { accountId: keyId, mode: 'codex', paused: false, sourceAccountId: null }]]);
+  const cli = {
+    isAvailable: () => true,
+    async listAccounts() { return [{ id: keyId, email: 'k', plan: 'API_KEY', tags: '' }]; },
+    async listApiServiceMembers() { return [...memberMap.values()]; },
+    async removeApiServiceMembers(ids) {
+      if (failRemove) throw new Error('REMOVE_BUSY');
+      for (const id of ids) memberMap.delete(id);
+      return { ok: true };
+    },
+    async addApiServiceMembers(ids) {
+      if (failAdd) throw new Error('ADD_BUSY');
+      for (const id of ids) memberMap.set(id, { accountId: id, mode: 'codex', paused: false, sourceAccountId: null });
+      return { ok: true };
+    },
+  };
+  const badRound = () => Array.from({ length: 5 }, () => ({ prediction: 'gpt-5.6-luna', firstByteMs: 500 }));
+  const passRound = () => Array.from({ length: 5 }, () => ({ prediction: 'gpt-6.3-astra', firstByteMs: 500 }));
+  const queue = [badRound(), badRound(), badRound()];
+  const monitor = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': { boundAccountId: keyId, status: 'ok', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
+    }),
+    cockpitCli: cli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => clock,
+    random: () => 0,
+    runBatch: async () => queue.shift() || passRound(),
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+
+  // 1. Degraded confirmed but remove fails -> pendingPoolAction='remove', inPool still true, summary NEVER says 已移出!
+  await monitor.runCheck({ manual: true });
+  assert.equal(monitor.snapshot().status, 'blocked');
+  assert.equal(monitor.snapshot().pendingPoolAction, 'remove');
+  assert.equal(monitor.snapshot().inPool, true);
+  assert.match(monitor.snapshot().summary, /移出失败/);
+  assert.doesNotMatch(monitor.snapshot().summary, /已移出/);
+  const poolEval = summarizePlatformPool('codex', { checkedAt: clock, accounts: [], q1: monitor.snapshot() }, clock);
+  assert.match(poolEval.q1.summary, /移出失败/);
+  assert.doesNotMatch(poolEval.q1.summary, /已移出/);
+
+  // 2. Retry after 2m succeeds -> removes from pool and clears pendingPoolAction.
+  failRemove = false;
+  clock += 3 * MIN;
+  await monitor.runTick();
+  assert.equal(monitor.snapshot().inPool, false);
+  assert.equal(monitor.snapshot().pendingPoolAction, null);
+
+  // 3. Recovery passes 2x5 but add fails -> stays blocked + pendingPoolAction='add', then retries and re-adds!
+  queue.push(passRound(), passRound());
+  await monitor.runCheck({ manual: true });
+  assert.equal(monitor.snapshot().status, 'blocked');
+  assert.equal(monitor.snapshot().pendingPoolAction, 'add');
+  assert.equal(monitor.snapshot().inPool, false);
+
+  failAdd = false;
+  clock += 3 * MIN;
+  await monitor.runTick();
+  assert.equal(monitor.snapshot().status, 'ok');
+  assert.equal(monitor.snapshot().pendingPoolAction, null);
+  assert.equal(monitor.snapshot().inPool, true);
+});
+
+test('R2 P1-5: recovery requires >= 2 full-sample clean rounds (even when normalRounds=1) and refuses partial timeouts', async (t) => {
+  const keyId = 'codex_apikey_rec_strict';
+  const cli = makeFakePoolCli({
+    accounts: [{ id: keyId, email: 'k', plan: 'API_KEY', tags: '' }],
+    initialMembers: [],
+  });
+  let callIndex = 0;
+  const rounds = [
+    // Attempt 1: 1 pass + 4 timeout -> MUST NOT recover!
+    [
+      { prediction: 'gpt-6.3-astra', firstByteMs: 500 },
+      { prediction: null, error: 'timeout' },
+      { prediction: null, error: 'timeout' },
+      { prediction: null, error: 'timeout' },
+      { prediction: null, error: 'timeout' },
+    ],
+    // Attempt 2: round 1 clean (5/5), round 2 has 1 error -> MUST NOT recover!
+    Array.from({ length: 5 }, () => ({ prediction: 'gpt-6.3-astra', firstByteMs: 500 })),
+    [
+      ...Array.from({ length: 4 }, () => ({ prediction: 'gpt-6.3-astra', firstByteMs: 500 })),
+      { prediction: null, error: 'timeout' },
+    ],
+    // Attempt 3: 2 consecutive full 5/5 clean rounds -> RECOVERS and adds back!
+    Array.from({ length: 5 }, () => ({ prediction: 'gpt-6.3-astra', firstByteMs: 500 })),
+    Array.from({ length: 5 }, () => ({ prediction: 'gpt-6.3-astra', firstByteMs: 500 })),
+  ];
+  const monitor = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: keyId,
+        status: 'blocked',
+        config: { enabled: true, normalRounds: 1, samplesPerRound: 5, upstreamBaseUrl: 'https://api.example.com/v1' },
+      },
+    }),
+    cockpitCli: cli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => NOW,
+    runBatch: async () => rounds[callIndex++],
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+
+  const r1 = await monitor.runCheck({ manual: true });
+  assert.equal(r1.outcome, 'blocked_inconclusive');
+  assert.equal(monitor.snapshot().status, 'blocked');
+  assert.equal(monitor.snapshot().inPool, false);
+  assert.equal(callIndex, 1, 'round 1 failure should stop early without wasting round 2');
+
+  const r2 = await monitor.runCheck({ manual: true });
+  assert.equal(r2.outcome, 'blocked_inconclusive');
+  assert.equal(monitor.snapshot().status, 'blocked');
+  assert.equal(monitor.snapshot().inPool, false);
+  assert.equal(cli.calls.filter((c) => c.op === 'addApiServiceMembers').length, 0);
+
+  const r3 = await monitor.runCheck({ manual: true });
+  assert.equal(r3.outcome, 'recover');
+  assert.equal(monitor.snapshot().status, 'ok');
+  assert.equal(monitor.snapshot().inPool, true);
+});
+
+test('R2 P1-6 & P1-7: strict 3-entry URL validation, migration scrub, auto recovery after fix, and atomic (baseUrl, apiKey) pairing', async (t) => {
+  for (const bad of [
+    'http://127.0.0.1:28473/v1',
+    'http://localhost:28473/v1',
+    'http://0.0.0.0:28473/v1',
+    'http://[::1]:28473/v1',
+    'https://api.example.com/v1?api_key=SECRET',
+    'https://user:pass@api.example.com/v1',
+    'https://api.example.com/v1#frag',
+  ]) {
+    assert.equal(validateUpstreamBaseUrl(bad).ok, false, `must reject ${bad}`);
+  }
+  assert.equal(validateUpstreamBaseUrl('https://api.example.com/v1/').normalizedUrl, 'https://api.example.com/v1');
+
+  const dir = mkdtempSync(join(tmpdir(), 'q1-r2-auto-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const providersPath = join(dir, 'codex_model_providers.json');
+  writeFileSync(providersPath, JSON.stringify([
+    { name: 'q1', baseUrl: 'http://127.0.0.1:28473/v1', apiKeys: [{ apiKey: 'key-old-1' }] },
+  ]), 'utf8');
+
+  const sentCalls = [];
+  const storage = makeMemoryStorage({
+    'codex-q1-state': {
+      status: 'unknown',
+      config: { enabled: true, upstreamBaseUrl: 'https://user:pass@api.example.com/v1?api_key=LEAK_ME' },
+    },
+  });
+  const monitor = createQ1Monitor({
+    storage,
+    providersPath,
+    localAccessPath: null,
+    env: {},
+    now: () => NOW,
+    runBatch: async ({ endpoint, apiKey }) => {
+      sentCalls.push({ endpoint, apiKey });
+      return Array.from({ length: 5 }, () => ({ prediction: 'gpt-6.3-astra', firstByteMs: 100 }));
+    },
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+
+  // Migration scrubbed unsafe persisted URL and did not echo LEAK_ME.
+  assert.equal(monitor.snapshot().config.upstreamBaseUrl, '');
+  assert.doesNotMatch(JSON.stringify(storage.map.get('codex-q1-state')), /LEAK_ME|user:pass/);
+  assert.doesNotMatch(monitor.snapshot().lastError || '', /LEAK_ME|user:pass/);
+
+  // setConfig rejects loopback & credential URLs.
+  assert.equal((await monitor.setConfig({ upstreamBaseUrl: 'http://127.0.0.1:28473/v1' })).code, 'loopback_upstream_forbidden');
+  assert.equal((await monitor.setConfig({ upstreamBaseUrl: 'https://api.example.com/v1?api_key=SECRET' })).code, 'unsafe_upstream_url');
+
+  // Auto mode rejects loopback Cockpit URL without calling runBatch.
+  assert.equal((await monitor.runCheck({ manual: true })).reason, 'loopback_upstream_forbidden');
+  assert.equal(sentCalls.length, 0);
+
+  // Fixing Cockpit record to new URL + new Key resumes immediately and sends NEW key ONLY to NEW URL!
+  writeFileSync(providersPath, JSON.stringify([
+    { name: 'q1', baseUrl: 'https://v2.example.com/v1', apiKeys: [{ apiKey: 'key-new-2' }] },
+  ]), 'utf8');
+  const okCheck = await monitor.runCheck({ manual: true });
+  assert.equal(okCheck.outcome, 'pass');
+  assert.deepEqual(sentCalls.map((c) => c.endpoint), ['https://v2.example.com/v1', 'https://v2.example.com/v1']);
+  assert.deepEqual(sentCalls.map((c) => c.apiKey), ['key-new-2', 'key-new-2']);
+  assert.equal(readQ1ProviderSnapshot(providersPath).baseUrl, 'https://v2.example.com/v1');
+});
+
+test('R2 P1-8: CLI timeout/exec errors containing absolute Windows paths are mapped to safe codes with zero path leakage', async (t) => {
+  const rawWinPath = 'C:\\Users\\demo\\AppData\\Local\\Cockpit Tools\\cockpit-cli-bundled.exe';
+  const timeoutMsg = sanitizeSafeErrorMessage(
+    Object.assign(new Error(`Command failed: ${rawWinPath} api-service remove codex_apikey_x`), { killed: true, signal: 'SIGTERM', code: null }),
+  );
+  assert.equal(timeoutMsg, 'CLI_TIMEOUT: cockpit-cli 执行超时');
+
+  const keyId = 'codex_apikey_errpath_1';
+  const timeoutCli = createCockpitCli({
+    cliPath: rawWinPath,
+    execCli: async () => {
+      throw Object.assign(new Error(`Command failed: ${rawWinPath} api-service members --json`), { killed: true, signal: 'SIGTERM', code: null });
+    },
+  });
+  const monitor = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': { boundAccountId: keyId, status: 'ok', config: { enabled: true, accountId: keyId, upstreamBaseUrl: 'https://api.example.com/v1' } },
+    }),
+    cockpitCli: timeoutCli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => NOW,
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+
+  const snap = monitor.snapshot();
+  assert.equal(snap.inPool, null);
+  assert.match(snap.poolActionError || '', /CLI_TIMEOUT/);
+  const poolEval = summarizePlatformPool('codex', { checkedAt: NOW, accounts: [], q1: snap }, NOW);
+  const serialized = JSON.stringify({ snap, q1Policy: poolEval.q1 });
+  assert.equal(serialized.includes('Cockpit Tools'), false);
+  assert.equal(serialized.includes('cockpit-cli-bundled.exe'), false);
+  assert.equal(serialized.includes('C:\\\\Users'), false);
 });

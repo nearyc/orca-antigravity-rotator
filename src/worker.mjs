@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
-import { createCockpitCli, resolveCockpitCliPath } from './clients/cockpit-cli.mjs';
+import { createCockpitCli, resolveCockpitCliPath, sanitizeSafeErrorMessage } from './clients/cockpit-cli.mjs';
 import { createCockpitCodexSource, createCockpitSource } from './clients/cockpit-client.mjs';
 import {
   decryptCockpitAccountFile,
@@ -86,7 +86,9 @@ import {
   isNonLoopbackHttpUrl,
   readCockpitLocalAccess,
   readQ1ProviderInfo,
+  readQ1ProviderSnapshot,
   resolveCockpitDataDir,
+  validateUpstreamBaseUrl,
 } from './providers/codex/cockpit-local-access.mjs';
 import { createCodexController } from './providers/codex/controller.mjs';
 import { classifyPelicanItem, createCodexIqMonitor, DEFAULT_IQ_CONFIG, sanitizeIqConfig } from './providers/codex/iq-monitor.mjs';
@@ -236,6 +238,7 @@ export {
   readProviderState,
   readQ1ApiKey,
   readQ1ProviderInfo,
+  readQ1ProviderSnapshot,
   RECOMMENDATION_SCOPE_NOTE,
   resolveAgyPlanSpec,
   resolveAgySessionDirs,
@@ -254,6 +257,7 @@ export {
   sanitizePolicyConfig,
   sanitizeQ1Config,
   sanitizeQuotaCalibration,
+  sanitizeSafeErrorMessage,
   selectMonitorEligibleAccounts,
   serializeCordisPatchYaml,
   setDshDefaultModel,
@@ -261,6 +265,7 @@ export {
   toggleDshModel,
   updateDshQuickSettings,
   upsertDshModel,
+  validateUpstreamBaseUrl,
   withCodexOrcaIdentity,
   writeProviderMode,
 };

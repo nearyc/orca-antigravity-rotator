@@ -1,6 +1,7 @@
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { sanitizeSafeErrorMessage } from '../clients/cockpit-cli.mjs';
 import { buildLiveSessionsCompactSummary } from './live-sessions.mjs';
 import { buildModelRegistrySummary, DEFAULT_MODEL_REGISTRY, getRecModelsFromRegistry } from './model-registry.mjs';
 import { cleanRedactedText, redactSensitiveText, redactValue, sanitizeSafeUrl } from './redact.mjs';
@@ -71,10 +72,15 @@ export const HEALTH_LABELS = Object.freeze({
 
 export function hasHealthyQ1Fallback(q1) {
   if (!q1 || typeof q1 !== 'object') return false;
-  if (q1.inPool !== true) return false;
-  if (q1.status === 'blocked' || q1.gptBlocked === true) return false;
-  if (q1.legacyProxyUrlDetected === true) return false;
-  return q1.status === 'ok' || q1.status === 'near_miss';
+  return Boolean(
+    q1.inPool === true &&
+    q1.poolPaused !== true &&
+    q1.poolRoutable !== false &&
+    q1.status !== 'blocked' &&
+    q1.gptBlocked !== true &&
+    !q1.legacyProxyUrlDetected &&
+    (q1.status === 'ok' || q1.status === 'near_miss'),
+  );
 }
 
 function isActiveResetSignal(ri, nowMs = null) {
@@ -415,6 +421,9 @@ function summarizeQ1(state) {
     return {
       status: fallbackBlocked ? 'blocked' : 'unknown',
       inPool: fallbackBlocked ? false : null,
+      poolPaused: null,
+      poolRoutable: false,
+      pendingPoolAction: null,
       accountId: null,
       legacyProxyUrlDetected: false,
       lastCheckedAt: null,
@@ -426,18 +435,26 @@ function summarizeQ1(state) {
     };
   }
   const inPool = typeof q1Snap.inPool === 'boolean' ? q1Snap.inPool : null;
+  const poolPaused = typeof q1Snap.poolPaused === 'boolean' ? q1Snap.poolPaused : null;
+  const poolRoutable = typeof q1Snap.poolRoutable === 'boolean'
+    ? q1Snap.poolRoutable
+    : (inPool === true ? (poolPaused !== true) : false);
+  const pendingPoolAction = q1Snap.pendingPoolAction === 'remove' || q1Snap.pendingPoolAction === 'add'
+    ? q1Snap.pendingPoolAction
+    : null;
   const legacyProxyUrlDetected = Boolean(q1Snap.legacyProxyUrlDetected);
   const accountId = typeof q1Snap.accountShortId === 'string' && q1Snap.accountShortId.trim()
     ? q1Snap.accountShortId.trim()
     : (typeof q1Snap.accountId === 'string' && q1Snap.accountId.trim() ? maskQ1AccountIdForSummary(q1Snap.accountId) : null);
-  const poolActionError = typeof q1Snap.poolActionError === 'string' && q1Snap.poolActionError.trim()
-    ? cleanRedactedText(q1Snap.poolActionError.trim(), 160)
+  const rawPoolErr = typeof q1Snap.poolActionError === 'string' && q1Snap.poolActionError.trim()
+    ? q1Snap.poolActionError.trim()
     : (typeof q1Snap.lastPoolActionError === 'string' && q1Snap.lastPoolActionError.trim()
-        ? cleanRedactedText(q1Snap.lastPoolActionError.trim(), 160)
+        ? q1Snap.lastPoolActionError.trim()
         : null);
+  const poolActionError = rawPoolErr ? cleanRedactedText(sanitizeSafeErrorMessage(rawPoolErr, 'CLI_POOL_ERROR'), 160) : null;
   const statusBlocked = Boolean(q1Snap.status === 'blocked' || q1Snap.gptBlocked === true || state?.q1Blocked);
-  const gptBlocked = Boolean(statusBlocked || inPool === false);
-  const linked = Boolean(accountId && inPool === true && !legacyProxyUrlDetected);
+  const gptBlocked = Boolean(statusBlocked || inPool === false || poolPaused === true);
+  const linked = Boolean(accountId && inPool === true && poolRoutable === true && !legacyProxyUrlDetected);
   const lastCheckedAt = Number.isFinite(q1Snap.lastCheckedAt) ? q1Snap.lastCheckedAt : null;
   const lastSummary = q1Snap.lastSummary && typeof q1Snap.lastSummary === 'object' ? q1Snap.lastSummary : null;
   const validSamples = lastSummary && Number.isFinite(lastSummary.totalValid)
@@ -457,12 +474,17 @@ function summarizeQ1(state) {
   let summary = '未检/样本不足';
   if (statusBlocked) {
     status = 'blocked';
-    if (inPool === false) summary = '降智已移出号池';
-    else if (inPool === true) summary = '降智（待移出号池）';
+    if (pendingPoolAction === 'add' && inPool === false) summary = '已恢复但移回失败（重试中）';
+    else if (inPool === false) summary = '降智已移出号池';
+    else if (pendingPoolAction === 'remove' && inPool === true) summary = '降智但移出失败（仍在池中，重试中）';
+    else if (inPool === true) summary = '降智（仍在池中，待移出）';
     else summary = '降智（号池状态未知）';
   } else if (inPool === false) {
     status = 'unknown';
     summary = '已移出号池';
+  } else if (inPool === true && poolPaused === true) {
+    status = 'unknown';
+    summary = '已在池但已暂停';
   } else if (lastSummary?.outcome === 'near_miss' || q1Snap.status === 'near_miss') {
     status = 'near_miss';
     summary = '惊险告警（复测通过）';
@@ -480,6 +502,9 @@ function summarizeQ1(state) {
   return {
     status,
     inPool,
+    poolPaused,
+    poolRoutable,
+    pendingPoolAction,
     accountId,
     legacyProxyUrlDetected,
     lastCheckedAt,
@@ -691,8 +716,14 @@ function buildHighlights(codex, agy) {
     lines.push('AGY 当前无可用账号');
   }
 
-  if (codex.q1?.gptBlocked) {
-    lines.push('公司 q1 已移出号池');
+  if (codex.q1?.pendingPoolAction === 'remove' && codex.q1?.inPool !== false) {
+    lines.push('公司 q1 降智但移出号池失败（仍在池中，重试中）');
+  } else if (codex.q1?.pendingPoolAction === 'add' && codex.q1?.inPool === false) {
+    lines.push('公司 q1 已恢复但移回号池失败（重试中）');
+  } else if (codex.q1?.inPool === true && codex.q1?.poolPaused === true) {
+    lines.push('公司 q1 已在号池中暂停，当前不可保底');
+  } else if (codex.q1?.gptBlocked) {
+    lines.push(codex.q1?.inPool === false ? '公司 q1 已移出号池' : '公司 q1 降智（号池状态待核实）');
   } else if (codex.q1?.legacyProxyUrlDetected) {
     lines.push('公司 q1 仍指向本地旧代理地址，请改回真实上游');
   } else if (codex.q1?.status === 'near_miss') {
@@ -837,7 +868,7 @@ export function evaluatePoolMonitor({
     healthLabel,
     highlights,
     platforms: { codex, antigravity },
-    _q1Status: `${codex.q1?.status ?? ''}:${String(codex.q1?.inPool ?? '')}:${Boolean(codex.q1?.legacyProxyUrlDetected)}:${Boolean(codex.q1?.gptBlocked)}`,
+    _q1Status: `${codex.q1?.status ?? ''}:${String(codex.q1?.inPool ?? '')}:${String(codex.q1?.poolPaused ?? '')}:${String(codex.q1?.pendingPoolAction ?? '')}:${Boolean(codex.q1?.legacyProxyUrlDetected)}:${Boolean(codex.q1?.gptBlocked)}`,
     _intelEventIds: {
       codex: codexIntelRaw?.eventId ?? null,
       antigravity: agyIntelRaw?.eventId ?? null,
@@ -975,10 +1006,16 @@ function resolveLiveAlertForDispatch(alert, liveView, prevObserved, delivered, {
         valid: isPoolLoaded(agy) && Boolean(d.agyExhausted) && !agyExhausted && hasGenuineRecovery(agy, exhaustedTrough?.antigravity),
         headline: buildPoolHeadline('AGY', agy, 'recovered', q1Summary),
       };
-    case 'q1_blocked':
-      return { valid: !d.q1Blocked && q1Blocked && codexLow, headline: `公司 q1 已移出号池 · Codex 5h ${codex?.avgFiveHour ?? '—'}%` };
+    case 'q1_blocked': {
+      const label = codex?.q1?.inPool === false
+        ? '公司 q1 已移出号池'
+        : (codex?.q1?.inPool === true && codex?.q1?.poolPaused === true
+            ? '公司 q1 已暂停不可保底'
+            : '公司 q1 降智但移出失败（仍在池中）');
+      return { valid: !d.q1Blocked && q1Blocked && codexLow, headline: `${label} · Codex 5h ${codex?.avgFiveHour ?? '—'}%` };
+    }
     case 'q1_recovered':
-      return { valid: Boolean(d.q1Blocked) && !q1Blocked && codex?.q1?.status === 'ok' && codexLow, headline: `公司 q1 已移回号池 · Codex 5h ${codex?.avgFiveHour ?? '—'}%` };
+      return { valid: Boolean(d.q1Blocked) && !q1Blocked && codex?.q1?.status === 'ok' && codex?.q1?.inPool === true && codex?.q1?.poolPaused !== true && codexLow, headline: `公司 q1 已移回号池 · Codex 5h ${codex?.avgFiveHour ?? '—'}%` };
     default:
       return { valid: true, headline: alert.headline };
   }
@@ -1035,13 +1072,18 @@ function buildPendingAlerts(observed, delivered, evalResult, { auxGateEnabled = 
   }
 
   if (observed.q1Blocked && !delivered.q1Blocked && codexLow) {
+    const q1Label = codex.q1?.inPool === false
+      ? '公司 q1 已移出号池'
+      : (codex.q1?.inPool === true && codex.q1?.poolPaused === true
+          ? '公司 q1 已暂停不可保底'
+          : '公司 q1 降智但移出失败（仍在池中）');
     alerts.push({
       eventKey: 'q1_blocked',
       severity: 'critical',
-      headline: `公司 q1 已移出号池 · Codex 5h ${codex.avgFiveHour ?? '—'}%`,
+      headline: `${q1Label} · Codex 5h ${codex.avgFiveHour ?? '—'}%`,
       commitDelivered: (d) => { d.q1Blocked = true; },
     });
-  } else if (!observed.q1Blocked && delivered.q1Blocked && codex.q1?.status === 'ok' && codexLow) {
+  } else if (!observed.q1Blocked && delivered.q1Blocked && codex.q1?.status === 'ok' && codex.q1?.inPool === true && codex.q1?.poolPaused !== true && codexLow) {
     alerts.push({
       eventKey: 'q1_recovered',
       severity: 'info',
@@ -1123,6 +1165,8 @@ function buildDiskFingerprint(result, recommendation, recommendationVersion, rec
     agyCacheHit: result.platforms.antigravity.usage?.todayCacheHitRate ?? null,
     q1Status: result.platforms.codex.q1?.status,
     q1InPool: result.platforms.codex.q1?.inPool ?? null,
+    q1Paused: result.platforms.codex.q1?.poolPaused ?? null,
+    q1PendingAction: result.platforms.codex.q1?.pendingPoolAction ?? null,
     q1LegacyProxy: Boolean(result.platforms.codex.q1?.legacyProxyUrlDetected),
     codexIntel: result.platforms.codex.resetIntel,
     agyIntel: result.platforms.antigravity.resetIntel,
@@ -1218,7 +1262,7 @@ function projectLiveEvalView(result, at = Date.now(), intelSource = null) {
   const nextAgy = { ...scrubbed.platforms.antigravity, resetIntel: liveAgy.compact };
   const health = resolveHealth(nextCodex, nextAgy, at);
   const healthLabel = HEALTH_LABELS[health];
-  const curQ1Status = `${nextCodex.q1?.status ?? ''}:${String(nextCodex.q1?.inPool ?? '')}:${Boolean(nextCodex.q1?.legacyProxyUrlDetected)}:${Boolean(nextCodex.q1?.gptBlocked)}`;
+  const curQ1Status = `${nextCodex.q1?.status ?? ''}:${String(nextCodex.q1?.inPool ?? '')}:${String(nextCodex.q1?.poolPaused ?? '')}:${String(nextCodex.q1?.pendingPoolAction ?? '')}:${Boolean(nextCodex.q1?.legacyProxyUrlDetected)}:${Boolean(nextCodex.q1?.gptBlocked)}`;
   const changed = JSON.stringify(liveCodex.compact) !== JSON.stringify(prevCodexIntel)
     || JSON.stringify(liveAgy.compact) !== JSON.stringify(prevAgyIntel)
     || curQ1Status !== (scrubbed._q1Status ?? null)

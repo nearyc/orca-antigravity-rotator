@@ -154,6 +154,53 @@ export async function discoverCockpitInstallDirsWindows({
   }
 }
 
+const ABS_WIN_PATH_RE = /[A-Za-z]:\\(?:[^"'`<>|*?\r\n\\:]+\\)*[^\s"'`<>|*?\r\n\\:]+/g;
+const ABS_POSIX_PATH_RE = /(^|[\s([{"'`:])(\/(?:Users|home|tmp|var|etc|opt|usr|Applications|Volumes|root|mnt)\/[^\s"'`<>|]+)/g;
+const SECRET_PAIR_RE = /\b(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*(?:Bearer\s+)?[^\s,;'"`}\]]+/gi;
+const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const SK_KEY_RE = /\bsk-[A-Za-z0-9_-]{8,}/g;
+
+export function sanitizeSafeErrorMessage(err, fallbackCode = 'CLI_EXEC_ERROR') {
+  const codeRaw = err?.code !== undefined && err?.code !== null ? String(err.code).trim() : '';
+  const safeCode = /^[A-Za-z0-9_.-]{1,40}$/.test(codeRaw) ? codeRaw : '';
+  const isTimeout = Boolean(err?.killed) || safeCode === 'ETIMEDOUT' || err?.signal === 'SIGTERM' || /timed?\s*out|killed=true|signal=SIGTERM/i.test(String(err?.message || ''));
+  if (isTimeout) {
+    return fallbackCode.startsWith('LMFPD')
+      ? 'LMFPD_TIMEOUT: lmfpd 批测执行超时'
+      : 'CLI_TIMEOUT: cockpit-cli 执行超时';
+  }
+  if (safeCode === 'ENOENT') {
+    return 'CLI_NOT_FOUND: cockpit-cli 可执行文件不存在';
+  }
+  const stderrText = typeof err?.stderr === 'string' ? err.stderr.trim() : '';
+  const stdoutText = typeof err?.stdout === 'string' ? err.stdout.trim() : '';
+  const rawMessage = typeof err === 'string' ? err.trim() : (typeof err?.message === 'string' ? err.message.trim() : '');
+  const candidate = stderrText || stdoutText || rawMessage;
+  if (!candidate) {
+    return safeCode ? `${fallbackCode}: cockpit-cli 执行失败 (code=${safeCode})` : `${fallbackCode}: cockpit-cli 执行失败`;
+  }
+  // If raw message looks like Node's "Command failed: <path> ..." with no stderr/stdout, emit a fixed safe code.
+  if (!stderrText && !stdoutText && /^Command failed:/i.test(candidate)) {
+    return safeCode ? `${fallbackCode}: cockpit-cli 执行失败 (code=${safeCode})` : `${fallbackCode}: cockpit-cli 执行失败`;
+  }
+  let cleaned = candidate
+    .replace(ABS_WIN_PATH_RE, '[path]')
+    .replace(ABS_POSIX_PATH_RE, '$1[path]')
+    .replace(BEARER_RE, 'Bearer [redacted]')
+    .replace(SECRET_PAIR_RE, '$1=[redacted]')
+    .replace(SK_KEY_RE, '[redacted]')
+    .replace(/https?:\/\/[^/\s:@]+:[^/\s@]+@/gi, 'https://[redacted]@')
+    .replace(/\?[^\s"'`<>)]+/g, '?[redacted]')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!cleaned || cleaned === '[path]') {
+    return safeCode ? `${fallbackCode}: cockpit-cli 执行失败 (code=${safeCode})` : `${fallbackCode}: cockpit-cli 执行失败`;
+  }
+  if (cleaned.length > 180) cleaned = `${cleaned.slice(0, 177)}...`;
+  return cleaned;
+}
+
 export function defaultExecCli(binaryPath, args, { timeoutMs = DEFAULT_TIMEOUT_MS, env = process.env } = {}) {
   return new Promise((resolve, reject) => {
     execFile(binaryPath, args, {
@@ -165,11 +212,20 @@ export function defaultExecCli(binaryPath, args, { timeoutMs = DEFAULT_TIMEOUT_M
       if (error) {
         const stderrText = String(stderr || '').trim();
         const stdoutText = String(stdout || '').trim();
-        const detail = stderrText || stdoutText || error.message || 'CLI_ERROR';
-        const wrapped = new Error(detail.slice(0, 600));
+        const safeMsg = sanitizeSafeErrorMessage({
+          code: error.code,
+          killed: error.killed,
+          signal: error.signal,
+          message: error.message,
+          stderr: stderrText,
+          stdout: stdoutText,
+        }, 'CLI_EXEC_ERROR');
+        const wrapped = new Error(safeMsg);
         wrapped.code = error.code;
-        wrapped.stdout = stdoutText;
-        wrapped.stderr = stderrText;
+        wrapped.killed = error.killed;
+        wrapped.signal = error.signal;
+        wrapped.stdout = '';
+        wrapped.stderr = '';
         reject(wrapped);
         return;
       }
@@ -178,13 +234,16 @@ export function defaultExecCli(binaryPath, args, { timeoutMs = DEFAULT_TIMEOUT_M
   });
 }
 
-function parseJsonOutput(raw, { allowNull = false } = {}) {
+function parseJsonOutput(raw, { allowNull = false, requireNonEmpty = false } = {}) {
   const text = String(raw ?? '').trim();
-  if (!text) return allowNull ? null : {};
+  if (!text) {
+    if (requireNonEmpty) throw new Error('CLI_EMPTY_OUTPUT: Cockpit CLI 返回空输出');
+    return allowNull ? null : {};
+  }
   try {
     return JSON.parse(text);
   } catch {
-    throw new Error(`Cockpit CLI 返回了非 JSON 输出：${text.slice(0, 160)}`);
+    throw new Error('CLI_INVALID_JSON: Cockpit CLI 返回了非 JSON 输出');
   }
 }
 
@@ -285,7 +344,7 @@ export function createCockpitCli({
     return discoveryInFlight;
   }
 
-  async function invoke(args, { allowNull = false, callTimeoutMs = timeoutMs } = {}) {
+  async function invoke(args, { allowNull = false, requireNonEmpty = false, callTimeoutMs = timeoutMs } = {}) {
     let binary = null;
     if (execCli && !discoverInstallDirs) {
       binary = cliPath || 'cockpit-cli-bundled.exe';
@@ -297,9 +356,18 @@ export function createCockpitCli({
       throw new Error(CLI_NOT_FOUND_MESSAGE);
     }
     const runner = execCli ?? defaultExecCli;
-    const result = await runner(binary, args, { timeoutMs: callTimeoutMs, env });
+    let result;
+    try {
+      result = await runner(binary, args, { timeoutMs: callTimeoutMs, env });
+    } catch (err) {
+      const wrapped = new Error(sanitizeSafeErrorMessage(err, 'CLI_EXEC_ERROR'));
+      wrapped.code = err?.code;
+      wrapped.killed = err?.killed;
+      wrapped.signal = err?.signal;
+      throw wrapped;
+    }
     const stdout = typeof result === 'string' ? result : result?.stdout ?? '';
-    return parseJsonOutput(stdout, { allowNull });
+    return parseJsonOutput(stdout, { allowNull, requireNonEmpty });
   }
 
   async function listAccounts(platform = 'codex') {
@@ -315,12 +383,17 @@ export function createCockpitCli({
   }
 
   async function listApiServiceMembers() {
-    const data = await invoke(['api-service', 'members', '--json'], { allowNull: true });
-    const rows = Array.isArray(data)
-      ? data
-      : (Array.isArray(data?.members)
-          ? data.members
-          : (Array.isArray(data?.accountIds) ? data.accountIds : []));
+    const data = await invoke(['api-service', 'members', '--json'], { allowNull: false, requireNonEmpty: true });
+    let rows;
+    if (Array.isArray(data)) {
+      rows = data;
+    } else if (data && typeof data === 'object' && Array.isArray(data.members)) {
+      rows = data.members;
+    } else if (data && typeof data === 'object' && Array.isArray(data.accountIds)) {
+      rows = data.accountIds;
+    } else {
+      throw new Error('CLI_INVALID_MEMBERS: api-service members 返回非数组结构');
+    }
     return rows.map(normalizeApiServiceMember).filter(Boolean);
   }
 
