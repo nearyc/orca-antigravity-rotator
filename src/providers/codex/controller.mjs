@@ -20,7 +20,7 @@ import {
 import { chooseAutomaticTarget, DEFAULT_SWITCH_STRATEGY, extractCodexWindows, rankAccounts } from '../../core/quota-policy.mjs';
 import { createSafetyTracker } from '../../core/safety.mjs';
 import { cleanText, createHistoryStore, maskableLabel, sanitizeExcluded } from '../../core/switch-history.mjs';
-import { DEFAULT_QUOTA_CALIBRATION, estimatePoolCapacity } from '../../core/usage-estimator.mjs';
+import { DEFAULT_QUOTA_CALIBRATION, estimatePoolCapacity, resolveCodexPlanSpec } from '../../core/usage-estimator.mjs';
 import {
   isCodexApiKeyAccount,
   parseCodexOrcaSnapshot,
@@ -106,6 +106,70 @@ function accountDisplayFallback(index, isSystemDefault) {
 function formatCodexLabel(account, index, masked) {
   if (masked) return accountDisplayFallback(index, account.isSystemDefault);
   return account.displayName || account.email || accountDisplayFallback(index, account.isSystemDefault);
+}
+
+export function buildOAuthStandbySignal({
+  cockpitManaged,
+  raw,
+  error = null,
+  rankedAccounts = [],
+  localAccessState = null,
+  iqSnapshot = null,
+  checkedAt = null,
+  at = Date.now(),
+  calibration = DEFAULT_QUOTA_CALIBRATION,
+} = {}) {
+  if (!cockpitManaged) return { cockpitManaged: false, fresh: false };
+  if (!raw || error || !Array.isArray(rankedAccounts)) return { cockpitManaged: true, fresh: false };
+  const poolIdsSync = new Set(Array.isArray(localAccessState?.accountIds) ? localAccessState.accountIds : []);
+  const degTag = typeof iqSnapshot?.config?.degradedTag === 'string' && iqSnapshot.config.degradedTag.trim()
+    ? iqSnapshot.config.degradedTag.trim()
+    : '弱智';
+  const qTag = typeof iqSnapshot?.config?.quarantineTag === 'string' && iqSnapshot.config.quarantineTag.trim()
+    ? iqSnapshot.config.quarantineTag.trim()
+    : '隔离3天';
+  const rawAccounts = Array.isArray(raw.accounts) ? raw.accounts : [];
+  const rawById = new Map(rawAccounts.map((entry) => [entry?.id, entry]));
+
+  const validOAuth = [];
+  const usableOAuth = [];
+  for (const item of rankedAccounts) {
+    if (!item || item.excluded) continue;
+    const rawEntry = rawById.get(item.id);
+    if (!poolIdsSync.has(item.id) || isCodexApiKeyAccount(rawEntry)) continue;
+    const iqSt = iqSnapshot?.accounts?.[item.id]?.status;
+    const tags = Array.isArray(rawEntry?.tags) ? rawEntry.tags : [];
+    const quarantined = iqSt === 'quarantined' || iqSt === 'retesting' || iqSt === 'reviving' || tags.includes(degTag) || tags.includes(qTag);
+    if (quarantined) continue;
+
+    const planType = rawEntry?.planType ?? item.planType ?? null;
+    const spec = resolveCodexPlanSpec(planType);
+    const fhValid = item.fiveHour && item.fiveHour.valid !== false && Number.isFinite(item.fiveHour.remaining);
+    const wkValid = item.weekly && item.weekly.valid !== false && Number.isFinite(item.weekly.remaining);
+
+    const planValid = spec.hasFiveHourLimit ? Boolean(fhValid && wkValid) : Boolean(wkValid);
+    if (!planValid) continue;
+
+    const enriched = { ...item, planType };
+    validOAuth.push(enriched);
+
+    const isUsable = spec.hasFiveHourLimit
+      ? (item.fiveHour.remaining > 0 && item.weekly.remaining > 0 && !item.low)
+      : (item.weekly.remaining > 0 && item.weekly.remaining >= 10);
+    if (isUsable) usableOAuth.push(enriched);
+  }
+
+  const oauthCap = estimatePoolCapacity('codex', validOAuth, calibration ?? DEFAULT_QUOTA_CALIBRATION);
+  const fresh = Boolean(checkedAt !== null && (at - checkedAt) <= 10 * 60_000 && validOAuth.length > 0);
+  if (!fresh) return { cockpitManaged: true, fresh: false };
+  return {
+    cockpitManaged: true,
+    fresh: true,
+    totalOAuthPoolCount: validOAuth.length,
+    usableOAuthCount: usableOAuth.length,
+    remainingFiveHourTokens: oauthCap.remainingFiveHourTokens,
+    totalFiveHourCapTokens: oauthCap.totalFiveHourCapTokens,
+  };
 }
 
 export function createCodexController(orca, {
@@ -1661,45 +1725,39 @@ export function createCodexController(orca, {
           await savePrefs({ ...prefs, fallbackOrigin: updatedOrigin });
         }
       }
-      if (disposed || !(await readAccounts(true, forceQuota))) return;
+      if (disposed) return;
+      const readOk = await readAccounts(true, forceQuota);
+      if (disposed) return;
+      // P1-1 & P1-2: ALWAYS feed current OAuth watermark (or fresh=false) BEFORE pending retries!
+      if (q1Monitor?.syncStandbyWithOAuthPool) {
+        try {
+          const managedNow = isCockpitManaged();
+          const atSync = now();
+          if (!readOk || !managedNow || !raw || error) {
+            await q1Monitor.syncStandbyWithOAuthPool({ cockpitManaged: managedNow, fresh: false });
+          } else {
+            const rankedSync = rankAccounts(raw, atSync, rankingOptions());
+            const calibration = (typeof getQuotaCalibration === 'function' ? getQuotaCalibration() : null) ?? DEFAULT_QUOTA_CALIBRATION;
+            const signal = buildOAuthStandbySignal({
+              cockpitManaged: true,
+              raw,
+              error,
+              rankedAccounts: rankedSync.accounts,
+              localAccessState,
+              iqSnapshot: iqMonitor?.snapshot?.() ?? null,
+              checkedAt,
+              at: atSync,
+              calibration,
+            });
+            await q1Monitor.syncStandbyWithOAuthPool(signal);
+          }
+        } catch { /* Non-fatal; never stalls main refresh loop. */ }
+      }
+      if (!readOk) return;
       if (!disposed && q1Monitor?.refreshPoolStateIfStale) {
         try {
           await q1Monitor.refreshPoolStateIfStale(forceQuota ? 0 : 15_000);
         } catch { /* Non-fatal; q1Monitor already records sanitized errors. */ }
-      }
-      if (!disposed && q1Monitor?.syncStandbyWithOAuthPool && isCockpitManaged() && raw && !error) {
-        try {
-          const atSync = now();
-          const rankedSync = rankAccounts(raw, atSync, rankingOptions());
-          const poolIdsSync = new Set(Array.isArray(localAccessState?.accountIds) ? localAccessState.accountIds : []);
-          const iqSnapSync = iqMonitor?.snapshot?.() ?? null;
-          const degTag = iqSnapSync?.config?.degradedTag || '弱智';
-          const qTag = iqSnapSync?.config?.quarantineTag || '隔离3天';
-          const oauthPool = rankedSync.accounts.filter((item) => {
-            const rawEntry = raw.accounts.find((entry) => entry.id === item.id);
-            if (!poolIdsSync.has(item.id) || isCodexApiKeyAccount(rawEntry) || item.excluded) return false;
-            const iqSt = iqSnapSync?.accounts?.[item.id]?.status;
-            const tags = Array.isArray(rawEntry?.tags) ? rawEntry.tags : [];
-            const quarantined = iqSt === 'quarantined' || iqSt === 'retesting' || iqSt === 'reviving' || tags.includes(degTag) || tags.includes(qTag);
-            return !quarantined;
-          }).map((item) => {
-            const rawEntry = raw.accounts.find((entry) => entry.id === item.id);
-            return { ...item, planType: rawEntry?.planType ?? item.planType ?? null };
-          });
-          const validOAuth = oauthPool.filter((a) => a.valid);
-          const usableOAuth = validOAuth.filter((a) => !a.low);
-          const calibration = (typeof getQuotaCalibration === 'function' ? getQuotaCalibration() : null) ?? DEFAULT_QUOTA_CALIBRATION;
-          const oauthCap = estimatePoolCapacity('codex', validOAuth, calibration);
-          const fresh = Boolean(checkedAt !== null && (atSync - checkedAt) <= 10 * 60_000 && oauthPool.length > 0 && validOAuth.length > 0);
-          await q1Monitor.syncStandbyWithOAuthPool({
-            cockpitManaged: true,
-            fresh,
-            totalOAuthPoolCount: oauthPool.length,
-            usableOAuthCount: usableOAuth.length,
-            remainingFiveHourTokens: oauthCap.remainingFiveHourTokens,
-            totalFiveHourCapTokens: oauthCap.totalFiveHourCapTokens,
-          });
-        } catch { /* Non-fatal; never stalls main refresh loop. */ }
       }
       if (checkAuto && prefs.autoRedeemExpiringCredit && !saving && !disposed) {
         const atRedeem = now();
@@ -2161,18 +2219,18 @@ export function createCodexController(orca, {
     return q1Monitor.testNow();
   }
 
-  async function q1SetBlocked(blocked) {
+  async function q1SetBlocked(blocked, expectedAccountId = undefined) {
     await ready;
     if (disposed) return refusal('插件已停止。');
     if (!q1Monitor) return refusal('q1 测智模块未启用。');
-    return q1Monitor.setBlocked(Boolean(blocked));
+    return q1Monitor.setBlocked(Boolean(blocked), null, expectedAccountId !== undefined ? { expectedAccountId } : undefined);
   }
 
-  async function q1ReturnToStandby() {
+  async function q1ReturnToStandby(expectedAccountId = undefined) {
     await ready;
     if (disposed) return refusal('插件已停止。');
     if (!q1Monitor?.returnToStandby) return refusal('q1 测智模块未启用。');
-    return q1Monitor.returnToStandby();
+    return q1Monitor.returnToStandby(null, expectedAccountId !== undefined ? { expectedAccountId } : undefined);
   }
 
   async function q1RefreshPoolState() {

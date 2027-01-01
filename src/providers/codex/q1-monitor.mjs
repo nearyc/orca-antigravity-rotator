@@ -138,7 +138,7 @@ export function formatShortQ1AccountId(accountId) {
   return `${id.slice(0, 6)}…${id.slice(-6)}`;
 }
 
-export function discoverQ1Account(codexAccounts, localAccess = null, configuredAccountId = '') {
+export function discoverQ1Account(codexAccounts, localAccess = null, configuredAccountId = '', { accountsListed = false } = {}) {
   const list = Array.isArray(codexAccounts) ? codexAccounts : [];
   const apiKeyAccounts = list.filter(isQ1ApiKeyAccountRecord);
   const rules = Array.isArray(localAccess?.customRoutingRules) ? localAccess.customRoutingRules : [];
@@ -146,7 +146,30 @@ export function discoverQ1Account(codexAccounts, localAccess = null, configuredA
   const manualId = typeof configuredAccountId === 'string' ? configuredAccountId.trim() : '';
 
   if (manualId) {
-    if (!isAllowedQ1AccountId(manualId, list)) {
+    if (accountsListed) {
+      const matched = list.find((acc) => acc && acc.id === manualId);
+      if (!matched) {
+        return {
+          accountId: null,
+          source: 'not_found',
+          ambiguous: false,
+          error: 'CONFIGURED_ACCOUNT_NOT_FOUND',
+          apiKeyAccounts,
+          backupIds,
+        };
+      }
+      const plan = String(matched.plan ?? matched.planType ?? '').trim().toUpperCase();
+      if ((plan && plan !== 'API_KEY') || (!plan && !API_KEY_ID_RE.test(manualId))) {
+        return {
+          accountId: null,
+          source: 'invalid_config',
+          ambiguous: false,
+          error: '配置的目标账号不是合法的 API_KEY 账号，已拒绝操作',
+          apiKeyAccounts,
+          backupIds,
+        };
+      }
+    } else if (!isAllowedQ1AccountId(manualId, list)) {
       return {
         accountId: null,
         source: 'invalid_config',
@@ -218,19 +241,20 @@ function computeDegradedRate(summary) {
   return null;
 }
 
-function isValidOAuthSignal(signal) {
-  return Boolean(
-    signal &&
-    typeof signal === 'object' &&
-    signal.cockpitManaged === true &&
-    signal.fresh === true &&
-    Number.isFinite(signal.totalOAuthPoolCount) &&
-    signal.totalOAuthPoolCount > 0 &&
-    Number.isFinite(signal.usableOAuthCount) &&
-    signal.usableOAuthCount >= 0 &&
-    Number.isFinite(signal.remainingFiveHourTokens) &&
-    signal.remainingFiveHourTokens >= 0,
-  );
+const OAUTH_SIGNAL_MAX_AGE_MS = 10 * MINUTE;
+
+function isValidOAuthSignal(signal, nowMs = null) {
+  if (!signal || typeof signal !== 'object') return false;
+  if (signal.cockpitManaged !== true || signal.fresh !== true) return false;
+  if (!Number.isFinite(signal.totalOAuthPoolCount) || signal.totalOAuthPoolCount <= 0) return false;
+  if (!Number.isFinite(signal.usableOAuthCount) || signal.usableOAuthCount < 0) return false;
+  if (!Number.isFinite(signal.remainingFiveHourTokens) || signal.remainingFiveHourTokens < 0) return false;
+  if (nowMs !== null && Number.isFinite(nowMs)) {
+    if (!Number.isFinite(signal.at)) return false;
+    const age = nowMs - signal.at;
+    if (age < 0 || age > OAUTH_SIGNAL_MAX_AGE_MS) return false;
+  }
+  return true;
 }
 
 /**
@@ -445,12 +469,14 @@ function computeStandbyMeta({
   accountError,
   listAccountsFailed,
   legacyProxyUrlDetected,
+  lastCockpitManaged,
 }) {
   const isHealthyIq = status === 'ok' || status === 'near_miss';
   const poolRoutable = Boolean(inPool === true && poolPaused === false);
   const hasValidTarget = Boolean(activeId && !accountError && !listAccountsFailed);
   const standbyReady = Boolean(
     config.poolMode === 'on_demand' &&
+    lastCockpitManaged === true &&
     hasValidTarget &&
     config.enabled !== false &&
     manualPoolPin !== 'out' &&
@@ -511,7 +537,10 @@ function buildSummaryText({
     }
     return '号池状态待核实';
   }
-  if (inPool === false) return '已移出号池';
+  if (inPool === false) {
+    if (pendingPoolAction === 'add') return '已恢复但移回失败（重试中）';
+    return '已移出号池';
+  }
   if (inPool === true && poolPaused === true) return '已在池但已暂停';
   if (status === 'near_miss') return '惊险告警（复测通过）';
   if (status === 'ok') {
@@ -1039,10 +1068,12 @@ export function createQ1Monitor({
   let manualPoolPin = null; // 'in' | 'out' | null
   let standbyEnteredAt = null;
   let lastOAuthPoolSignal = null;
+  let lastCockpitManaged = false;
   let lastCadenceTier = null;
   let unknownCheckTriggeredAt = 0;
   let boundAccountId = null;
   let hasPersistedBoundAccount = false;
+  let hasListedAccounts = false;
   let listAccountsFailed = false;
   let pendingPoolAction = null; // 'remove' | 'add' | null
   let pendingActionNextRetryAt = null;
@@ -1059,6 +1090,8 @@ export function createQ1Monitor({
   let blockedAt = null;
   let nextCheckAt = null;
   let lastCheckedAt = null;
+  let lastHealthyCheckedAt = null;
+  let lastHealthyFingerprint = null;
   let lastSummary = null;
   let history = [];
   let lastError = null;
@@ -1207,6 +1240,8 @@ export function createQ1Monitor({
         blockedAt,
         nextCheckAt,
         lastCheckedAt,
+        lastHealthyCheckedAt,
+        lastHealthyFingerprint,
         lastSummary,
         history,
         lastError,
@@ -1221,12 +1256,38 @@ export function createQ1Monitor({
     return Math.round(min + random() * (max - min));
   }
 
+  function isHealthyCheckFresh(maxAgeMs, at = now()) {
+    if (!Number.isFinite(lastHealthyCheckedAt) || lastHealthyCheckedAt <= 0) return false;
+    if (!lastHealthyFingerprint) return false;
+    const live = resolveUpstreamAndKeyAtomic();
+    if (!live.ok || live.fingerprint !== lastHealthyFingerprint) return false;
+    const age = at - lastHealthyCheckedAt;
+    return age >= 0 && age <= maxAgeMs;
+  }
+
+  function clearStaleHealthAndPendingIfLegacyLocked() {
+    if (!resolveProviderInfoLive().legacyProxyUrlDetected) return false;
+    let changed = false;
+    if (lastHealthyCheckedAt !== null || lastHealthyFingerprint !== null) {
+      lastHealthyCheckedAt = null;
+      lastHealthyFingerprint = null;
+      changed = true;
+    }
+    if (pendingPoolAction === 'add') {
+      pendingPoolAction = null;
+      pendingActionNextRetryAt = null;
+      pendingActionFingerprint = null;
+      changed = true;
+    }
+    return changed;
+  }
+
   function currentCadence() {
     return resolveAdaptiveCadence({
       config,
       inPool,
       poolMode: config.poolMode,
-      lastOAuthSignal: lastOAuthPoolSignal,
+      lastOAuthSignal: isValidOAuthSignal(lastOAuthPoolSignal, now()) ? lastOAuthPoolSignal : null,
     });
   }
 
@@ -1271,7 +1332,7 @@ export function createQ1Monitor({
 
     if (isTightening) {
       const staleMs = config.cadencePrecheckStaleMinutes * MINUTE;
-      if ((nextTier === 'warn' || nextTier === 'in_pool') && (lastCheckedAt === null || (at - lastCheckedAt) >= staleMs)) {
+      if ((nextTier === 'warn' || nextTier === 'in_pool') && !isHealthyCheckFresh(staleMs, at)) {
         nextCheckAt = at;
         if (
           allowPrecheck &&
@@ -1312,7 +1373,7 @@ export function createQ1Monitor({
 
   function applyAccountDiscovery(codexAccounts, membersMap = null) {
     const localAccess = readLocalAccessSafe();
-    const discovered = discoverQ1Account(codexAccounts, localAccess, config.accountId);
+    const discovered = discoverQ1Account(codexAccounts, localAccess, config.accountId, { accountsListed: hasListedAccounts });
     accountId = discovered.accountId;
     accountSource = discovered.source;
     accountError = discovered.error;
@@ -1362,6 +1423,8 @@ export function createQ1Monitor({
     blockedAt = null;
     nextCheckAt = null;
     lastCheckedAt = null;
+    lastHealthyCheckedAt = null;
+    lastHealthyFingerprint = null;
     lastSummary = null;
     lastPoolActionError = null;
     lastError = null;
@@ -1484,6 +1547,7 @@ export function createQ1Monitor({
 
   async function processPendingPoolActionLocked({ isBootLegacyReconcile = false } = {}) {
     if (disposed || config.enabled === false || !boundAccountId) return;
+    clearStaleHealthAndPendingIfLegacyLocked();
     if (!pendingPoolAction && isBootLegacyReconcile && status === 'blocked' && inPool === true) {
       pendingPoolAction = 'remove';
       pendingActionNextRetryAt = null;
@@ -1491,6 +1555,7 @@ export function createQ1Monitor({
     if (!pendingPoolAction) return;
 
     const action = pendingPoolAction;
+    const at = now();
     if (action === 'remove' && inPool === false) {
       pendingPoolAction = null;
       pendingActionNextRetryAt = null;
@@ -1500,51 +1565,64 @@ export function createQ1Monitor({
       return;
     }
     if (action === 'add' && inPool === true) {
-      status = 'ok';
-      blockedAt = null;
+      // Clear pending without rewriting unknown/blocked status to ok!
       pendingPoolAction = null;
       pendingActionNextRetryAt = null;
       pendingActionFingerprint = null;
-      if (config.poolMode === 'on_demand' && !standbyEnteredAt) standbyEnteredAt = now();
+      if (config.poolMode === 'on_demand' && !standbyEnteredAt) standbyEnteredAt = at;
       if (lastPoolActionError) lastPoolActionError = null;
       await persist();
       return;
     }
-    if (action === 'add' && config.poolMode === 'on_demand') {
-      if (status === 'blocked' || (manualPoolPin !== 'in' && lastOAuthPoolSignal && !isStandbyNeeded(lastOAuthPoolSignal, config))) {
+
+    const legacyNow = Boolean(resolveProviderInfoLive().legacyProxyUrlDetected);
+    const hasFreshWater = lastCockpitManaged === true && isValidOAuthSignal(lastOAuthPoolSignal, at);
+
+    if (action === 'add') {
+      const healthyNow = status === 'ok' || status === 'near_miss';
+      const hasValidTarget = Boolean(boundAccountId && !accountError && !listAccountsFailed);
+      const liveFp = resolveUpstreamAndKeyAtomic();
+      const fpMatches = Boolean(pendingActionFingerprint && liveFp.ok && liveFp.fingerprint === pendingActionFingerprint);
+      const modeAllowsAdd = config.poolMode === 'always_in_pool'
+        ? manualPoolPin !== 'out'
+        : (manualPoolPin === 'in' || (hasFreshWater && isStandbyNeeded(lastOAuthPoolSignal, config)));
+      if (!healthyNow || !hasValidTarget || legacyNow || !fpMatches || !modeAllowsAdd) {
         pendingPoolAction = null;
         pendingActionNextRetryAt = null;
         pendingActionFingerprint = null;
+        if (!fpMatches && healthyNow && !legacyNow) {
+          emitLog('info', 'q1 待办移回号池动作已因上游配置或密钥变更作废');
+        }
         await persist();
         return;
       }
-    }
-    if (action === 'add' && pendingActionFingerprint) {
-      const liveFp = resolveUpstreamAndKeyAtomic();
-      if (!liveFp.ok || liveFp.fingerprint !== pendingActionFingerprint) {
+    } else if (action === 'remove' && status !== 'blocked') {
+      // Non-blocked exit-to-standby retry: cancel if switched to always_in_pool, pinned in, or OAuth needs fallback again.
+      if (
+        config.poolMode === 'always_in_pool' ||
+        manualPoolPin === 'in' ||
+        (hasFreshWater && isStandbyNeeded(lastOAuthPoolSignal, config))
+      ) {
         pendingPoolAction = null;
         pendingActionNextRetryAt = null;
         pendingActionFingerprint = null;
-        emitLog('info', 'q1 待办移回号池动作已因上游配置或密钥变更作废');
         await persist();
         return;
       }
     }
 
-    const at = now();
     if (pendingActionNextRetryAt !== null && at < pendingActionNextRetryAt) return;
 
     const targetId = boundAccountId;
     const res = await performPoolMutationLocked(action, targetId, action === 'remove' ? '待办移出重试' : '待办移回重试');
     if (res.ok) {
+      stateEpoch += 1; // Invalidate any in-flight check started before retry mutated the pool.
       pendingPoolAction = null;
       pendingActionNextRetryAt = null;
       pendingActionFingerprint = null;
       if (action === 'add') {
-        status = 'ok';
-        blockedAt = null;
         if (config.poolMode === 'on_demand') standbyEnteredAt = now();
-        scheduleNextCheckFrom(now(), 'ok');
+        scheduleNextCheckFrom(now(), status);
         const msg = config.poolMode === 'on_demand'
           ? `q1 已自动拉入号池兜底（${formatShortQ1AccountId(targetId)}）`
           : `q1 已恢复并移回号池（${formatShortQ1AccountId(targetId)}）`;
@@ -1559,6 +1637,7 @@ export function createQ1Monitor({
         notify('q1 已移出 Cockpit 号池', msg);
       } else {
         standbyEnteredAt = null;
+        scheduleNextCheckFrom(now(), status);
         const msg = `q1 已退回池外健康待命（${formatShortQ1AccountId(targetId)}）`;
         emitLog('pool', msg);
         appendHistory({ kind: 'pool', status, outcome: 'pending_exit_succeeded', inPool, message: msg });
@@ -1593,6 +1672,7 @@ export function createQ1Monitor({
         const listed = await cockpitCli.listAccounts('codex');
         if (Array.isArray(listed)) {
           knownCodexAccounts = listed;
+          hasListedAccounts = true;
           listAccountsFailed = false;
         } else {
           listOk = false;
@@ -1650,9 +1730,11 @@ export function createQ1Monitor({
       lastPoolActionError = `读取号池成员失败：${membersRes.reason}`;
     }
 
-    if (accountSwitched) {
+    const clearedLegacy = clearStaleHealthAndPendingIfLegacyLocked();
+    if (accountSwitched || clearedLegacy) {
       await persist();
-    } else if (allowPendingRetry) {
+    }
+    if (!accountSwitched && allowPendingRetry) {
       await processPendingPoolActionLocked({ isBootLegacyReconcile });
     }
 
@@ -1752,6 +1834,8 @@ export function createQ1Monitor({
         blockedAt = Number.isFinite(saved.blockedAt) && saved.blockedAt > 0 ? saved.blockedAt : null;
         nextCheckAt = Number.isFinite(saved.nextCheckAt) && saved.nextCheckAt > 0 ? saved.nextCheckAt : null;
         lastCheckedAt = Number.isFinite(saved.lastCheckedAt) && saved.lastCheckedAt > 0 ? saved.lastCheckedAt : null;
+        lastHealthyCheckedAt = Number.isFinite(saved.lastHealthyCheckedAt) && saved.lastHealthyCheckedAt > 0 ? saved.lastHealthyCheckedAt : null;
+        lastHealthyFingerprint = typeof saved.lastHealthyFingerprint === 'string' && saved.lastHealthyFingerprint ? saved.lastHealthyFingerprint : null;
         lastSummary = saved.lastSummary && typeof saved.lastSummary === 'object' ? saved.lastSummary : null;
         history = Array.isArray(saved.history)
           ? saved.history.map(sanitizeHistoryEntry).filter(Boolean).slice(0, HISTORY_LIMIT)
@@ -1791,12 +1875,24 @@ export function createQ1Monitor({
     return true;
   }
 
-  async function executeCheck({ manual = false, trigger = manual ? 'manual' : 'scheduled' } = {}) {
+  async function executeCheck({ manual = false, trigger = manual ? 'manual' : 'scheduled', expectedEpoch = null } = {}) {
     await ready;
 
-    // Phase 1: briefly hold lock to validate inputs, check busy & schedule due, and snapshot epoch/target/provider atomically.
+    // Phase 1: briefly hold lock to validate inputs, epoch, busy & schedule due, and snapshot atomically.
     const startSnap = await withMutationLock(async () => {
       if (disposed || inFlight) return { ok: false, ran: false, reason: inFlight ? 'busy' : 'disposed' };
+      if (expectedEpoch !== null && expectedEpoch !== stateEpoch) {
+        return { ok: true, ran: false, skipped: 'stale_epoch', reason: 'stale_epoch' };
+      }
+      if (trigger !== 'manual' && config.enabled === false) {
+        return { ok: true, ran: false, skipped: 'auto_disabled', reason: 'auto_disabled' };
+      }
+      if (trigger !== 'manual' && status === 'blocked') {
+        const floor = (lastCheckedAt ?? now()) + config.blockedRetryMinMinutes * MINUTE;
+        if (now() < floor) {
+          return { ok: true, ran: false, skipped: 'blocked_cooldown', reason: 'blocked_cooldown' };
+        }
+      }
       if (trigger === 'scheduled' && nextCheckAt !== null && now() < nextCheckAt) {
         return { ok: true, ran: false, skipped: 'not_due', reason: 'not_due' };
       }
@@ -1873,6 +1969,8 @@ export function createQ1Monitor({
           const hitRate = totalValid > 0 ? Math.round((totalPass / totalValid) * 1000) / 1000 : null;
 
           if (allRoundsStrictPass && rounds.length === requiredRounds) {
+            lastHealthyCheckedAt = endAt;
+            lastHealthyFingerprint = captured.providerFingerprint;
             lastSummary = {
               outcome: 'recover',
               rounds: rounds.length,
@@ -1901,7 +1999,10 @@ export function createQ1Monitor({
             if (config.poolMode === 'on_demand') {
               status = 'ok';
               blockedAt = null;
-              const needFallbackNow = manualPoolPin !== 'out' && isStandbyNeeded(lastOAuthPoolSignal, config);
+              const needFallbackNow = manualPoolPin !== 'out' &&
+                lastCockpitManaged === true &&
+                isValidOAuthSignal(lastOAuthPoolSignal, endAt) &&
+                isStandbyNeeded(lastOAuthPoolSignal, config);
               if (!needFallbackNow) {
                 pendingPoolAction = null;
                 pendingActionNextRetryAt = null;
@@ -1939,12 +2040,13 @@ export function createQ1Monitor({
               return { ran: true, outcome: 'recover', status, inPool, poolPaused, pendingPoolAction, poolActionError: lastPoolActionError };
             }
 
+            // always_in_pool: recovery verified 2x clean -> status='ok', add to pool (keep pending 'add' with fingerprint if CLI temporarily fails so retry works without allowing blocked/unknown add replay).
+            status = 'ok';
+            blockedAt = null;
             pendingPoolAction = 'add';
             pendingActionFingerprint = captured.providerFingerprint;
             const poolRes = await performPoolMutationLocked('add', captured.targetAccountId, '复测连续全真自动移回号池');
             if (poolRes.ok) {
-              status = 'ok';
-              blockedAt = null;
               pendingPoolAction = null;
               pendingActionNextRetryAt = null;
               pendingActionFingerprint = null;
@@ -1954,10 +2056,9 @@ export function createQ1Monitor({
               notify('q1 已移回 Cockpit 号池', msg);
               appendHistory({ kind: 'recover', status, outcome: 'recover', inPool, hitRate: 1, totalPass, totalValid, totalDegraded: 0, message: msg });
             } else {
-              // Keep status = 'blocked' and pendingPoolAction = 'add' so automatic retry finishes re-adding!
               pendingActionNextRetryAt = endAt + PENDING_ACTION_RETRY_MS;
               scheduleNextCheckFrom(endAt, 'blocked');
-              const msg = `q1 复测恢复全真，但移回号池失败（保持移出态并将在 2m 后重试）：${poolRes.error}`;
+              const msg = `q1 复测恢复全真，但移回号池失败（2m 后重试补回）：${poolRes.error}`;
               emitLog('warn', msg);
               notify('q1 已恢复但移回号池失败', msg);
               appendHistory({ kind: 'warn', status, outcome: 'recover_add_failed', inPool, hitRate: 1, totalPass, totalValid, totalDegraded: 0, message: msg });
@@ -1968,11 +2069,15 @@ export function createQ1Monitor({
 
           // Strict recovery NOT passed (degraded, error, timeout, or insufficient samples).
           const outcome = sawDegraded ? 'still_blocked' : 'blocked_inconclusive';
-          if (sawDegraded && pendingPoolAction === 'add') {
-            // Immediately revoke stale pending 'add' upon fresh degradation verdict.
-            pendingPoolAction = (config.enabled !== false && inPool === true) ? 'remove' : null;
-            pendingActionNextRetryAt = null;
-            pendingActionFingerprint = null;
+          if (sawDegraded) {
+            lastHealthyCheckedAt = null;
+            lastHealthyFingerprint = null;
+            if (pendingPoolAction === 'add') {
+              // Immediately revoke stale pending 'add' upon fresh degradation verdict.
+              pendingPoolAction = (config.enabled !== false && inPool === true) ? 'remove' : null;
+              pendingActionNextRetryAt = null;
+              pendingActionFingerprint = null;
+            }
           }
           scheduleNextCheckFrom(endAt, 'blocked');
           lastSummary = {
@@ -2047,6 +2152,8 @@ export function createQ1Monitor({
 
         if (totalDegraded === 0) {
           status = 'ok';
+          lastHealthyCheckedAt = endAt;
+          lastHealthyFingerprint = captured.providerFingerprint;
           lastSummary = {
             outcome: 'pass',
             rounds: rounds.length,
@@ -2061,28 +2168,39 @@ export function createQ1Monitor({
           const msg = `q1 测智全真（${rounds.length} 轮 ${totalPass}/${totalValid} 命中 ${captured.model}）`;
           emitLog('pass', msg);
           appendHistory({ kind: 'pass', status, outcome: 'pass', inPool, hitRate: 1, totalPass, totalValid, totalDegraded, message: msg });
-          if (
-            config.poolMode === 'on_demand' &&
+          const wantOnDemandAdd = config.poolMode === 'on_demand' &&
             config.enabled !== false &&
             inPool === false &&
             manualPoolPin !== 'out' &&
-            isStandbyNeeded(lastOAuthPoolSignal, config)
-          ) {
+            lastCockpitManaged === true &&
+            isValidOAuthSignal(lastOAuthPoolSignal, endAt) &&
+            isStandbyNeeded(lastOAuthPoolSignal, config);
+          const wantAlwaysAdd = config.poolMode === 'always_in_pool' &&
+            config.enabled !== false &&
+            inPool === false &&
+            manualPoolPin !== 'out' &&
+            !resolveProviderInfoLive().legacyProxyUrlDetected;
+          if (wantOnDemandAdd || wantAlwaysAdd) {
             pendingPoolAction = 'add';
             pendingActionFingerprint = captured.providerFingerprint;
-            const addRes = await performPoolMutationLocked('add', captured.targetAccountId, '测智通过且 OAuth 见底，自动拉入号池兜底');
+            const reasonText = wantAlwaysAdd ? '常驻池内模式健康通过，自动补入号池' : '测智通过且 OAuth 见底，自动拉入号池兜底';
+            const addRes = await performPoolMutationLocked('add', captured.targetAccountId, reasonText);
             if (addRes.ok) {
-              standbyEnteredAt = endAt;
+              if (wantOnDemandAdd) standbyEnteredAt = endAt;
               pendingPoolAction = null;
               pendingActionNextRetryAt = null;
               pendingActionFingerprint = null;
-              const enterMsg = `q1 测智通过且 OAuth 见底，已自动拉入号池兜底（${formatShortQ1AccountId(captured.targetAccountId)}）`;
+              const enterMsg = wantAlwaysAdd
+                ? `q1 测智通过（常驻池内），已自动补入号池（${formatShortQ1AccountId(captured.targetAccountId)}）`
+                : `q1 测智通过且 OAuth 见底，已自动拉入号池兜底（${formatShortQ1AccountId(captured.targetAccountId)}）`;
               emitLog('pool', enterMsg);
-              notify('q1 已拉入号池兜底', enterMsg);
-              appendHistory({ kind: 'pool', status, outcome: 'standby_entered', inPool, hitRate: 1, totalPass, totalValid, totalDegraded, message: enterMsg });
+              notify(wantAlwaysAdd ? 'q1 已补入 Cockpit 号池' : 'q1 已拉入号池兜底', enterMsg);
+              appendHistory({ kind: 'pool', status, outcome: wantAlwaysAdd ? 'always_in_pool_entered' : 'standby_entered', inPool, hitRate: 1, totalPass, totalValid, totalDegraded, message: enterMsg });
             } else {
               pendingActionNextRetryAt = endAt + PENDING_ACTION_RETRY_MS;
-              const errMsg = `q1 测智通过但拉入号池兜底失败（2m 后重试）：${addRes.error}`;
+              const errMsg = wantAlwaysAdd
+                ? `q1 测智通过但补入号池失败（2m 后重试）：${addRes.error}`
+                : `q1 测智通过但拉入号池兜底失败（2m 后重试）：${addRes.error}`;
               emitLog('warn', errMsg);
               appendHistory({ kind: 'warn', status, outcome: 'standby_enter_failed', inPool, message: errMsg });
             }
@@ -2122,12 +2240,14 @@ export function createQ1Monitor({
         if (confirmRound.degradedCount >= 1) {
           status = 'blocked';
           blockedAt = endAt;
+          lastHealthyCheckedAt = null;
+          lastHealthyFingerprint = null;
           manualPoolPin = null;
           standbyEnteredAt = null;
           pendingActionFingerprint = null;
           let poolRes = { ok: true, error: null, inPool, poolPaused };
           const alreadyOutInStandby = config.poolMode === 'on_demand' && inPool === false;
-          if (config.enabled !== false && !alreadyOutInStandby) {
+          if (config.enabled !== false && (!alreadyOutInStandby || inPool === true)) {
             pendingPoolAction = 'remove';
             poolRes = await performPoolMutationLocked('remove', captured.targetAccountId, '确认降智自动移出号池');
             if (poolRes.ok) {
@@ -2178,6 +2298,8 @@ export function createQ1Monitor({
 
         // Round 3 passed -> near_miss, NEVER remove from pool.
         status = 'near_miss';
+        lastHealthyCheckedAt = endAt;
+        lastHealthyFingerprint = captured.providerFingerprint;
         lastSummary = {
           outcome: 'near_miss',
           rounds: allRounds.length,
@@ -2203,7 +2325,13 @@ export function createQ1Monitor({
         }
         const safeErr = scrubError(err, captured.apiKey, 'LMFPD_BATCH_ERROR');
         lastError = safeErr;
-        nextCheckAt = now() + randomRangeMs(errorRetryMinMinutes, errorRetryMaxMinutes);
+        const retryAt = now() + randomRangeMs(errorRetryMinMinutes, errorRetryMaxMinutes);
+        if (status === 'blocked') {
+          const minCooldownFloor = (lastCheckedAt ?? now()) + config.blockedRetryMinMinutes * MINUTE;
+          nextCheckAt = Math.max(minCooldownFloor, retryAt);
+        } else {
+          nextCheckAt = retryAt;
+        }
         emitLog('inconclusive', `q1 测智异常（不误封）：${safeErr}`);
         appendHistory({ kind: 'inconclusive', status, outcome: 'batch_error', inPool, message: `测智异常（不误移出）：${safeErr}` });
         await persist();
@@ -2266,13 +2394,34 @@ export function createQ1Monitor({
     };
   }
 
-  async function manualBlock(reason = null) {
+  function checkExpectedAccountId(expectedAccountId) {
+    if (typeof expectedAccountId !== 'string' || expectedAccountId.trim() === '') return null;
+    const expected = expectedAccountId.trim();
+    const current = boundAccountId || accountId;
+    if (expected !== current) {
+      return {
+        success: false,
+        error: 'ACCOUNT_TARGET_CHANGED',
+        reason: '目标 q1 账号已变化，已拒绝本次操作，请刷新确认后重试。',
+        status,
+        inPool,
+        poolPaused,
+      };
+    }
+    return null;
+  }
+
+  async function manualBlock(reason = null, opts = {}) {
     await ready;
     return withMutationLock(async () => {
       if (disposed) return { success: false, status, inPool, poolPaused, reason: 'disposed' };
+      const targetMismatch = checkExpectedAccountId(opts?.expectedAccountId);
+      if (targetMismatch) return targetMismatch;
       stateEpoch += 1; // Invalidate any in-flight check immediately!
       if (!boundAccountId && cockpitCli) {
         await refreshPoolStateLocked({ allowPendingRetry: false });
+        const recheckMismatch = checkExpectedAccountId(opts?.expectedAccountId);
+        if (recheckMismatch) return recheckMismatch;
       }
       const targetId = boundAccountId;
       const poolRes = await performPoolMutationLocked('remove', targetId, reason || '手动移出号池');
@@ -2292,6 +2441,8 @@ export function createQ1Monitor({
       const at = now();
       status = 'blocked';
       blockedAt = at;
+      lastHealthyCheckedAt = null;
+      lastHealthyFingerprint = null;
       manualPoolPin = null;
       standbyEnteredAt = null;
       pendingPoolAction = null;
@@ -2307,13 +2458,37 @@ export function createQ1Monitor({
     });
   }
 
-  async function manualUnblock(reason = null) {
+  async function manualUnblock(reason = null, opts = {}) {
     await ready;
     return withMutationLock(async () => {
       if (disposed) return { success: false, status, inPool, poolPaused, reason: 'disposed' };
+      const targetMismatch = checkExpectedAccountId(opts?.expectedAccountId);
+      if (targetMismatch) return targetMismatch;
+      if (status !== 'ok' && status !== 'near_miss') {
+        return {
+          success: false,
+          error: 'Q1_NOT_VERIFIED_HEALTHY',
+          reason: '需先点「立即测智」通过后再入池。',
+          status,
+          inPool,
+          poolPaused,
+        };
+      }
+      if (resolveProviderInfoLive().legacyProxyUrlDetected) {
+        return {
+          success: false,
+          error: 'Q1_NOT_VERIFIED_HEALTHY',
+          reason: 'Cockpit q1 仍指向本地回环地址，请先改回真实上游后再入池。',
+          status,
+          inPool,
+          poolPaused,
+        };
+      }
       stateEpoch += 1; // Invalidate any in-flight check immediately!
       if (!boundAccountId && cockpitCli) {
         await refreshPoolStateLocked({ allowPendingRetry: false });
+        const recheckMismatch = checkExpectedAccountId(opts?.expectedAccountId);
+        if (recheckMismatch) return recheckMismatch;
       }
       const targetId = boundAccountId;
       const poolRes = await performPoolMutationLocked('add', targetId, reason || '手动移回号池');
@@ -2331,7 +2506,6 @@ export function createQ1Monitor({
         };
       }
       const at = now();
-      status = 'ok';
       blockedAt = null;
       if (config.poolMode === 'on_demand') {
         manualPoolPin = 'in';
@@ -2340,7 +2514,7 @@ export function createQ1Monitor({
       pendingPoolAction = null;
       pendingActionNextRetryAt = null;
       pendingActionFingerprint = null;
-      scheduleNextCheckFrom(at, 'ok');
+      scheduleNextCheckFrom(at, status);
       const msg = reason || (config.poolMode === 'on_demand'
         ? `手动将 q1（${formatShortQ1AccountId(targetId) || 'q1'}）固定移入号池`
         : `手动将 q1（${formatShortQ1AccountId(targetId) || 'q1'}）移回 Cockpit 号池`);
@@ -2352,13 +2526,17 @@ export function createQ1Monitor({
     });
   }
 
-  async function returnToStandby(reason = null) {
+  async function returnToStandby(reason = null, opts = {}) {
     await ready;
     return withMutationLock(async () => {
       if (disposed) return { success: false, status, inPool, poolPaused, reason: 'disposed' };
+      const targetMismatch = checkExpectedAccountId(opts?.expectedAccountId);
+      if (targetMismatch) return targetMismatch;
       stateEpoch += 1;
       if (!boundAccountId && cockpitCli) {
         await refreshPoolStateLocked({ allowPendingRetry: false });
+        const recheckMismatch = checkExpectedAccountId(opts?.expectedAccountId);
+        if (recheckMismatch) return recheckMismatch;
       }
       const prevTier = lastCadenceTier ?? currentCadence().tier;
       const targetId = boundAccountId;
@@ -2400,6 +2578,7 @@ export function createQ1Monitor({
         accountError,
         listAccountsFailed,
         legacyProxyUrlDetected: Boolean(resolveProviderInfoLive().legacyProxyUrlDetected),
+        lastCockpitManaged,
       });
       return {
         success: true,
@@ -2418,12 +2597,20 @@ export function createQ1Monitor({
     await ready;
     let shouldTriggerProbe = false;
     let probeTriggerName = 'standby_probe';
+    let probeExpectedEpoch = null;
     const outcome = await withMutationLock(async () => {
       if (disposed) return { ok: false, skipped: 'disposed', action: 'none', inPool, poolPaused };
-      if (!isValidOAuthSignal(poolSignal)) {
+      const prevTier = lastCadenceTier ?? currentCadence().tier;
+      clearStaleHealthAndPendingIfLegacyLocked();
+      if (!isValidOAuthSignal(poolSignal, null)) {
+        lastCockpitManaged = Boolean(poolSignal?.cockpitManaged === true);
+        lastOAuthPoolSignal = null;
+        const rec = reconcileCadenceTransitionLocked(prevTier, { allowPrecheck: false });
+        if (rec.changed) await persist();
+        onChanged();
         return { ok: true, skipped: 'invalid_pool_signal', action: 'none', inPool, poolPaused };
       }
-      const prevTier = lastCadenceTier ?? currentCadence().tier;
+      lastCockpitManaged = true;
       lastOAuthPoolSignal = {
         cockpitManaged: true,
         fresh: true,
@@ -2481,14 +2668,15 @@ export function createQ1Monitor({
           }
           const at = now();
           const cliffStaleMs = config.cliffFreshnessMaxMinutes * MINUTE;
-          const isCliffStale = lastCheckedAt === null || (at - lastCheckedAt) > cliffStaleMs;
+          const isCliffStale = !isHealthyCheckFresh(cliffStaleMs, at);
           if (isCliffStale && lastOAuthPoolSignal.usableOAuthCount >= 1) {
             reconcileCadenceTransitionLocked(prevTier, { allowPrecheck: false });
             if (!inFlight && (unknownCheckTriggeredAt === 0 || (at - unknownCheckTriggeredAt) >= UNKNOWN_PROBE_THROTTLE_MS)) {
               unknownCheckTriggeredAt = at;
               shouldTriggerProbe = true;
               probeTriggerName = 'cliff_probe';
-              emitLog('info', `OAuth 号池见底但 q1 测智已超 ${config.cliffFreshnessMaxMinutes}m，先快检通过后再入池`);
+              probeExpectedEpoch = stateEpoch;
+              emitLog('info', `OAuth 号池见底但 q1 有效健康测智已超 ${config.cliffFreshnessMaxMinutes}m，先快检通过后再入池`);
               await persist();
               onChanged();
               return { ok: true, action: 'cliff_probe_triggered', inPool, poolPaused };
@@ -2508,6 +2696,7 @@ export function createQ1Monitor({
               unknownCheckTriggeredAt = enteredAt;
               shouldTriggerProbe = true;
               probeTriggerName = 'cliff_recheck';
+              probeExpectedEpoch = stateEpoch;
             }
             const msg = isCliffStale && lastOAuthPoolSignal.usableOAuthCount === 0
               ? `OAuth 彻底断粮（0 号可用 / 5h ${formatYiShort(lastOAuthPoolSignal.remainingFiveHourTokens)}），已先拉入 q1 兜底并触发立即补测`
@@ -2538,6 +2727,7 @@ export function createQ1Monitor({
             unknownCheckTriggeredAt = at;
             shouldTriggerProbe = true;
             probeTriggerName = 'standby_probe';
+            probeExpectedEpoch = stateEpoch;
             emitLog('info', 'OAuth 号池见底，但 q1 尚未测智；先触发测智确认健康后再决定入池');
             return { ok: true, action: 'probe_triggered', inPool, poolPaused };
           }
@@ -2545,8 +2735,11 @@ export function createQ1Monitor({
         }
       }
 
-      // 3. OAuth pool recovered with hysteresis & dwell time -> exit back to standby outside pool.
+      // 3. OAuth pool recovered with hysteresis & dwell time -> exit back to standby outside pool (respect backoff).
       if (inPool === true && manualPoolPin !== 'in' && canExit) {
+        if (pendingPoolAction === 'remove' && pendingActionNextRetryAt !== null && now() < pendingActionNextRetryAt) {
+          return { ok: true, action: 'exit_backoff', inPool, poolPaused };
+        }
         const elapsed = standbyEnteredAt ? (now() - standbyEnteredAt) : Infinity;
         if (standbyEnteredAt && elapsed < config.minStandbyDwellMs) {
           return { ok: true, action: 'exit_dwell_wait', remainingMs: config.minStandbyDwellMs - elapsed, inPool, poolPaused };
@@ -2579,7 +2772,8 @@ export function createQ1Monitor({
       if (rec.triggeredPrecheck) {
         shouldTriggerProbe = true;
         probeTriggerName = 'cadence_precheck';
-        emitLog('info', `OAuth 水位切档至「${rec.cadence.label}」，已超 ${config.cadencePrecheckStaleMinutes}m 未测智，触发提前预检`);
+        probeExpectedEpoch = stateEpoch;
+        emitLog('info', `OAuth 水位切档至「${rec.cadence.label}」，已超 ${config.cadencePrecheckStaleMinutes}m 无有效健康测智，触发提前预检`);
       }
       if (rec.changed) {
         await persist();
@@ -2590,14 +2784,14 @@ export function createQ1Monitor({
 
     if (shouldTriggerProbe && !disposed) {
       queueMicrotask(() => {
-        if (!disposed) void executeCheck({ manual: false, trigger: probeTriggerName });
+        if (!disposed) void executeCheck({ manual: false, trigger: probeTriggerName, expectedEpoch: probeExpectedEpoch });
       });
     }
     return outcome;
   }
 
-  async function setBlocked(blocked, reason = null) {
-    return blocked ? manualBlock(reason) : manualUnblock(reason);
+  async function setBlocked(blocked, reason = null, opts = {}) {
+    return blocked ? manualBlock(reason, opts) : manualUnblock(reason, opts);
   }
 
   async function setConfig(patch) {
@@ -2636,15 +2830,26 @@ export function createQ1Monitor({
 
       const prevConfig = config;
       const prevSource = upstreamSource;
+      const prevEffectiveId = boundAccountId || accountId;
       config = sanitizeQ1Config(patch, config);
       if (patch && typeof patch === 'object' && typeof patch.upstreamBaseUrl === 'string') {
         upstreamSource = config.upstreamBaseUrl ? 'manual' : 'auto';
       }
-      const accountChanged = config.accountId !== prevConfig.accountId;
+      const accountConfigChanged = config.accountId !== prevConfig.accountId;
+      const modelChanged = config.model !== prevConfig.model;
       const poolModeChanged = config.poolMode !== prevConfig.poolMode;
       const upstreamChanged = config.upstreamBaseUrl !== prevConfig.upstreamBaseUrl || upstreamSource !== prevSource;
       const enabledChanged = config.enabled !== prevConfig.enabled;
       const anyConfigChanged = upstreamChanged || JSON.stringify(config) !== JSON.stringify(prevConfig);
+
+      // Determine whether the EFFECTIVE account actually changed (auto A -> explicit A keeps state & pin!).
+      let nextEffectiveId = prevEffectiveId;
+      if (accountConfigChanged) {
+        const previewDiscovery = discoverQ1Account(knownCodexAccounts, readLocalAccessSafe(), config.accountId, { accountsListed: hasListedAccounts });
+        nextEffectiveId = previewDiscovery.accountId;
+      }
+      const effectiveAccountChanged = accountConfigChanged && nextEffectiveId !== prevEffectiveId;
+
       const cadenceKeys = [
         'poolMode', 'autoScaleSmallPool', 'adaptiveCadence',
         'enterMaxUsableOAuth', 'enterMaxFiveHourTokens', 'exitMinUsableOAuth', 'exitMinFiveHourTokens',
@@ -2656,9 +2861,17 @@ export function createQ1Monitor({
         'blockedRetryMinMinutes', 'blockedRetryMaxMinutes',
       ];
       const cadenceChanged = cadenceKeys.some((k) => config[k] !== prevConfig[k]);
-      if (poolModeChanged || accountChanged) {
+      if (poolModeChanged || effectiveAccountChanged) {
         manualPoolPin = null;
         standbyEnteredAt = null;
+      }
+      if (modelChanged || upstreamChanged || effectiveAccountChanged) {
+        status = 'unknown';
+        lastHealthyCheckedAt = null;
+        lastHealthyFingerprint = null;
+        pendingPoolAction = null;
+        pendingActionNextRetryAt = null;
+        pendingActionFingerprint = null;
       }
       if (anyConfigChanged) {
         stateEpoch += 1;
@@ -2688,7 +2901,7 @@ export function createQ1Monitor({
         scheduleLoop();
       }
 
-      if (accountChanged) {
+      if (accountConfigChanged) {
         if (cockpitCli) {
           // NEVER trigger pending actions when switching target accounts!
           await refreshPoolStateLocked({ allowPendingRetry: false });
@@ -2700,6 +2913,40 @@ export function createQ1Monitor({
         }
       } else if (enabledChanged && config.enabled === true && cockpitCli) {
         await refreshPoolStateLocked({ allowPendingRetry: true });
+      }
+
+      // P1-9: switching back to always_in_pool re-adds healthy account immediately (or queues retry with fingerprint).
+      if (
+        poolModeChanged &&
+        config.poolMode === 'always_in_pool' &&
+        config.enabled !== false &&
+        (status === 'ok' || status === 'near_miss') &&
+        boundAccountId &&
+        !accountError &&
+        !listAccountsFailed &&
+        !resolveProviderInfoLive().legacyProxyUrlDetected &&
+        manualPoolPin !== 'out' &&
+        inPool === false
+      ) {
+        const liveFp = resolveUpstreamAndKeyAtomic();
+        const addRes = await performPoolMutationLocked('add', boundAccountId, '切回常驻池内模式，健康 q1 自动入池');
+        if (addRes.ok) {
+          stateEpoch += 1;
+          pendingPoolAction = null;
+          pendingActionNextRetryAt = null;
+          pendingActionFingerprint = null;
+          standbyEnteredAt = null;
+          const enterMsg = `已切回常驻池内模式，健康 q1 已自动入池（${formatShortQ1AccountId(boundAccountId)}）`;
+          emitLog('pool', enterMsg);
+          appendHistory({ kind: 'pool', status, outcome: 'always_in_pool_entered', inPool, message: enterMsg });
+        } else {
+          pendingPoolAction = 'add';
+          pendingActionNextRetryAt = now() + PENDING_ACTION_RETRY_MS;
+          pendingActionFingerprint = liveFp.ok ? liveFp.fingerprint : null;
+          const errMsg = `已切回常驻池内模式，但入池失败（2m 后重试）：${addRes.error}`;
+          emitLog('warn', errMsg);
+          appendHistory({ kind: 'warn', status, outcome: 'always_in_pool_enter_failed', inPool, message: errMsg });
+        }
       }
 
       await persist();
@@ -2732,6 +2979,7 @@ export function createQ1Monitor({
       accountError,
       listAccountsFailed,
       legacyProxyUrlDetected,
+      lastCockpitManaged,
     });
     const gptBlocked = config.poolMode === 'on_demand'
       ? Boolean(status === 'blocked' || (inPool === true && poolPaused === true) || (inPool === false && pendingPoolAction === 'add'))
@@ -2740,7 +2988,7 @@ export function createQ1Monitor({
       ? Boolean(activeId && ((poolRoutable && status !== 'blocked') || standbyReady) && !legacyProxyUrlDetected)
       : Boolean(activeId && poolRoutable && !legacyProxyUrlDetected);
     const cadence = currentCadence();
-    const oauthSignal = lastOAuthPoolSignal
+    const oauthSignal = isValidOAuthSignal(lastOAuthPoolSignal, now())
       ? {
           totalOAuthPoolCount: lastOAuthPoolSignal.totalOAuthPoolCount,
           usableOAuthCount: lastOAuthPoolSignal.usableOAuthCount,
@@ -2779,6 +3027,8 @@ export function createQ1Monitor({
       blockedAt,
       nextCheckAt,
       lastCheckedAt,
+      lastHealthyCheckedAt,
+      lastHealthyFingerprint,
       degradedRate: computeDegradedRate(lastSummary),
       summary: buildSummaryText({
         status,

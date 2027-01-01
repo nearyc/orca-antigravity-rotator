@@ -464,6 +464,7 @@ test('panel/index.html inline script parses cleanly, has unique IDs, and include
     'codex-q1-sleep-max',
     'codex-q1-precheck-stale',
     'codex-q1-cliff-fresh',
+    'codex-q1-reset-cfg',
     'codex-q1-legacy-warning',
     'codex-q1-account-select',
     'codex-q1-card-upstream',
@@ -476,6 +477,14 @@ test('panel/index.html inline script parses cleanly, has unique IDs, and include
     'codex-iq-logs-card',
   ]) {
     assert.ok(seen.has(requiredId), `Missing required element #${requiredId}`);
+  }
+  assert.doesNotMatch(html, /codex-q1-(enter|exit)-5h/);
+  assert.match(html, /parseStrictNumber/);
+  assert.match(html, /q1FormDirty/);
+  assert.match(html, /expectedAccountId/);
+  assert.match(html, /需先点「立即测智」通过后再入池/);
+  for (const [, code] of scriptMatches) {
+    new Function(code);
   }
 });
 

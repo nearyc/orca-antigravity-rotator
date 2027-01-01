@@ -3964,6 +3964,17 @@ test('q1-health-matrix: 4-cell truth table for Codex pool vs q1 fallback and ind
   assert.equal(standbyHealth.health, 'healthy');
   assert.ok(!standbyHealth.highlights.some((h) => h.includes('已移出号池')));
 
+  // R2 P1-8: non-managed direct mode with q1 standbyReady=false & exhausted OAuth MUST trigger critical (NOT suppressed!)
+  const nonManagedCritical = evaluatePoolMonitor({
+    codexState: makeState([makeAccount('c1', 0, 0, { planType: 'plus' })], {
+      cockpitManaged: false,
+      q1: { poolMode: 'on_demand', status: 'ok', inPool: false, standbyReady: false, standbyState: 'unknown', accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: false, lastCheckedAt: BASE_NOW },
+    }),
+    antigravityState: agyOk,
+    now: BASE_NOW,
+  });
+  assert.equal(nonManagedCritical.health, 'critical');
+
   // ① Pool normal + q1 blocked -> healthy (retains highlight warning)
   const cNormalBlocked = evaluatePoolMonitor({
     codexState: makeState([makeAccount('c1', 80, 80, { planType: 'plus' })], { q1: q1Blocked }),

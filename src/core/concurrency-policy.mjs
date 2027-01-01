@@ -588,8 +588,12 @@ function summarizeQ1(state) {
       summary = '号池状态待核实';
     }
   } else if (inPool === false) {
-    status = 'unknown';
-    summary = '已移出号池';
+    if (pendingPoolAction === 'add') {
+      summary = '已恢复但移回失败（重试中）';
+    } else {
+      status = 'unknown';
+      summary = '已移出号池';
+    }
   } else if (inPool === true && poolPaused === true) {
     status = 'unknown';
     summary = '已在池但已暂停';

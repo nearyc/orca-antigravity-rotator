@@ -941,7 +941,10 @@
               <label class="iq-field">降智冷却最小 (分)<input id="codex-q1-blk-min" type="number" min="5" max="1440"></label>
               <label class="iq-field">降智冷却最大 (分)<input id="codex-q1-blk-max" type="number" min="5" max="1440"></label>
             </div>
-            <button id="codex-q1-save-cfg" class="compact primary" type="button" disabled>保存 q1 设置</button>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button id="codex-q1-save-cfg" class="compact primary" type="button" disabled>保存 q1 设置</button>
+              <button id="codex-q1-reset-cfg" class="ghost compact" type="button" hidden>取消</button>
+            </div>
           </div>
         </details>
       </div>
@@ -1828,6 +1831,7 @@
   let codexBusy = false;
   let codexPending = null;
   let codexNoticeId = 0;
+  let q1FormDirty = false;
   let lastSyncedFallbackProvider = null;
   let lastSyncedFallbackBaseUrl = null;
   let lastSyncedFallbackModel = null;
@@ -5097,15 +5101,26 @@
       returnStandbyBtn.disabled = blocked || !q1.accountId;
     }
     const showAddBack = q1.inPool === false || (q1.inPool === null && q1.status === 'blocked');
-    $('codex-q1-toggle-pool').disabled = blocked || !q1.accountId;
-    $('codex-q1-toggle-pool').textContent = showAddBack
-      ? '移入号池'
-      : (canReturnStandby ? '手动标降智移出' : '移出号池');
+    const canManualAddBack = (q1.status === 'ok' || q1.status === 'near_miss') && !q1.legacyProxyUrlDetected;
+    const togglePoolBtn = $('codex-q1-toggle-pool');
+    if (showAddBack && !canManualAddBack) {
+      togglePoolBtn.hidden = true;
+      togglePoolBtn.disabled = true;
+    } else {
+      togglePoolBtn.hidden = false;
+      togglePoolBtn.disabled = blocked || !q1.accountId;
+      togglePoolBtn.textContent = showAddBack
+        ? (poolMode === 'on_demand' ? '手动入池（固定）' : '移入号池')
+        : (canReturnStandby ? '手动标降智移出' : '移出号池');
+    }
     $('codex-q1-refresh-pool').disabled = blocked;
 
+    const needVerifyHint = showAddBack && !canManualAddBack
+      ? (q1.legacyProxyUrlDetected ? '请先将 Cockpit q1 Base URL 改回真实上游后再入池' : '需先点「立即测智」通过后再入池')
+      : '';
     const nextHint = q1.nextCheckAt && q1.nextCheckAt > now ? `下次复测 ${resetCountdown(q1.nextCheckAt, now)}` : '';
     const errText = q1.poolActionError || q1.accountError || q1.lastError || '';
-    $('codex-q1-meta').textContent = [errText, nextHint].filter(Boolean).join(' · ');
+    $('codex-q1-meta').textContent = [errText, needVerifyHint, nextHint].filter(Boolean).join(' · ');
 
     const hist = Array.isArray(q1.history) ? q1.history : [];
     $('codex-q1-history-count').textContent = String(hist.length);
@@ -5162,30 +5177,13 @@
       setIfIdle('codex-iq-tag-quarantine', iqCfg.quarantineTag);
       setIfIdle('codex-iq-group', iqCfg.quarantineGroup);
     }
+    const resetCfgBtn = $('codex-q1-reset-cfg');
+    if (resetCfgBtn) {
+      resetCfgBtn.hidden = !q1FormDirty;
+      resetCfgBtn.disabled = blocked;
+    }
     if (q1Cfg) {
-      $('codex-q1-enabled').checked = Boolean(q1Cfg.enabled);
-      setIfIdle('codex-q1-model', q1Cfg.model);
-      populateQ1AccountSelect($('codex-q1-settings-account'), state.q1, blocked);
-      const poolModeSel = $('codex-q1-pool-mode');
-      if (poolModeSel) {
-        poolModeSel.disabled = blocked;
-        if (document.activeElement !== poolModeSel) poolModeSel.value = q1Cfg.poolMode === 'always_in_pool' ? 'always_in_pool' : 'on_demand';
-      }
-      const fmtYiField = (tokens, fallback) => {
-        const v = Number.isFinite(tokens) && tokens >= 0 ? tokens : fallback;
-        return String(Number((v / 1e8).toFixed(2)));
-      };
       const fmtYiBadge = (tokens) => (Number.isFinite(tokens) && tokens >= 0 ? `${Number((tokens / 1e8).toFixed(2))}亿` : '—');
-      const adaptiveChk = $('codex-q1-adaptive-cadence');
-      if (adaptiveChk) {
-        adaptiveChk.disabled = blocked;
-        adaptiveChk.checked = q1Cfg.adaptiveCadence !== false;
-      }
-      const autoScaleChk = $('codex-q1-auto-scale');
-      if (autoScaleChk) {
-        autoScaleChk.disabled = blocked;
-        autoScaleChk.checked = q1Cfg.autoScaleSmallPool !== false;
-      }
       const scaleHint = $('codex-q1-scale-hint');
       if (scaleHint) {
         const cad = state.q1?.cadence;
@@ -5199,29 +5197,62 @@
           scaleHint.textContent = '';
         }
       }
-      setIfIdle('codex-q1-enter-oauth', q1Cfg.enterMaxUsableOAuth ?? 1);
-      setIfIdle('codex-q1-enter-tokens', fmtYiField(q1Cfg.enterMaxFiveHourTokens, 25_000_000));
-      setIfIdle('codex-q1-exit-oauth', q1Cfg.exitMinUsableOAuth ?? 3);
-      setIfIdle('codex-q1-exit-tokens', fmtYiField(q1Cfg.exitMinFiveHourTokens, 75_000_000));
-      setIfIdle('codex-q1-dwell-min', Math.round((q1Cfg.minStandbyDwellMs ?? 300_000) / 60_000));
-      setIfIdle('codex-q1-warn-oauth', q1Cfg.cadenceWarnMaxUsableOAuth ?? 2);
-      setIfIdle('codex-q1-warn-tokens', fmtYiField(q1Cfg.cadenceWarnFiveHourTokens, 80_000_000));
-      setIfIdle('codex-q1-sleep-tokens', fmtYiField(q1Cfg.cadenceSleepFiveHourTokens, 200_000_000));
-      setIfIdle('codex-q1-upstream', q1Cfg.upstreamBaseUrl);
-      setIfIdle('codex-q1-samples', q1Cfg.samplesPerRound);
-      setIfIdle('codex-q1-rounds', q1Cfg.normalRounds);
-      setIfIdle('codex-q1-int-min', q1Cfg.intervalMinMinutes);
-      setIfIdle('codex-q1-int-max', q1Cfg.intervalMaxMinutes);
-      setIfIdle('codex-q1-warn-min', q1Cfg.cadenceWarnMinMinutes ?? 45);
-      setIfIdle('codex-q1-warn-max', q1Cfg.cadenceWarnMaxMinutes ?? 75);
-      setIfIdle('codex-q1-norm-min', q1Cfg.cadenceNormalMinMinutes ?? 120);
-      setIfIdle('codex-q1-norm-max', q1Cfg.cadenceNormalMaxMinutes ?? 180);
-      setIfIdle('codex-q1-sleep-min', q1Cfg.cadenceSleepMinMinutes ?? 240);
-      setIfIdle('codex-q1-sleep-max', q1Cfg.cadenceSleepMaxMinutes ?? 360);
-      setIfIdle('codex-q1-precheck-stale', q1Cfg.cadencePrecheckStaleMinutes ?? 60);
-      setIfIdle('codex-q1-cliff-fresh', q1Cfg.cliffFreshnessMaxMinutes ?? 90);
-      setIfIdle('codex-q1-blk-min', q1Cfg.blockedRetryMinMinutes);
-      setIfIdle('codex-q1-blk-max', q1Cfg.blockedRetryMaxMinutes);
+      if (!q1FormDirty) {
+        $('codex-q1-enabled').checked = Boolean(q1Cfg.enabled);
+        setIfIdle('codex-q1-model', q1Cfg.model);
+        populateQ1AccountSelect($('codex-q1-settings-account'), state.q1, blocked);
+        const poolModeSel = $('codex-q1-pool-mode');
+        if (poolModeSel) {
+          poolModeSel.disabled = blocked;
+          if (document.activeElement !== poolModeSel) poolModeSel.value = q1Cfg.poolMode === 'always_in_pool' ? 'always_in_pool' : 'on_demand';
+        }
+        const fmtYiField = (tokens, fallback) => {
+          const v = Number.isFinite(tokens) && tokens >= 0 ? tokens : fallback;
+          return String(Number((v / 1e8).toFixed(2)));
+        };
+        const adaptiveChk = $('codex-q1-adaptive-cadence');
+        if (adaptiveChk) {
+          adaptiveChk.disabled = blocked;
+          adaptiveChk.checked = q1Cfg.adaptiveCadence !== false;
+        }
+        const autoScaleChk = $('codex-q1-auto-scale');
+        if (autoScaleChk) {
+          autoScaleChk.disabled = blocked;
+          autoScaleChk.checked = q1Cfg.autoScaleSmallPool !== false;
+        }
+        setIfIdle('codex-q1-enter-oauth', q1Cfg.enterMaxUsableOAuth ?? 1);
+        setIfIdle('codex-q1-enter-tokens', fmtYiField(q1Cfg.enterMaxFiveHourTokens, 25_000_000));
+        setIfIdle('codex-q1-exit-oauth', q1Cfg.exitMinUsableOAuth ?? 3);
+        setIfIdle('codex-q1-exit-tokens', fmtYiField(q1Cfg.exitMinFiveHourTokens, 75_000_000));
+        setIfIdle('codex-q1-dwell-min', Math.round((q1Cfg.minStandbyDwellMs ?? 300_000) / 60_000));
+        setIfIdle('codex-q1-warn-oauth', q1Cfg.cadenceWarnMaxUsableOAuth ?? 2);
+        setIfIdle('codex-q1-warn-tokens', fmtYiField(q1Cfg.cadenceWarnFiveHourTokens, 80_000_000));
+        setIfIdle('codex-q1-sleep-tokens', fmtYiField(q1Cfg.cadenceSleepFiveHourTokens, 200_000_000));
+        setIfIdle('codex-q1-upstream', q1Cfg.upstreamBaseUrl);
+        setIfIdle('codex-q1-samples', q1Cfg.samplesPerRound);
+        setIfIdle('codex-q1-rounds', q1Cfg.normalRounds);
+        setIfIdle('codex-q1-int-min', q1Cfg.intervalMinMinutes);
+        setIfIdle('codex-q1-int-max', q1Cfg.intervalMaxMinutes);
+        setIfIdle('codex-q1-warn-min', q1Cfg.cadenceWarnMinMinutes ?? 45);
+        setIfIdle('codex-q1-warn-max', q1Cfg.cadenceWarnMaxMinutes ?? 75);
+        setIfIdle('codex-q1-norm-min', q1Cfg.cadenceNormalMinMinutes ?? 120);
+        setIfIdle('codex-q1-norm-max', q1Cfg.cadenceNormalMaxMinutes ?? 180);
+        setIfIdle('codex-q1-sleep-min', q1Cfg.cadenceSleepMinMinutes ?? 240);
+        setIfIdle('codex-q1-sleep-max', q1Cfg.cadenceSleepMaxMinutes ?? 360);
+        setIfIdle('codex-q1-precheck-stale', q1Cfg.cadencePrecheckStaleMinutes ?? 60);
+        setIfIdle('codex-q1-cliff-fresh', q1Cfg.cliffFreshnessMaxMinutes ?? 90);
+        setIfIdle('codex-q1-blk-min', q1Cfg.blockedRetryMinMinutes);
+        setIfIdle('codex-q1-blk-max', q1Cfg.blockedRetryMaxMinutes);
+      } else {
+        const poolModeSel = $('codex-q1-pool-mode');
+        if (poolModeSel) poolModeSel.disabled = blocked;
+        const adaptiveChk = $('codex-q1-adaptive-cadence');
+        if (adaptiveChk) adaptiveChk.disabled = blocked;
+        const autoScaleChk = $('codex-q1-auto-scale');
+        if (autoScaleChk) autoScaleChk.disabled = blocked;
+        const settingsAcc = $('codex-q1-settings-account');
+        if (settingsAcc) settingsAcc.disabled = blocked;
+      }
     }
   }
 
@@ -5494,17 +5525,18 @@
   }
 
   async function codexAction(method, payload, success = '') {
-    if (!host || codexBusy) return;
+    if (!host || codexBusy) return null;
     codexBusy = true;
     codexPending = method;
     const prevNoticeId = codexState?.lastSwitchNotice?.id ?? 0;
     showCodexMessage('');
     renderCodex();
+    let result = null;
     try {
       const timeoutMs = (method === 'codex.q1TestNow' || method === 'codex.iqTestAccount' || method === 'codex.iqReviveNow')
         ? 180_000
         : 45_000;
-      const result = await host.request(method, payload, { timeoutMs });
+      result = await host.request(method, payload, { timeoutMs });
       if (method === 'codex.refresh') receiveCodex(result);
       else if (!result?.success) showCodexMessage(result?.reason ?? '操作未完成。', true);
       else if (result?.message) showCodexMessage(result.message);
@@ -5516,6 +5548,7 @@
       codexPending = null;
       renderCodex();
     }
+    return result;
   }
 
   /* ==================== DeepSeek (dsh) Render & Actions ==================== */
@@ -6979,7 +7012,7 @@
     void codexAction('codex.q1ConfigSet', { poolMode: 'always_in_pool' }, '已切换为常驻池内模式（仅降智移出）。');
   });
   $('codex-q1-return-standby').addEventListener('click', () => {
-    void codexAction('codex.q1ReturnToStandby', undefined, '已将 q1 退回池外健康待命。');
+    void codexAction('codex.q1ReturnToStandby', { expectedAccountId: codexState?.q1?.accountId ?? null }, '已将 q1 退回池外健康待命。');
   });
   $('codex-q1-test').addEventListener('click', () => { void codexAction('codex.q1TestNow', undefined, '已完成 q1 检测。'); });
   $('codex-q1-refresh-pool').addEventListener('click', () => { void codexAction('codex.q1RefreshPoolState', undefined, '已刷新 q1 号池成员状态。'); });
@@ -6987,7 +7020,15 @@
     const q1 = codexState?.q1;
     const addBack = q1?.inPool === false || (q1?.inPool === null && q1?.status === 'blocked');
     const nextBlocked = !addBack;
-    void codexAction('codex.q1SetBlocked', { blocked: nextBlocked }, nextBlocked ? '已标记降智并将 q1 移出号池。' : '已将 q1 移入号池。');
+    if (addBack && q1?.status !== 'ok' && q1?.status !== 'near_miss') {
+      showCodexMessage('需先点「立即测智」通过后再入池。', true);
+      return;
+    }
+    void codexAction(
+      'codex.q1SetBlocked',
+      { blocked: nextBlocked, expectedAccountId: q1?.accountId ?? null },
+      nextBlocked ? '已标记降智并将 q1 移出号池。' : '已将 q1 移入号池。',
+    );
   });
   $('codex-iq-clear-logs').addEventListener('click', () => { void codexAction('codex.iqClearLogs'); });
   $('codex-iq-save-cfg').addEventListener('click', () => {
@@ -7026,68 +7067,93 @@
       saveQ1CardUpstream();
     }
   });
-  $('codex-q1-save-cfg').addEventListener('click', () => {
-    const upstreamVal = $('codex-q1-upstream').value.trim();
-    const cardInput = $('codex-q1-card-upstream');
-    if (cardInput) cardInput.value = upstreamVal;
-    const accountIdVal = $('codex-q1-settings-account').value;
-    const cardSel = $('codex-q1-account-select');
-    if (cardSel) cardSel.value = accountIdVal;
-    const parseYiToTokens = (id, label, minYi, maxYi) => {
-      const raw = Number($(id).value);
-      if (!Number.isFinite(raw) || raw < minYi || raw > maxYi) {
-        return { error: `${label} 需在 ${minYi}~${maxYi} 亿之间` };
-      }
-      return { value: Math.round(raw * 1e8) };
+  const Q1_FORM_CONTROL_IDS = [
+    'codex-q1-enabled', 'codex-q1-model', 'codex-q1-settings-account', 'codex-q1-pool-mode',
+    'codex-q1-adaptive-cadence', 'codex-q1-auto-scale',
+    'codex-q1-enter-oauth', 'codex-q1-enter-tokens', 'codex-q1-exit-oauth', 'codex-q1-exit-tokens',
+    'codex-q1-dwell-min', 'codex-q1-warn-oauth', 'codex-q1-warn-tokens', 'codex-q1-sleep-tokens',
+    'codex-q1-upstream', 'codex-q1-samples', 'codex-q1-rounds',
+    'codex-q1-int-min', 'codex-q1-int-max', 'codex-q1-warn-min', 'codex-q1-warn-max',
+    'codex-q1-norm-min', 'codex-q1-norm-max', 'codex-q1-sleep-min', 'codex-q1-sleep-max',
+    'codex-q1-precheck-stale', 'codex-q1-cliff-fresh', 'codex-q1-blk-min', 'codex-q1-blk-max',
+  ];
+  for (const fid of Q1_FORM_CONTROL_IDS) {
+    const fel = $(fid);
+    if (!fel) continue;
+    const markDirty = () => {
+      q1FormDirty = true;
+      const rBtn = $('codex-q1-reset-cfg');
+      if (rBtn) rBtn.hidden = false;
     };
-    const enterTok = parseYiToTokens('codex-q1-enter-tokens', '入池 5h 阈值', 0, 50);
-    const exitTok = parseYiToTokens('codex-q1-exit-tokens', '退池 5h 阈值', 0.05, 50);
-    const warnTok = parseYiToTokens('codex-q1-warn-tokens', '预警 5h 阈值', 0.05, 50);
-    const sleepTok = parseYiToTokens('codex-q1-sleep-tokens', '休眠 5h 阈值', 0.05, 50);
-    const firstErr = enterTok.error || exitTok.error || warnTok.error || sleepTok.error;
-    if (firstErr) {
-      showCodexMessage(firstErr, true);
-      showCtxToast($('codex-q1-save-cfg'), firstErr, 'warn');
-      return;
-    }
-    const dwellMin = Number($('codex-q1-dwell-min').value);
-    if (!Number.isFinite(dwellMin) || dwellMin < 0 || dwellMin > 60) {
-      const msg = '最小驻留需在 0~60 分钟之间';
+    fel.addEventListener('input', markDirty);
+    fel.addEventListener('change', markDirty);
+  }
+  $('codex-q1-reset-cfg').addEventListener('click', () => {
+    q1FormDirty = false;
+    renderCodex();
+  });
+  $('codex-q1-save-cfg').addEventListener('click', async () => {
+    const parseStrictNumber = (id, label, min, max, { integer = false, scale = 1, unit = '' } = {}) => {
+      const rawStr = String($(id).value ?? '').trim();
+      if (rawStr === '') return { error: `${label}不能为空` };
+      const num = Number(rawStr);
+      if (!Number.isFinite(num) || num < min || num > max || (integer && !Number.isInteger(num))) {
+        return { error: `${label}需在 ${min}~${max}${unit}之间${integer ? '（整数）' : ''}` };
+      }
+      return { value: scale === 1 ? num : Math.round(num * scale) };
+    };
+    const parsedFields = [
+      ['enterMaxUsableOAuth', parseStrictNumber('codex-q1-enter-oauth', '入池可用号数', 0, 10, { integer: true })],
+      ['enterMaxFiveHourTokens', parseStrictNumber('codex-q1-enter-tokens', '入池 5h 阈值', 0, 50, { scale: 1e8, unit: ' 亿' })],
+      ['exitMinUsableOAuth', parseStrictNumber('codex-q1-exit-oauth', '退池可用号数', 1, 20, { integer: true })],
+      ['exitMinFiveHourTokens', parseStrictNumber('codex-q1-exit-tokens', '退池 5h 阈值', 0.05, 50, { scale: 1e8, unit: ' 亿' })],
+      ['minStandbyDwellMs', parseStrictNumber('codex-q1-dwell-min', '最小驻留', 0, 60, { integer: true, scale: 60_000, unit: ' 分钟' })],
+      ['cadenceWarnMaxUsableOAuth', parseStrictNumber('codex-q1-warn-oauth', '预警可用号数', 0, 20, { integer: true })],
+      ['cadenceWarnFiveHourTokens', parseStrictNumber('codex-q1-warn-tokens', '预警 5h 阈值', 0.05, 50, { scale: 1e8, unit: ' 亿' })],
+      ['cadenceSleepFiveHourTokens', parseStrictNumber('codex-q1-sleep-tokens', '休眠 5h 阈值', 0.05, 50, { scale: 1e8, unit: ' 亿' })],
+      ['samplesPerRound', parseStrictNumber('codex-q1-samples', '每轮并发样本', 1, 10, { integer: true })],
+      ['normalRounds', parseStrictNumber('codex-q1-rounds', '常规轮数', 1, 5, { integer: true })],
+      ['intervalMinMinutes', parseStrictNumber('codex-q1-int-min', '实战/默认最小间隔', 5, 1440, { integer: true, unit: ' 分钟' })],
+      ['intervalMaxMinutes', parseStrictNumber('codex-q1-int-max', '实战/默认最大间隔', 5, 1440, { integer: true, unit: ' 分钟' })],
+      ['cadenceWarnMinMinutes', parseStrictNumber('codex-q1-warn-min', '预警最小间隔', 5, 1440, { integer: true, unit: ' 分钟' })],
+      ['cadenceWarnMaxMinutes', parseStrictNumber('codex-q1-warn-max', '预警最大间隔', 5, 1440, { integer: true, unit: ' 分钟' })],
+      ['cadenceNormalMinMinutes', parseStrictNumber('codex-q1-norm-min', '正常最小间隔', 5, 1440, { integer: true, unit: ' 分钟' })],
+      ['cadenceNormalMaxMinutes', parseStrictNumber('codex-q1-norm-max', '正常最大间隔', 5, 1440, { integer: true, unit: ' 分钟' })],
+      ['cadenceSleepMinMinutes', parseStrictNumber('codex-q1-sleep-min', '休眠最小间隔', 5, 2880, { integer: true, unit: ' 分钟' })],
+      ['cadenceSleepMaxMinutes', parseStrictNumber('codex-q1-sleep-max', '休眠最大间隔', 5, 2880, { integer: true, unit: ' 分钟' })],
+      ['cadencePrecheckStaleMinutes', parseStrictNumber('codex-q1-precheck-stale', '骤降预检过期', 5, 720, { integer: true, unit: ' 分钟' })],
+      ['cliffFreshnessMaxMinutes', parseStrictNumber('codex-q1-cliff-fresh', '断崖新鲜度', 10, 720, { integer: true, unit: ' 分钟' })],
+      ['blockedRetryMinMinutes', parseStrictNumber('codex-q1-blk-min', '降智冷却最小', 5, 1440, { integer: true, unit: ' 分钟' })],
+      ['blockedRetryMaxMinutes', parseStrictNumber('codex-q1-blk-max', '降智冷却最大', 5, 1440, { integer: true, unit: ' 分钟' })],
+    ];
+    const invalid = parsedFields.find(([, r]) => r.error);
+    if (invalid) {
+      const msg = invalid[1].error;
       showCodexMessage(msg, true);
       showCtxToast($('codex-q1-save-cfg'), msg, 'warn');
       return;
     }
-    void codexAction('codex.q1ConfigSet', {
+    const upstreamVal = $('codex-q1-upstream').value.trim();
+    const accountIdVal = $('codex-q1-settings-account').value;
+    const payload = {
       enabled: $('codex-q1-enabled').checked,
       accountId: accountIdVal,
       poolMode: $('codex-q1-pool-mode').value,
       adaptiveCadence: $('codex-q1-adaptive-cadence').checked,
       autoScaleSmallPool: $('codex-q1-auto-scale').checked,
-      enterMaxUsableOAuth: Number($('codex-q1-enter-oauth').value),
-      enterMaxFiveHourTokens: enterTok.value,
-      exitMinUsableOAuth: Number($('codex-q1-exit-oauth').value),
-      exitMinFiveHourTokens: exitTok.value,
-      minStandbyDwellMs: Math.round(dwellMin * 60_000),
-      cadenceWarnMaxUsableOAuth: Number($('codex-q1-warn-oauth').value),
-      cadenceWarnFiveHourTokens: warnTok.value,
-      cadenceSleepFiveHourTokens: sleepTok.value,
       model: $('codex-q1-model').value.trim(),
       upstreamBaseUrl: upstreamVal,
-      samplesPerRound: Number($('codex-q1-samples').value),
-      normalRounds: Number($('codex-q1-rounds').value),
-      intervalMinMinutes: Number($('codex-q1-int-min').value),
-      intervalMaxMinutes: Number($('codex-q1-int-max').value),
-      cadenceWarnMinMinutes: Number($('codex-q1-warn-min').value),
-      cadenceWarnMaxMinutes: Number($('codex-q1-warn-max').value),
-      cadenceNormalMinMinutes: Number($('codex-q1-norm-min').value),
-      cadenceNormalMaxMinutes: Number($('codex-q1-norm-max').value),
-      cadenceSleepMinMinutes: Number($('codex-q1-sleep-min').value),
-      cadenceSleepMaxMinutes: Number($('codex-q1-sleep-max').value),
-      cadencePrecheckStaleMinutes: Number($('codex-q1-precheck-stale').value),
-      cliffFreshnessMaxMinutes: Number($('codex-q1-cliff-fresh').value),
-      blockedRetryMinMinutes: Number($('codex-q1-blk-min').value),
-      blockedRetryMaxMinutes: Number($('codex-q1-blk-max').value),
-    }, 'q1 设置已保存。');
+    };
+    for (const [k, r] of parsedFields) payload[k] = r.value;
+    const res = await codexAction('codex.q1ConfigSet', payload, 'q1 设置已保存。');
+    if (res?.success) {
+      q1FormDirty = false;
+      const cardInput = $('codex-q1-card-upstream');
+      if (cardInput) cardInput.value = upstreamVal;
+      const cardSel = $('codex-q1-account-select');
+      if (cardSel) cardSel.value = accountIdVal;
+      renderCodex();
+    }
   });
   $('cockpit-sync-cancel').addEventListener('click', closeSyncModal);
   $('cockpit-sync-modal').addEventListener('click', (event) => {
