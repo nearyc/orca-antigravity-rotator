@@ -734,6 +734,11 @@
         <span>已移除本地 :28473 中转代理，请在 Cockpit → 模型供应商 → q1 中将 Base URL 改回真实上游地址。<span id="codex-q1-legacy-current" class="quiet"></span></span>
         <button id="codex-q1-copy-upstream" class="compact" type="button" disabled>复制上游地址</button>
       </div>
+      <div class="seg-sm" role="group" aria-label="q1 号池模式">
+        <button id="codex-q1-mode-ondemand" type="button" aria-pressed="true" disabled>按需兜底（见底入池）</button>
+        <button id="codex-q1-mode-always" type="button" aria-pressed="false" disabled>常驻池内（仅降智移出）</button>
+      </div>
+      <div id="codex-q1-thresholds-line" class="quiet number" style="font-size:11px;" hidden>入池: ≤1号 或 5h&lt;10% · 退池: ≥3号 且 5h≥20%</div>
       <div class="q1-row" style="flex-wrap:nowrap;">
         <span class="quiet" style="flex-shrink:0;">目标账号</span>
         <span id="codex-q1-account-short" class="badge outline number" style="flex-shrink:0;">未绑定</span>
@@ -748,6 +753,7 @@
       </div>
       <div class="q1-actions">
         <button id="codex-q1-test" class="compact" type="button" disabled>立即测智</button>
+        <button id="codex-q1-return-standby" class="compact" type="button" hidden disabled>退回待命</button>
         <button id="codex-q1-toggle-pool" class="compact" type="button" disabled>移出号池</button>
         <button id="codex-q1-refresh-pool" class="ghost compact" type="button" disabled>刷新号池</button>
         <label class="toggle" style="margin-left:auto;"><input id="codex-q1-card-enabled" type="checkbox" disabled><span>自动移入移出</span></label>
@@ -907,6 +913,11 @@
             <div class="iq-settings-grid">
               <label class="iq-field">目标模型<input id="codex-q1-model" type="text" placeholder="gpt-6.3-astra"></label>
               <label class="iq-field">目标账号<select id="codex-q1-settings-account" aria-label="设置 q1 目标账号" style="height:25px;font-size:11.5px;padding:0 6px;" disabled><option value="">自动发现</option></select></label>
+              <label class="iq-field" style="grid-column:1 / -1;">号池模式<select id="codex-q1-pool-mode" aria-label="设置 q1 号池模式" style="height:25px;font-size:11.5px;padding:0 6px;" disabled><option value="on_demand">按需兜底（见底入池，回血滞后退池）</option><option value="always_in_pool">常驻池内（仅降智移出）</option></select></label>
+              <label class="iq-field">入池可用 OAuth ≤<input id="codex-q1-enter-oauth" type="number" min="0" max="10"></label>
+              <label class="iq-field">入池 5h 均余 &lt; (%)<input id="codex-q1-enter-5h" type="number" min="0" max="50"></label>
+              <label class="iq-field">退池可用 OAuth ≥<input id="codex-q1-exit-oauth" type="number" min="1" max="20"></label>
+              <label class="iq-field">退池 5h 均余 ≥ (%)<input id="codex-q1-exit-5h" type="number" min="5" max="90"></label>
               <label class="iq-field" style="grid-column:1 / -1;">测智上游 Base URL（留空自动读取 Cockpit q1 非回环配置）<input id="codex-q1-upstream" type="text" placeholder="https://api.example.com/v1"></label>
               <label class="iq-field">每轮并发样本<input id="codex-q1-samples" type="number" min="1" max="10"></label>
               <label class="iq-field">常规轮数<input id="codex-q1-rounds" type="number" min="1" max="5"></label>
@@ -2574,16 +2585,37 @@
     const q1Status = q1.status || (q1.gptBlocked === true ? 'blocked' : 'unknown');
     let q1Text = 'q1 未测';
     let q1Tone = '';
-    if (q1Status === 'blocked') { q1Text = q1.inPool === false ? 'q1 降智已移出' : 'q1 降智待移出'; q1Tone = 'danger'; }
-    else if (q1.inPool === false) { q1Text = 'q1 已移出'; q1Tone = 'warn'; }
-    else if (q1Status === 'ok') { q1Text = 'q1 正常'; q1Tone = 'good'; }
-    else if (q1Status === 'near_miss') { q1Text = 'q1 惊险'; q1Tone = 'warn'; }
+    if (q1Status === 'blocked') {
+      q1Text = q1.inPool === false ? 'q1 降智已移出' : (q1.inPool === true ? 'q1 降智移出失败' : 'q1 降智待核实');
+      q1Tone = 'danger';
+    } else if (q1.poolMode === 'on_demand' && q1.pendingPoolAction === 'add' && q1.inPool === false) {
+      q1Text = 'q1 入池失败';
+      q1Tone = 'danger';
+    } else if (q1.poolMode === 'on_demand' && q1.inPool === true && q1.poolPaused !== true) {
+      q1Text = 'q1 兜底中';
+      q1Tone = 'info';
+    } else if (q1.poolMode === 'on_demand' && q1.standbyReady === true) {
+      q1Text = q1Status === 'near_miss' ? 'q1 待命(惊险)' : 'q1 待命';
+      q1Tone = q1Status === 'near_miss' ? 'warn' : 'good';
+    } else if (q1.poolMode === 'on_demand' && q1.inPool === false) {
+      q1Text = q1.manualPoolPin === 'out' ? 'q1 池外暂停' : 'q1 池外待检';
+      q1Tone = q1.manualPoolPin === 'out' ? 'warn' : '';
+    } else if (q1.inPool === false) {
+      q1Text = 'q1 已移出';
+      q1Tone = 'warn';
+    } else if (q1Status === 'ok') {
+      q1Text = 'q1 正常';
+      q1Tone = 'good';
+    } else if (q1Status === 'near_miss') {
+      q1Text = 'q1 惊险';
+      q1Tone = 'warn';
+    }
     const q1Badge = node('span', q1Text, `badge${q1Tone ? ` ${q1Tone}` : ''}`);
     const q1Tip = [];
     if (q1.summary) q1Tip.push(q1.summary);
-    if (q1.inPool === true) q1Tip.push('已在号池');
-    else if (q1.inPool === false) q1Tip.push('已移出号池');
-    else q1Tip.push('号池状态未知');
+    if (q1.inPool === true) q1Tip.push(q1.poolPaused === true ? '已在池但已暂停' : '已在号池');
+    else if (q1.inPool === false) q1Tip.push(q1.standbyReady ? '健康待命（池外）' : '已移出号池');
+    else q1Tip.push('号池状态待核实');
     if (q1.legacyProxyUrlDetected === true) q1Tip.push('需改回 Cockpit q1 上游地址');
     if (Number.isFinite(q1.degradedRate)) q1Tip.push(`降智率 ${Math.round(q1.degradedRate * 100)}%`);
     if (Number.isFinite(q1.lastCheckedAt)) q1Tip.push(`测于 ${ageText(q1.lastCheckedAt, now)}`);
@@ -4755,19 +4787,25 @@
         ? '未启用'
         : q1.running
           ? '检测中…'
-          : q1.inPool === false
-            ? '已移出号池'
-            : q1.status === 'blocked'
-              ? '降智待移出'
-              : q1.legacyProxyUrlDetected
-                ? '待改回上游'
-                : q1.inPool === true && q1.status === 'ok'
-                  ? '在池正常'
-                  : q1.inPool === true && q1.status === 'near_miss'
-                    ? '在池惊险'
-                    : q1.inPool === true
-                      ? '在池待检'
-                      : '未绑定';
+          : q1.status === 'blocked'
+            ? (q1.inPool === false ? '降智已移出' : (q1.inPool === true ? '降智移出失败' : '降智待核实'))
+            : q1.legacyProxyUrlDetected
+              ? '待改回上游'
+              : q1.poolMode === 'on_demand' && q1.pendingPoolAction === 'add' && q1.inPool === false
+                ? '入池失败'
+                : q1.poolMode === 'on_demand' && q1.inPool === true && q1.poolPaused !== true
+                  ? '兜底中（池内）'
+                  : q1.poolMode === 'on_demand' && q1.standbyReady === true
+                    ? '健康待命（池外）'
+                    : q1.inPool === false
+                      ? (q1.poolMode === 'on_demand' ? '池外待检' : '已移出号池')
+                      : q1.inPool === true && q1.status === 'ok'
+                        ? '在池正常'
+                        : q1.inPool === true && q1.status === 'near_miss'
+                          ? '在池惊险'
+                          : q1.inPool === true
+                            ? '在池待检'
+                            : '未绑定';
       $('codex-stat-next').textContent = q1Label;
       $('codex-stat-next').title = q1?.lastSummary?.degradedModels?.length
         ? `最近异常模型：${q1.lastSummary.degradedModels.join('、')}`
@@ -4910,15 +4948,21 @@
     card.hidden = !q1;
     if (!q1) return;
 
+    const poolMode = q1.poolMode === 'always_in_pool' ? 'always_in_pool' : 'on_demand';
     const poolBadge = $('codex-q1-pool-badge');
     if (q1.inPool === true) {
-      poolBadge.textContent = '已在号池';
-      poolBadge.className = 'badge good';
+      poolBadge.textContent = q1.poolPaused === true ? '池内已暂停' : (poolMode === 'on_demand' ? (q1.manualPoolPin === 'in' ? '已在池(固定)' : '兜底中(池内)') : '已在号池');
+      poolBadge.className = `badge ${q1.poolPaused === true ? 'warn' : (poolMode === 'on_demand' ? 'info' : 'good')}`;
     } else if (q1.inPool === false) {
-      poolBadge.textContent = '已移出号池';
-      poolBadge.className = 'badge danger';
+      if (poolMode === 'on_demand' && q1.status !== 'blocked' && q1.pendingPoolAction !== 'add') {
+        poolBadge.textContent = q1.standbyReady ? '健康待命(池外)' : '池外';
+        poolBadge.className = `badge ${q1.standbyReady ? 'good' : ''}`;
+      } else {
+        poolBadge.textContent = '已移出号池';
+        poolBadge.className = 'badge danger';
+      }
     } else {
-      poolBadge.textContent = '未绑定';
+      poolBadge.textContent = q1.accountId ? '待核实' : '未绑定';
       poolBadge.className = 'badge warn';
     }
     poolBadge.title = q1.accountSource ? `绑定方式：${q1.accountSource}` : '';
@@ -4928,8 +4972,17 @@
       badge.textContent = '检测中…';
       badge.className = 'badge info';
     } else if (q1.status === 'blocked') {
-      badge.textContent = q1.inPool === false ? '降智已移出' : '降智待移出';
+      badge.textContent = q1.inPool === false ? '降智已移出' : (q1.inPool === true ? '降智移出失败' : '降智待核实');
       badge.className = 'badge danger';
+    } else if (poolMode === 'on_demand' && q1.pendingPoolAction === 'add' && q1.inPool === false) {
+      badge.textContent = '入池失败重试中';
+      badge.className = 'badge warn';
+    } else if (poolMode === 'on_demand' && q1.inPool === true && q1.poolPaused !== true) {
+      badge.textContent = '兜底中（池内）';
+      badge.className = 'badge info';
+    } else if (poolMode === 'on_demand' && q1.standbyReady) {
+      badge.textContent = q1.status === 'near_miss' ? '待命（惊险）' : '健康待命（池外）';
+      badge.className = `badge ${q1.status === 'near_miss' ? 'warn' : 'good'}`;
     } else if (q1.status === 'near_miss') {
       badge.textContent = '惊险(复测通过)';
       badge.className = 'badge warn';
@@ -4939,6 +4992,22 @@
     } else {
       badge.textContent = '待检测';
       badge.className = 'badge';
+    }
+
+    const modeOnDemandBtn = $('codex-q1-mode-ondemand');
+    const modeAlwaysBtn = $('codex-q1-mode-always');
+    if (modeOnDemandBtn && modeAlwaysBtn) {
+      modeOnDemandBtn.disabled = blocked || !q1.config;
+      modeAlwaysBtn.disabled = blocked || !q1.config;
+      modeOnDemandBtn.setAttribute('aria-pressed', String(poolMode === 'on_demand'));
+      modeAlwaysBtn.setAttribute('aria-pressed', String(poolMode === 'always_in_pool'));
+    }
+    const threshLine = $('codex-q1-thresholds-line');
+    if (threshLine) {
+      threshLine.hidden = poolMode !== 'on_demand';
+      if (q1.config) {
+        threshLine.textContent = `入池: ≤${q1.config.enterMaxUsableOAuth ?? 1}号 或 5h<${q1.config.enterFiveHourPct ?? 10}% · 退池: ≥${q1.config.exitMinUsableOAuth ?? 3}号 且 5h≥${q1.config.exitFiveHourPct ?? 20}%`;
+      }
     }
 
     const legacyBanner = $('codex-q1-legacy-warning');
@@ -4984,9 +5053,17 @@
 
     $('codex-q1-test').disabled = blocked || !!q1.running;
     $('codex-q1-test').textContent = q1.running || codexPending === 'codex.q1TestNow' ? '检测中…' : '立即测智';
+    const returnStandbyBtn = $('codex-q1-return-standby');
+    const canReturnStandby = poolMode === 'on_demand' && q1.inPool === true && q1.status !== 'blocked';
+    if (returnStandbyBtn) {
+      returnStandbyBtn.hidden = !canReturnStandby;
+      returnStandbyBtn.disabled = blocked || !q1.accountId;
+    }
     const showAddBack = q1.inPool === false || (q1.inPool === null && q1.status === 'blocked');
     $('codex-q1-toggle-pool').disabled = blocked || !q1.accountId;
-    $('codex-q1-toggle-pool').textContent = showAddBack ? '移回号池' : '移出号池';
+    $('codex-q1-toggle-pool').textContent = showAddBack
+      ? '移入号池'
+      : (canReturnStandby ? '手动标降智移出' : '移出号池');
     $('codex-q1-refresh-pool').disabled = blocked;
 
     const nextHint = q1.nextCheckAt && q1.nextCheckAt > now ? `下次复测 ${resetCountdown(q1.nextCheckAt, now)}` : '';
@@ -5023,7 +5100,7 @@
     const q1Cfg = state.q1?.config;
     $('codex-iq-settings-summary').textContent = [
       iqCfg ? (iqCfg.enabled ? `测智开·${iqCfg.model}` : '测智关') : '测智未启用',
-      q1Cfg ? (q1Cfg.enabled ? 'q1自动管理开' : 'q1自动管理关') : '',
+      q1Cfg ? (q1Cfg.enabled ? (q1Cfg.poolMode === 'always_in_pool' ? 'q1常驻池内' : 'q1按需兜底') : 'q1自动管理关') : '',
     ].filter(Boolean).join(' · ');
     $('codex-iq-enabled').disabled = blocked || !iqCfg;
     $('codex-iq-save-cfg').disabled = blocked || !iqCfg;
@@ -5052,6 +5129,15 @@
       $('codex-q1-enabled').checked = Boolean(q1Cfg.enabled);
       setIfIdle('codex-q1-model', q1Cfg.model);
       populateQ1AccountSelect($('codex-q1-settings-account'), state.q1, blocked);
+      const poolModeSel = $('codex-q1-pool-mode');
+      if (poolModeSel) {
+        poolModeSel.disabled = blocked;
+        if (document.activeElement !== poolModeSel) poolModeSel.value = q1Cfg.poolMode === 'always_in_pool' ? 'always_in_pool' : 'on_demand';
+      }
+      setIfIdle('codex-q1-enter-oauth', q1Cfg.enterMaxUsableOAuth ?? 1);
+      setIfIdle('codex-q1-enter-5h', q1Cfg.enterFiveHourPct ?? 10);
+      setIfIdle('codex-q1-exit-oauth', q1Cfg.exitMinUsableOAuth ?? 3);
+      setIfIdle('codex-q1-exit-5h', q1Cfg.exitFiveHourPct ?? 20);
       setIfIdle('codex-q1-upstream', q1Cfg.upstreamBaseUrl);
       setIfIdle('codex-q1-samples', q1Cfg.samplesPerRound);
       setIfIdle('codex-q1-rounds', q1Cfg.normalRounds);
@@ -6809,13 +6895,22 @@
     if (settingsChk) settingsChk.checked = checked;
     void codexAction('codex.q1ConfigSet', { enabled: checked }, checked ? '已开启 q1 自动移入移出。' : '已关闭 q1 自动移入移出。');
   });
+  $('codex-q1-mode-ondemand').addEventListener('click', () => {
+    void codexAction('codex.q1ConfigSet', { poolMode: 'on_demand' }, '已切换为按需兜底模式（见底入池）。');
+  });
+  $('codex-q1-mode-always').addEventListener('click', () => {
+    void codexAction('codex.q1ConfigSet', { poolMode: 'always_in_pool' }, '已切换为常驻池内模式（仅降智移出）。');
+  });
+  $('codex-q1-return-standby').addEventListener('click', () => {
+    void codexAction('codex.q1ReturnToStandby', undefined, '已将 q1 退回池外健康待命。');
+  });
   $('codex-q1-test').addEventListener('click', () => { void codexAction('codex.q1TestNow', undefined, '已完成 q1 检测。'); });
   $('codex-q1-refresh-pool').addEventListener('click', () => { void codexAction('codex.q1RefreshPoolState', undefined, '已刷新 q1 号池成员状态。'); });
   $('codex-q1-toggle-pool').addEventListener('click', () => {
     const q1 = codexState?.q1;
     const addBack = q1?.inPool === false || (q1?.inPool === null && q1?.status === 'blocked');
     const nextBlocked = !addBack;
-    void codexAction('codex.q1SetBlocked', { blocked: nextBlocked }, nextBlocked ? '已将 q1 移出号池。' : '已将 q1 移回号池。');
+    void codexAction('codex.q1SetBlocked', { blocked: nextBlocked }, nextBlocked ? '已标记降智并将 q1 移出号池。' : '已将 q1 移入号池。');
   });
   $('codex-iq-clear-logs').addEventListener('click', () => { void codexAction('codex.iqClearLogs'); });
   $('codex-iq-save-cfg').addEventListener('click', () => {
@@ -6864,6 +6959,11 @@
     void codexAction('codex.q1ConfigSet', {
       enabled: $('codex-q1-enabled').checked,
       accountId: accountIdVal,
+      poolMode: $('codex-q1-pool-mode').value,
+      enterMaxUsableOAuth: Number($('codex-q1-enter-oauth').value),
+      enterFiveHourPct: Number($('codex-q1-enter-5h').value),
+      exitMinUsableOAuth: Number($('codex-q1-exit-oauth').value),
+      exitFiveHourPct: Number($('codex-q1-exit-5h').value),
       model: $('codex-q1-model').value.trim(),
       upstreamBaseUrl: upstreamVal,
       samplesPerRound: Number($('codex-q1-samples').value),

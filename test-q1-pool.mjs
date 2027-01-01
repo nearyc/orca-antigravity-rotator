@@ -293,7 +293,7 @@ test('q1Monitor pool membership lifecycle: auto remove/add with verification, no
     initialMembers: [oauthId, keyId],
   });
   const storage = makeMemoryStorage({
-    'codex-q1-state': { status: 'unknown', upstreamSource: 'manual', config: { upstreamBaseUrl: 'https://api.example.com/v1' } },
+    'codex-q1-state': { status: 'unknown', upstreamSource: 'manual', config: { poolMode: 'always_in_pool', upstreamBaseUrl: 'https://api.example.com/v1' } },
   });
   const logs = [];
   const notifs = [];
@@ -705,7 +705,7 @@ test('R2 P1-1: in-flight check completing after manualBlock is discarded (never 
   const logs = [];
   const monitor = createQ1Monitor({
     storage: makeMemoryStorage({
-      'codex-q1-state': { boundAccountId: keyId, status: 'blocked', upstreamSource: 'manual', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
+      'codex-q1-state': { boundAccountId: keyId, status: 'blocked', upstreamSource: 'manual', config: { enabled: true, poolMode: 'always_in_pool', upstreamBaseUrl: 'https://api.example.com/v1' } },
     }),
     cockpitCli: cli,
     providersPath: MISSING_PROVIDERS_PATH,
@@ -803,7 +803,7 @@ test('R2 P1-3: empty/non-JSON/non-array members throw; timeout sets inPool=null;
   });
   const monitor = createQ1Monitor({
     storage: makeMemoryStorage({
-      'codex-q1-state': { boundAccountId: keyId, status: 'ok', upstreamSource: 'manual', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
+      'codex-q1-state': { boundAccountId: keyId, status: 'ok', upstreamSource: 'manual', config: { enabled: true, poolMode: 'always_in_pool', upstreamBaseUrl: 'https://api.example.com/v1' } },
     }),
     cockpitCli: cli,
     providersPath: MISSING_PROVIDERS_PATH,
@@ -827,7 +827,7 @@ test('R2 P1-3: empty/non-JSON/non-array members throw; timeout sets inPool=null;
   });
   const monTimeout = createQ1Monitor({
     storage: makeMemoryStorage({
-      'codex-q1-state': { boundAccountId: keyId, status: 'ok', upstreamSource: 'manual', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
+      'codex-q1-state': { boundAccountId: keyId, status: 'ok', upstreamSource: 'manual', config: { enabled: true, poolMode: 'always_in_pool', upstreamBaseUrl: 'https://api.example.com/v1' } },
     }),
     cockpitCli: timeoutCli,
     providersPath: MISSING_PROVIDERS_PATH,
@@ -869,7 +869,7 @@ test('R2 P1-4: pendingPoolAction retries failed remove and failed add without ly
   const queue = [badRound(), badRound(), badRound()];
   const monitor = createQ1Monitor({
     storage: makeMemoryStorage({
-      'codex-q1-state': { boundAccountId: keyId, status: 'ok', upstreamSource: 'manual', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
+      'codex-q1-state': { boundAccountId: keyId, status: 'ok', upstreamSource: 'manual', config: { enabled: true, poolMode: 'always_in_pool', upstreamBaseUrl: 'https://api.example.com/v1' } },
     }),
     cockpitCli: cli,
     providersPath: MISSING_PROVIDERS_PATH,
@@ -947,7 +947,7 @@ test('R2 P1-5: recovery requires >= 2 full-sample clean rounds (even when normal
         boundAccountId: keyId,
         status: 'blocked',
         upstreamSource: 'manual',
-        config: { enabled: true, normalRounds: 1, samplesPerRound: 5, upstreamBaseUrl: 'https://api.example.com/v1' },
+        config: { enabled: true, poolMode: 'always_in_pool', normalRounds: 1, samplesPerRound: 5, upstreamBaseUrl: 'https://api.example.com/v1' },
       },
     }),
     cockpitCli: cli,
@@ -1160,7 +1160,7 @@ test('STOP-PATCH #2: degraded retest cancels pending add action; changed provide
   const queue = [passRound(), passRound(), badRound()];
   const monitor = createQ1Monitor({
     storage: makeMemoryStorage({
-      'codex-q1-state': { boundAccountId: keyId, status: 'blocked', upstreamSource: 'manual', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
+      'codex-q1-state': { boundAccountId: keyId, status: 'blocked', upstreamSource: 'manual', config: { enabled: true, poolMode: 'always_in_pool', upstreamBaseUrl: 'https://api.example.com/v1' } },
     }),
     cockpitCli: cli,
     providersPath: MISSING_PROVIDERS_PATH,
@@ -1374,4 +1374,329 @@ test('STOP-PATCH #6: arbitrary POSIX path + EACCES maps to fixed CLI_PERMISSION_
   const serialized = JSON.stringify({ snap, logs, q1Policy: poolEval.q1 });
   assert.equal(serialized.includes('团队目录'), false);
   assert.equal(serialized.includes('/srv/'), false);
+});
+
+// ==================== On-Demand Standby Mode Tests (8 Scenarios) ====================
+
+test('on_demand 1: abundant OAuth keeps q1 in healthy standby (inPool=false, standbyReady=true) on pass and recovery without calling add', async (t) => {
+  const keyId = 'codex_apikey_od_1';
+  const cli = makeFakePoolCli({
+    accounts: [{ id: keyId, email: 'k', plan: 'API_KEY', tags: '' }],
+    initialMembers: [],
+  });
+  const monitor = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: keyId,
+        status: 'blocked',
+        upstreamSource: 'manual',
+        config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' },
+      },
+    }),
+    cockpitCli: cli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => NOW,
+    runBatch: async () => Array.from({ length: 5 }, () => ({ prediction: 'gpt-6.3-astra', firstByteMs: 100 })),
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+  assert.equal(monitor.snapshot().poolMode, 'on_demand');
+
+  // Abundant OAuth pool: 16/16 usable, 90% 5h average
+  await monitor.syncStandbyWithOAuthPool({
+    cockpitManaged: true,
+    fresh: true,
+    totalOAuthPoolCount: 16,
+    usableOAuthCount: 16,
+    avgFiveHour: 90,
+  });
+  // Recovery check (2x5 clean) transitions to ok + standby OUTSIDE pool, ZERO add calls!
+  const rec = await monitor.runCheck({ manual: true });
+  assert.equal(rec.outcome, 'recover');
+  const snap = monitor.snapshot();
+  assert.equal(snap.status, 'ok');
+  assert.equal(snap.inPool, false);
+  assert.equal(snap.standbyReady, true);
+  assert.equal(snap.standbyState, 'standby');
+  assert.equal(snap.gptBlocked, false);
+  assert.match(snap.summary, /健康待命（池外/);
+  assert.equal(cli.calls.filter((c) => c.op === 'addApiServiceMembers').length, 0);
+});
+
+test('on_demand 2 & 3: enters pool on low OAuth when ok; blocks add when degraded; probes first when unknown', async (t) => {
+  let clock = NOW;
+  const keyId = 'codex_apikey_od_2';
+  const cli = makeFakePoolCli({
+    accounts: [{ id: keyId, email: 'k', plan: 'API_KEY', tags: '' }],
+    initialMembers: [],
+  });
+  let probeCalled = 0;
+  const monitor = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: keyId,
+        status: 'unknown',
+        upstreamSource: 'manual',
+        config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' },
+      },
+    }),
+    cockpitCli: cli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => clock,
+    runBatch: async () => {
+      probeCalled += 1;
+      return Array.from({ length: 5 }, () => ({ prediction: 'gpt-6.3-astra', firstByteMs: 100 }));
+    },
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+
+  // Scenario 3a: unknown + OAuth low -> triggers probe instead of blindly adding!
+  const probeRes = await monitor.syncStandbyWithOAuthPool({
+    cockpitManaged: true,
+    fresh: true,
+    totalOAuthPoolCount: 10,
+    usableOAuthCount: 1,
+    avgFiveHour: 8,
+  });
+  assert.equal(probeRes.action, 'probe_triggered');
+  // Wait for queued microtask probe to complete -> passes -> auto enters pool!
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(probeCalled >= 1);
+  assert.equal(monitor.snapshot().status, 'ok');
+  assert.equal(monitor.snapshot().inPool, true);
+  assert.equal(monitor.snapshot().standbyState, 'active_fallback');
+
+  // Scenario 3b: blocked + OAuth low -> NEVER adds!
+  const keyBlocked = 'codex_apikey_od_blk';
+  const cliBlk = makeFakePoolCli({
+    accounts: [{ id: keyBlocked, email: 'b', plan: 'API_KEY', tags: '' }],
+    initialMembers: [],
+  });
+  const monBlk = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: keyBlocked,
+        status: 'blocked',
+        upstreamSource: 'manual',
+        config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' },
+      },
+    }),
+    cockpitCli: cliBlk,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => clock,
+  });
+  t.after(() => monBlk.dispose());
+  await monBlk.ready;
+  const blkRes = await monBlk.syncStandbyWithOAuthPool({
+    cockpitManaged: true,
+    fresh: true,
+    totalOAuthPoolCount: 10,
+    usableOAuthCount: 0,
+    avgFiveHour: 0,
+  });
+  assert.equal(blkRes.action, 'blocked_stay_out');
+  assert.equal(cliBlk.calls.filter((c) => c.op === 'addApiServiceMembers').length, 0);
+
+  // Scenario 2: ok + avgFiveHour < 10% (even if usable > 1) -> auto enters!
+  const keyLow5h = 'codex_apikey_od_5h';
+  const cliLow5h = makeFakePoolCli({
+    accounts: [{ id: keyLow5h, email: 'f', plan: 'API_KEY', tags: '' }],
+    initialMembers: [],
+  });
+  const monLow5h = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: keyLow5h,
+        status: 'ok',
+        upstreamSource: 'manual',
+        config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' },
+      },
+    }),
+    cockpitCli: cliLow5h,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => clock,
+  });
+  t.after(() => monLow5h.dispose());
+  await monLow5h.ready;
+  const enterRes = await monLow5h.syncStandbyWithOAuthPool({
+    cockpitManaged: true,
+    fresh: true,
+    totalOAuthPoolCount: 10,
+    usableOAuthCount: 4,
+    avgFiveHour: 9,
+  });
+  assert.equal(enterRes.action, 'entered_fallback');
+  assert.equal(monLow5h.snapshot().inPool, true);
+  assert.equal(monLow5h.snapshot().standbyState, 'active_fallback');
+});
+
+test('on_demand 4: ignores cold-start, unfresh, empty, or unmanaged OAuth pool signals', async (t) => {
+  const keyId = 'codex_apikey_od_4';
+  const cli = makeFakePoolCli({
+    accounts: [{ id: keyId, email: 'k', plan: 'API_KEY', tags: '' }],
+    initialMembers: [],
+  });
+  const monitor = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: keyId,
+        status: 'ok',
+        upstreamSource: 'manual',
+        config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' },
+      },
+    }),
+    cockpitCli: cli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => NOW,
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+
+  for (const badSignal of [
+    null,
+    { cockpitManaged: false, fresh: true, totalOAuthPoolCount: 10, usableOAuthCount: 0, avgFiveHour: 0 },
+    { cockpitManaged: true, fresh: false, totalOAuthPoolCount: 10, usableOAuthCount: 0, avgFiveHour: 0 },
+    { cockpitManaged: true, fresh: true, totalOAuthPoolCount: 0, usableOAuthCount: 0, avgFiveHour: 0 },
+    { cockpitManaged: true, fresh: true, totalOAuthPoolCount: 10, usableOAuthCount: NaN, avgFiveHour: 0 },
+  ]) {
+    const r = await monitor.syncStandbyWithOAuthPool(badSignal);
+    assert.equal(r.skipped, 'invalid_pool_signal');
+  }
+  assert.equal(cli.calls.filter((c) => c.op === 'addApiServiceMembers' || c.op === 'removeApiServiceMembers').length, 0);
+});
+
+test('on_demand 5 & 6: dwell debounce prevents flapping, small pool exits cleanly, and degradation during fallback removes immediately', async (t) => {
+  let clock = NOW;
+  const keyId = 'codex_apikey_od_5';
+  const cli = makeFakePoolCli({
+    accounts: [{ id: keyId, email: 'k', plan: 'API_KEY', tags: '' }],
+    initialMembers: [],
+  });
+  const badRound = () => Array.from({ length: 5 }, () => ({ prediction: 'gpt-5.6-luna', firstByteMs: 100 }));
+  const monitor = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: keyId,
+        status: 'ok',
+        upstreamSource: 'manual',
+        config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1', enterMaxUsableOAuth: 1, exitMinUsableOAuth: 3, exitFiveHourPct: 20 },
+      },
+    }),
+    cockpitCli: cli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => clock,
+    minStandbyDwellMs: 5 * MIN,
+    runBatch: async () => badRound(),
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+
+  // Enter on low 2-account pool
+  const enter = await monitor.syncStandbyWithOAuthPool({
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 2, usableOAuthCount: 1, avgFiveHour: 5,
+  });
+  assert.equal(enter.action, 'entered_fallback');
+  assert.equal(monitor.snapshot().inPool, true);
+
+  // Recover after 1m (< 5m dwell) -> waits!
+  clock += 1 * MIN;
+  const dwell = await monitor.syncStandbyWithOAuthPool({
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 2, usableOAuthCount: 2, avgFiveHour: 50,
+  });
+  assert.equal(dwell.action, 'exit_dwell_wait');
+  assert.equal(monitor.snapshot().inPool, true);
+
+  // After 5m dwell, small 2-account pool exits at usable=2 (effectiveExitUsable = min(3, max(2, 2)) = 2)!
+  clock += 5 * MIN;
+  const exit = await monitor.syncStandbyWithOAuthPool({
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 2, usableOAuthCount: 2, avgFiveHour: 50,
+  });
+  assert.equal(exit.action, 'exited_to_standby');
+  assert.equal(monitor.snapshot().inPool, false);
+  assert.equal(monitor.snapshot().standbyState, 'standby');
+
+  // Re-enter and confirm degradation during fallback -> removes immediately and sets blocked!
+  clock += 1 * MIN;
+  await monitor.syncStandbyWithOAuthPool({
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 10, usableOAuthCount: 0, avgFiveHour: 0,
+  });
+  assert.equal(monitor.snapshot().inPool, true);
+  const deg = await monitor.runCheck({ manual: true });
+  assert.equal(deg.outcome, 'blocked');
+  assert.equal(monitor.snapshot().status, 'blocked');
+  assert.equal(monitor.snapshot().inPool, false);
+});
+
+test('on_demand 7 & 8: manualUnblock pins in pool against auto-exit; returnToStandby exits without marking blocked; fallback truth table', async (t) => {
+  let clock = NOW;
+  const keyId = 'codex_apikey_od_7';
+  const cli = makeFakePoolCli({
+    accounts: [{ id: keyId, email: 'k', plan: 'API_KEY', tags: '' }],
+    initialMembers: [],
+  });
+  const monitor = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: keyId,
+        status: 'ok',
+        upstreamSource: 'manual',
+        config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1', enterMaxUsableOAuth: 1, exitMinUsableOAuth: 3 },
+      },
+    }),
+    cockpitCli: cli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => clock,
+    minStandbyDwellMs: 0,
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+
+  // Manual move into pool pins manualPoolPin='in'
+  const pinned = await monitor.manualUnblock();
+  assert.equal(pinned.success, true);
+  assert.equal(monitor.snapshot().manualPoolPin, 'in');
+  assert.equal(monitor.snapshot().inPool, true);
+
+  // Healthy OAuth pool MUST NOT auto-remove pinned account!
+  const stayRes = await monitor.syncStandbyWithOAuthPool({
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 16, usableOAuthCount: 16, avgFiveHour: 95,
+  });
+  assert.equal(stayRes.action, 'none');
+  assert.equal(monitor.snapshot().inPool, true);
+
+  // returnToStandby clears pin, removes from pool, and keeps status='ok' (NOT blocked!)
+  const retRes = await monitor.returnToStandby();
+  assert.equal(retRes.success, true);
+  assert.equal(monitor.snapshot().inPool, false);
+  assert.equal(monitor.snapshot().status, 'ok');
+  assert.equal(monitor.snapshot().manualPoolPin, null);
+  assert.equal(monitor.snapshot().standbyReady, true);
+  assert.equal(hasHealthyQ1Fallback(monitor.snapshot()), true);
+
+  // Threshold invariant validation & poolMode switch clears manualPoolPin
+  const cfgClamp = await monitor.setConfig({ enterMaxUsableOAuth: 4, exitMinUsableOAuth: 2, enterFiveHourPct: 30, exitFiveHourPct: 31 });
+  assert.equal(cfgClamp.config.exitMinUsableOAuth, 5);
+  assert.equal(cfgClamp.config.exitFiveHourPct, 35);
+  const badMode = await monitor.setConfig({ poolMode: 'invalid_mode' });
+  assert.equal(badMode.success, false);
+  assert.equal(badMode.code, 'invalid_pool_mode');
+
+  // Pending failed add in on_demand makes hasHealthyQ1Fallback return false
+  assert.equal(hasHealthyQ1Fallback({ ...monitor.snapshot(), pendingPoolAction: 'add', gptBlocked: true }), false);
+  assert.equal(hasHealthyQ1Fallback({ ...monitor.snapshot(), poolMode: 'always_in_pool', inPool: false, standbyReady: true }), false);
 });

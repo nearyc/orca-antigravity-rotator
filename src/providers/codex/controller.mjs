@@ -762,11 +762,23 @@ export function createCodexController(orca, {
       nextRecoveryLabel: recoveryLabel,
     };
 
+    const q1HasStandbyFallback = Boolean(
+      q1Snap &&
+      q1Snap.status !== 'blocked' &&
+      q1Snap.gptBlocked !== true &&
+      !q1Snap.legacyProxyUrlDetected &&
+      (
+        (q1Snap.poolMode === 'on_demand' && q1Snap.standbyReady === true) ||
+        (q1Snap.inPool === true && q1Snap.poolPaused !== true && q1Snap.poolRoutable !== false && (q1Snap.status === 'ok' || q1Snap.status === 'near_miss'))
+      ),
+    );
     const q1Blocked = Boolean(
       q1Snap?.gptBlocked ||
       q1Snap?.status === 'blocked' ||
-      q1Snap?.inPool === false ||
-      q1Snap?.poolPaused === true,
+      q1Snap?.poolPaused === true ||
+      q1Snap?.legacyProxyUrlDetected ||
+      (q1Snap?.poolMode !== 'on_demand' && q1Snap?.inPool === false) ||
+      (q1Snap?.poolMode === 'on_demand' && !q1HasStandbyFallback && q1Snap?.inPool === false && (q1Snap?.pendingPoolAction === 'add' || q1Snap?.manualPoolPin === 'out')),
     );
     const q1StatusText = q1Snap?.status === 'blocked'
       ? (q1Snap.inPool === false
@@ -774,9 +786,13 @@ export function createCodexController(orca, {
           : (q1Snap.inPool === true
               ? 'q1 降智但移出失败（仍在池中，重试中）'
               : 'q1 降智已触发移出（号池状态待核实）'))
-      : (q1Snap?.inPool === true && q1Snap?.poolPaused === true
-          ? 'q1 已在号池中暂停，不可保底'
-          : (q1Snap?.inPool === false ? 'q1 保底已移出号池' : 'q1 号池状态待核实'));
+      : q1Snap?.legacyProxyUrlDetected
+        ? 'q1 仍指向旧本地代理地址，请改回上游'
+        : q1Snap?.poolMode === 'on_demand' && q1Snap?.pendingPoolAction === 'add' && q1Snap?.inPool === false
+          ? 'q1 入池兜底失败（重试中）'
+          : (q1Snap?.inPool === true && q1Snap?.poolPaused === true
+              ? 'q1 已在号池中暂停，不可保底'
+              : (q1Snap?.inPool === false ? 'q1 保底已移出号池' : 'q1 号池状态待核实'));
     const noFallbackLowAlert = cockpitManaged && q1Blocked && (poolAvailableOAuthCount <= 2 || fiveHourTotal < 150)
       ? {
           active: true,
@@ -1649,6 +1665,35 @@ export function createCodexController(orca, {
           await q1Monitor.refreshPoolStateIfStale(forceQuota ? 0 : 15_000);
         } catch { /* Non-fatal; q1Monitor already records sanitized errors. */ }
       }
+      if (!disposed && q1Monitor?.syncStandbyWithOAuthPool && isCockpitManaged() && raw && !error) {
+        try {
+          const atSync = now();
+          const rankedSync = rankAccounts(raw, atSync, rankingOptions());
+          const poolIdsSync = new Set(Array.isArray(localAccessState?.accountIds) ? localAccessState.accountIds : []);
+          const iqSnapSync = iqMonitor?.snapshot?.() ?? null;
+          const degTag = iqSnapSync?.config?.degradedTag || '弱智';
+          const qTag = iqSnapSync?.config?.quarantineTag || '隔离3天';
+          const oauthPool = rankedSync.accounts.filter((item) => {
+            const rawEntry = raw.accounts.find((entry) => entry.id === item.id);
+            if (!poolIdsSync.has(item.id) || isCodexApiKeyAccount(rawEntry) || item.excluded) return false;
+            const iqSt = iqSnapSync?.accounts?.[item.id]?.status;
+            const tags = Array.isArray(rawEntry?.tags) ? rawEntry.tags : [];
+            const quarantined = iqSt === 'quarantined' || iqSt === 'retesting' || iqSt === 'reviving' || tags.includes(degTag) || tags.includes(qTag);
+            return !quarantined;
+          });
+          const usableOAuth = oauthPool.filter((a) => a.valid && !a.low);
+          const fhVals = oauthPool.filter((a) => a.valid && Number.isFinite(a.fiveHour?.remaining)).map((a) => a.fiveHour.remaining);
+          const avgFiveHour = fhVals.length ? Math.round(fhVals.reduce((s, v) => s + v, 0) / fhVals.length) : null;
+          const fresh = Boolean(checkedAt !== null && (atSync - checkedAt) <= 10 * 60_000 && oauthPool.length > 0 && oauthPool.some((a) => a.valid));
+          await q1Monitor.syncStandbyWithOAuthPool({
+            cockpitManaged: true,
+            fresh,
+            totalOAuthPoolCount: oauthPool.length,
+            usableOAuthCount: usableOAuth.length,
+            avgFiveHour,
+          });
+        } catch { /* Non-fatal; never stalls main refresh loop. */ }
+      }
       if (checkAuto && prefs.autoRedeemExpiringCredit && !saving && !disposed) {
         const atRedeem = now();
         const rankedForCredits = rankAccounts(raw, atRedeem, rankingOptions());
@@ -2116,6 +2161,13 @@ export function createCodexController(orca, {
     return q1Monitor.setBlocked(Boolean(blocked));
   }
 
+  async function q1ReturnToStandby() {
+    await ready;
+    if (disposed) return refusal('插件已停止。');
+    if (!q1Monitor?.returnToStandby) return refusal('q1 测智模块未启用。');
+    return q1Monitor.returnToStandby();
+  }
+
   async function q1RefreshPoolState() {
     await ready;
     if (disposed) return refusal('插件已停止。');
@@ -2153,6 +2205,7 @@ export function createCodexController(orca, {
     iqRetestAllDegraded,
     q1TestNow,
     q1SetBlocked,
+    q1ReturnToStandby,
     q1RefreshPoolState,
     q1SetConfig,
     dispose() {

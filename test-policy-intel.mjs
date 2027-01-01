@@ -3904,6 +3904,30 @@ test('q1-health-matrix: 4-cell truth table for Codex pool vs q1 fallback and ind
   assert.equal(hasHealthyQ1Fallback({ status: 'ok', inPool: null, poolPaused: null, poolRoutable: false, legacyProxyUrlDetected: false, gptBlocked: false }), false);
   assert.equal(hasHealthyQ1Fallback({ status: 'ok', inPool: true, poolPaused: false, poolRoutable: true, legacyProxyUrlDetected: true, gptBlocked: false }), false);
   assert.equal(hasHealthyQ1Fallback({ status: 'unknown', inPool: true, poolPaused: false, poolRoutable: true, legacyProxyUrlDetected: false, gptBlocked: false }), false);
+  // On-demand standby mode truth table
+  assert.equal(hasHealthyQ1Fallback({ poolMode: 'on_demand', status: 'ok', inPool: false, standbyReady: true, legacyProxyUrlDetected: false, gptBlocked: false }), true);
+  assert.equal(hasHealthyQ1Fallback({ poolMode: 'on_demand', status: 'near_miss', inPool: false, standbyReady: true, legacyProxyUrlDetected: false, gptBlocked: false }), true);
+  assert.equal(hasHealthyQ1Fallback({ poolMode: 'on_demand', status: 'ok', inPool: false, standbyReady: false, legacyProxyUrlDetected: false, gptBlocked: false }), false);
+  assert.equal(hasHealthyQ1Fallback({ poolMode: 'on_demand', status: 'blocked', inPool: false, standbyReady: true, legacyProxyUrlDetected: false, gptBlocked: true }), false);
+  assert.equal(hasHealthyQ1Fallback({ poolMode: 'on_demand', status: 'ok', inPool: false, standbyReady: true, legacyProxyUrlDetected: true, gptBlocked: false }), false);
+  assert.equal(hasHealthyQ1Fallback({ poolMode: 'on_demand', status: 'ok', inPool: true, poolPaused: false, poolRoutable: true, legacyProxyUrlDetected: false, gptBlocked: false }), true);
+  assert.equal(hasHealthyQ1Fallback({ poolMode: 'on_demand', status: 'ok', inPool: true, poolPaused: true, poolRoutable: false, legacyProxyUrlDetected: false, gptBlocked: false }), false);
+  assert.equal(hasHealthyQ1Fallback({ poolMode: 'always_in_pool', status: 'ok', inPool: false, standbyReady: true, legacyProxyUrlDetected: false, gptBlocked: false }), false);
+  const standbySummary = summarizePlatformPool('codex', makeState([makeAccount('c1', 10, 80, { planType: 'plus' })], {
+    q1: { poolMode: 'on_demand', status: 'ok', inPool: false, standbyReady: true, standbyState: 'standby', accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: false, lastCheckedAt: BASE_NOW },
+  }), BASE_NOW);
+  assert.equal(standbySummary.q1.standbyState, 'standby');
+  assert.equal(standbySummary.q1.standbyReady, true);
+  assert.equal(standbySummary.q1.summary, '健康待命（池外，见底自动入池）');
+  const standbyHealth = evaluatePoolMonitor({
+    codexState: makeState([makeAccount('c1', 10, 80, { planType: 'plus' })], {
+      q1: { poolMode: 'on_demand', status: 'ok', inPool: false, standbyReady: true, standbyState: 'standby', accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: false, lastCheckedAt: BASE_NOW },
+    }),
+    antigravityState: agyOk,
+    now: BASE_NOW,
+  });
+  assert.equal(standbyHealth.health, 'healthy');
+  assert.ok(!standbyHealth.highlights.some((h) => h.includes('已移出号池')));
 
   // ① Pool normal + q1 blocked -> healthy (retains highlight warning)
   const cNormalBlocked = evaluatePoolMonitor({
