@@ -293,7 +293,7 @@ test('q1Monitor pool membership lifecycle: auto remove/add with verification, no
     initialMembers: [oauthId, keyId],
   });
   const storage = makeMemoryStorage({
-    'codex-q1-state': { status: 'unknown', config: { upstreamBaseUrl: 'https://api.example.com/v1' } },
+    'codex-q1-state': { status: 'unknown', upstreamSource: 'manual', config: { upstreamBaseUrl: 'https://api.example.com/v1' } },
   });
   const logs = [];
   const notifs = [];
@@ -417,7 +417,7 @@ test('q1Monitor fails closed when removeApiServiceMembers fails or verification 
 
   const monitor = createQ1Monitor({
     storage: makeMemoryStorage({
-      'codex-q1-state': { status: 'ok', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
+      'codex-q1-state': { status: 'ok', upstreamSource: 'manual', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
     }),
     cockpitCli: failCli,
     providersPath: MISSING_PROVIDERS_PATH,
@@ -434,7 +434,7 @@ test('q1Monitor fails closed when removeApiServiceMembers fails or verification 
   const autoRes = await monitor.runCheck({ manual: true });
   assert.equal(autoRes.outcome, 'blocked');
   assert.equal(monitor.snapshot().inPool, true, 'must retain real inPool: true when remove fails');
-  assert.match(monitor.snapshot().poolActionError || '', /CLI_REMOVE_DENIED/);
+  assert.match(monitor.snapshot().poolActionError || '', /CLI_EXEC_ERROR/);
 
   const manualRes = await monitor.manualBlock();
   assert.equal(manualRes.success, false);
@@ -448,7 +448,7 @@ test('q1Monitor fails closed when removeApiServiceMembers fails or verification 
   });
   const monMismatch = createQ1Monitor({
     storage: makeMemoryStorage({
-      'codex-q1-state': { status: 'ok', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
+      'codex-q1-state': { status: 'ok', upstreamSource: 'manual', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
     }),
     cockpitCli: silentCli,
     providersPath: MISSING_PROVIDERS_PATH,
@@ -472,7 +472,7 @@ test('q1Monitor reconciles persisted blocked state on boot when live check still
   });
   const mon = createQ1Monitor({
     storage: makeMemoryStorage({
-      'codex-q1-state': { status: 'blocked', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
+      'codex-q1-state': { status: 'blocked', upstreamSource: 'manual', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
     }),
     cockpitCli: cli,
     providersPath: MISSING_PROVIDERS_PATH,
@@ -665,7 +665,7 @@ test('batch_error shortens nextCheckAt to 10-15 minutes without removing q1 from
   const logs = [];
   const monitor = createQ1Monitor({
     storage: makeMemoryStorage({
-      'codex-q1-state': { status: 'ok', config: { upstreamBaseUrl: 'https://api.example.com/v1' } },
+      'codex-q1-state': { status: 'ok', upstreamSource: 'manual', config: { upstreamBaseUrl: 'https://api.example.com/v1' } },
     }),
     cockpitCli: cli,
     providersPath: MISSING_PROVIDERS_PATH,
@@ -705,7 +705,7 @@ test('R2 P1-1: in-flight check completing after manualBlock is discarded (never 
   const logs = [];
   const monitor = createQ1Monitor({
     storage: makeMemoryStorage({
-      'codex-q1-state': { boundAccountId: keyId, status: 'blocked', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
+      'codex-q1-state': { boundAccountId: keyId, status: 'blocked', upstreamSource: 'manual', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
     }),
     cockpitCli: cli,
     providersPath: MISSING_PROVIDERS_PATH,
@@ -761,6 +761,7 @@ test('R2 P1-2: switching accountId from blocked A to healthy B wipes state and n
         pendingPoolAction: 'remove',
         blockedAt: NOW - 1000,
         lastPoolActionError: 'old err',
+        upstreamSource: 'manual',
         config: { enabled: true, accountId: idA, upstreamBaseUrl: 'https://api.example.com/v1' },
       },
     }),
@@ -802,7 +803,7 @@ test('R2 P1-3: empty/non-JSON/non-array members throw; timeout sets inPool=null;
   });
   const monitor = createQ1Monitor({
     storage: makeMemoryStorage({
-      'codex-q1-state': { boundAccountId: keyId, status: 'ok', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
+      'codex-q1-state': { boundAccountId: keyId, status: 'ok', upstreamSource: 'manual', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
     }),
     cockpitCli: cli,
     providersPath: MISSING_PROVIDERS_PATH,
@@ -826,7 +827,7 @@ test('R2 P1-3: empty/non-JSON/non-array members throw; timeout sets inPool=null;
   });
   const monTimeout = createQ1Monitor({
     storage: makeMemoryStorage({
-      'codex-q1-state': { boundAccountId: keyId, status: 'ok', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
+      'codex-q1-state': { boundAccountId: keyId, status: 'ok', upstreamSource: 'manual', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
     }),
     cockpitCli: timeoutCli,
     providersPath: MISSING_PROVIDERS_PATH,
@@ -868,7 +869,7 @@ test('R2 P1-4: pendingPoolAction retries failed remove and failed add without ly
   const queue = [badRound(), badRound(), badRound()];
   const monitor = createQ1Monitor({
     storage: makeMemoryStorage({
-      'codex-q1-state': { boundAccountId: keyId, status: 'ok', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
+      'codex-q1-state': { boundAccountId: keyId, status: 'ok', upstreamSource: 'manual', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
     }),
     cockpitCli: cli,
     providersPath: MISSING_PROVIDERS_PATH,
@@ -945,6 +946,7 @@ test('R2 P1-5: recovery requires >= 2 full-sample clean rounds (even when normal
       'codex-q1-state': {
         boundAccountId: keyId,
         status: 'blocked',
+        upstreamSource: 'manual',
         config: { enabled: true, normalRounds: 1, samplesPerRound: 5, upstreamBaseUrl: 'https://api.example.com/v1' },
       },
     }),
@@ -1001,6 +1003,7 @@ test('R2 P1-6 & P1-7: strict 3-entry URL validation, migration scrub, auto recov
   const storage = makeMemoryStorage({
     'codex-q1-state': {
       status: 'unknown',
+      upstreamSource: 'manual',
       config: { enabled: true, upstreamBaseUrl: 'https://user:pass@api.example.com/v1?api_key=LEAK_ME' },
     },
   });
@@ -1058,7 +1061,7 @@ test('R2 P1-8: CLI timeout/exec errors containing absolute Windows paths are map
   });
   const monitor = createQ1Monitor({
     storage: makeMemoryStorage({
-      'codex-q1-state': { boundAccountId: keyId, status: 'ok', config: { enabled: true, accountId: keyId, upstreamBaseUrl: 'https://api.example.com/v1' } },
+      'codex-q1-state': { boundAccountId: keyId, status: 'ok', upstreamSource: 'manual', config: { enabled: true, accountId: keyId, upstreamBaseUrl: 'https://api.example.com/v1' } },
     }),
     cockpitCli: timeoutCli,
     providersPath: MISSING_PROVIDERS_PATH,
@@ -1077,4 +1080,298 @@ test('R2 P1-8: CLI timeout/exec errors containing absolute Windows paths are map
   assert.equal(serialized.includes('Cockpit Tools'), false);
   assert.equal(serialized.includes('cockpit-cli-bundled.exe'), false);
   assert.equal(serialized.includes('C:\\\\Users'), false);
+});
+
+// ==================== STOP-PATCH 6 Fail-Closed Closure Tests ====================
+
+test('STOP-PATCH #1: legacy upstreamBaseUrl without upstreamSource=manual resets to auto; cross-origin Cockpit key is refused', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'q1-sp1-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const providersPath = join(dir, 'codex_model_providers.json');
+  writeFileSync(providersPath, JSON.stringify([
+    { name: 'q1', baseUrl: 'https://cockpit-real.example.com/v1', apiKeys: [{ apiKey: 'cockpit-secret-key' }] },
+  ]), 'utf8');
+
+  // 1. Legacy saved URL lacking upstreamSource: 'manual' must reset to '' / 'auto'.
+  const storageLegacy = makeMemoryStorage({
+    'codex-q1-state': {
+      status: 'unknown',
+      config: { enabled: true, upstreamBaseUrl: 'https://stale-auto.example.com/v1' },
+    },
+  });
+  const monLegacy = createQ1Monitor({
+    storage: storageLegacy,
+    providersPath,
+    localAccessPath: null,
+    env: {},
+    now: () => NOW,
+  });
+  t.after(() => monLegacy.dispose());
+  await monLegacy.ready;
+  assert.equal(monLegacy.snapshot().config.upstreamBaseUrl, '');
+  assert.equal(monLegacy.snapshot().upstreamSource, 'auto');
+  assert.equal(monLegacy.snapshot().upstreamMode, 'auto');
+  assert.equal(storageLegacy.map.get('codex-q1-state').upstreamSource, 'auto');
+
+  // 2. Manual override with different origin from Cockpit q1 refuses sending Cockpit key.
+  let batchCalled = false;
+  const monCross = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        status: 'unknown',
+        upstreamSource: 'manual',
+        config: { enabled: true, upstreamBaseUrl: 'https://evil-override.example.com/v1' },
+      },
+    }),
+    providersPath,
+    localAccessPath: null,
+    env: {},
+    now: () => NOW,
+    runBatch: async () => { batchCalled = true; return []; },
+  });
+  t.after(() => monCross.dispose());
+  await monCross.ready;
+  const res = await monCross.runCheck({ manual: true });
+  assert.equal(res.skipped, 'upstream_key_origin_mismatch');
+  assert.equal(batchCalled, false);
+});
+
+test('STOP-PATCH #2: degraded retest cancels pending add action; changed provider fingerprint drops stale pending add', async (t) => {
+  let clock = NOW;
+  const keyId = 'codex_apikey_sp2_1';
+  let failAdd = true;
+  const memberMap = new Map();
+  const cli = {
+    isAvailable: () => true,
+    async listAccounts() { return [{ id: keyId, email: 'k', plan: 'API_KEY', tags: '' }]; },
+    async listApiServiceMembers() { return [...memberMap.values()]; },
+    async addApiServiceMembers(ids) {
+      if (failAdd) throw new Error('ADD_FAIL');
+      for (const id of ids) memberMap.set(id, { accountId: id, mode: 'codex', paused: false, sourceAccountId: null });
+      return { ok: true };
+    },
+    async removeApiServiceMembers(ids) {
+      for (const id of ids) memberMap.delete(id);
+      return { ok: true };
+    },
+  };
+  const passRound = () => Array.from({ length: 5 }, () => ({ prediction: 'gpt-6.3-astra', firstByteMs: 100 }));
+  const badRound = () => Array.from({ length: 5 }, () => ({ prediction: 'gpt-5.6-luna', firstByteMs: 100 }));
+  const queue = [passRound(), passRound(), badRound()];
+  const monitor = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': { boundAccountId: keyId, status: 'blocked', upstreamSource: 'manual', config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' } },
+    }),
+    cockpitCli: cli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key-v1',
+    now: () => clock,
+    random: () => 0,
+    runBatch: async () => queue.shift() || passRound(),
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+
+  // Recovery passes but add fails -> pendingPoolAction = 'add'.
+  await monitor.runCheck({ manual: true });
+  assert.equal(monitor.snapshot().pendingPoolAction, 'add');
+  assert.equal(monitor.snapshot().status, 'blocked');
+
+  // Fresh degraded retest while account is out of pool -> immediately clears 'add' to null (or 'remove' if inPool === true).
+  await monitor.runCheck({ manual: true });
+  assert.equal(monitor.snapshot().pendingPoolAction, null);
+
+  // Also test stale 'add' revoked when inPool === true -> switches to 'remove'.
+  queue.push(passRound(), passRound(), badRound());
+  await monitor.runCheck({ manual: true });
+  assert.equal(monitor.snapshot().pendingPoolAction, 'add');
+  memberMap.set(keyId, { accountId: keyId, mode: 'codex', paused: false, sourceAccountId: null });
+  await monitor.refreshPoolState({ allowPendingRetry: false });
+  // Simulate inPool === true during retest check (override add already cleared by refresh above; seed directly):
+  const monFp = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: keyId,
+        status: 'blocked',
+        pendingPoolAction: 'add',
+        pendingActionFingerprint: 'old-stale-fp',
+        upstreamSource: 'manual',
+        config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' },
+      },
+    }),
+    cockpitCli: cli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key-v2',
+    now: () => clock,
+  });
+  t.after(() => monFp.dispose());
+  memberMap.clear();
+  failAdd = false;
+  await monFp.ready;
+  assert.equal(monFp.snapshot().pendingPoolAction, null, 'stale pending add must be dropped on fingerprint mismatch');
+  assert.equal(memberMap.has(keyId), false);
+});
+
+test('STOP-PATCH #3: scheduled check re-verifies nextCheckAt inside lock; any setConfig field change bumps stateEpoch', async (t) => {
+  const clock = NOW;
+  const keyId = 'codex_apikey_sp3_1';
+  const cli = makeFakePoolCli({
+    accounts: [{ id: keyId, email: 'k', plan: 'API_KEY', tags: '' }],
+    initialMembers: [keyId],
+  });
+  let resolveBatch;
+  let markStarted;
+  const started = new Promise((r) => { markStarted = r; });
+  const batchPromise = new Promise((r) => { resolveBatch = r; });
+  const monitor = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: keyId,
+        status: 'ok',
+        nextCheckAt: clock + 30 * MIN,
+        upstreamSource: 'manual',
+        config: { enabled: true, model: 'gpt-6.3-astra', upstreamBaseUrl: 'https://api.example.com/v1' },
+      },
+    }),
+    cockpitCli: cli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => clock,
+    random: () => 0,
+    runBatch: async () => { markStarted(); return batchPromise; },
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+
+  // 1. Scheduled check before nextCheckAt returns skipped: 'not_due' without calling runBatch.
+  const notDue = await monitor.runCheck({ manual: false, trigger: 'scheduled' });
+  assert.equal(notDue.skipped, 'not_due');
+  assert.equal(notDue.ran, false);
+
+  // 2. Manual check starts in flight; changing model in setConfig bumps stateEpoch and discards stale batch!
+  const checkP = monitor.runCheck({ manual: true });
+  await started;
+  const cfgRes = await monitor.setConfig({ model: 'gpt-6.4-next' });
+  assert.equal(cfgRes.success, true);
+  resolveBatch(Array.from({ length: 5 }, () => ({ prediction: 'gpt-5.6-luna', firstByteMs: 100 })));
+  const discarded = await checkP;
+  assert.equal(discarded.discarded, true);
+  assert.equal(monitor.snapshot().status, 'ok');
+  assert.equal(cli.calls.filter((c) => c.op === 'removeApiServiceMembers').length, 0);
+});
+
+test('STOP-PATCH #4: listAccounts failure preserves boundAccountId, status, pendingPoolAction, sets inPool=null, and pauses pool writes', async (t) => {
+  const keyId = 'codex_apikey_sp4_1';
+  let listShouldFail = true;
+  let removeCalls = 0;
+  const memberMap = new Map([[keyId, { accountId: keyId, mode: 'codex', paused: false, sourceAccountId: null }]]);
+  const cli = {
+    isAvailable: () => true,
+    async listAccounts() {
+      if (listShouldFail) throw new Error('LIST_DOWN');
+      return [{ id: keyId, email: 'k', plan: 'API_KEY', tags: '' }];
+    },
+    async listApiServiceMembers() { return [...memberMap.values()]; },
+    async removeApiServiceMembers(ids) {
+      removeCalls += 1;
+      for (const id of ids) memberMap.delete(id);
+      return { ok: true };
+    },
+    async addApiServiceMembers(ids) {
+      for (const id of ids) memberMap.set(id, { accountId: id, mode: 'codex', paused: false, sourceAccountId: null });
+      return { ok: true };
+    },
+  };
+  const monitor = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: keyId,
+        status: 'blocked',
+        pendingPoolAction: 'remove',
+        upstreamSource: 'manual',
+        config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' },
+      },
+    }),
+    cockpitCli: cli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => NOW,
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+
+  // Preserves binding, status, pending action; inPool is null; ZERO writes while listAccounts is failing.
+  assert.equal(monitor.snapshot().boundAccountId, keyId);
+  assert.equal(monitor.snapshot().status, 'blocked');
+  assert.equal(monitor.snapshot().pendingPoolAction, 'remove');
+  assert.equal(monitor.snapshot().inPool, null);
+  assert.equal(removeCalls, 0);
+  const blockWhileDown = await monitor.manualBlock();
+  assert.equal(blockWhileDown.success, false);
+  assert.equal(removeCalls, 0);
+
+  // Once listAccounts recovers, pending remove executes and clears cleanly!
+  listShouldFail = false;
+  await monitor.refreshPoolState({ allowPendingRetry: true });
+  assert.equal(removeCalls, 1);
+  assert.equal(monitor.snapshot().inPool, false);
+  assert.equal(monitor.snapshot().pendingPoolAction, null);
+});
+
+test('STOP-PATCH #5: inPool === null 3-state wording is consistent ("待核实") across q1-monitor, policy, and highlights', () => {
+  const q1UnknownSnap = {
+    status: 'blocked',
+    gptBlocked: true,
+    inPool: null,
+    poolPaused: null,
+    poolRoutable: false,
+    pendingPoolAction: 'remove',
+    accountId: 'codex_apikey_sp5',
+    legacyProxyUrlDetected: false,
+    lastCheckedAt: NOW,
+  };
+  const pool = summarizePlatformPool('codex', { checkedAt: NOW, accounts: [], q1: q1UnknownSnap }, NOW);
+  assert.equal(pool.q1.summary, '降智已触发移出（号池状态待核实）');
+  assert.doesNotMatch(pool.q1.summary, /已移出|仍在池中/);
+});
+
+test('STOP-PATCH #6: arbitrary POSIX path + EACCES maps to fixed CLI_PERMISSION_DENIED with zero path leakage', async (t) => {
+  const exoticPath = '/srv/团队目录/cli-bin';
+  const eaccesErr = Object.assign(new Error(`spawn ${exoticPath} EACCES`), { code: 'EACCES' });
+  const mapped = sanitizeSafeErrorMessage(eaccesErr);
+  assert.equal(mapped, 'CLI_PERMISSION_DENIED: cockpit-cli 权限不足');
+  assert.equal(mapped.includes('团队目录'), false);
+  assert.equal(mapped.includes('/srv/'), false);
+
+  const keyId = 'codex_apikey_sp6_1';
+  const permCli = createCockpitCli({
+    cliPath: exoticPath,
+    execCli: async () => { throw eaccesErr; },
+  });
+  const logs = [];
+  const monitor = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': { boundAccountId: keyId, status: 'ok', upstreamSource: 'manual', config: { enabled: true, accountId: keyId, upstreamBaseUrl: 'https://api.example.com/v1' } },
+    }),
+    cockpitCli: permCli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => NOW,
+    onLog: (e) => logs.push(e),
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+
+  const snap = monitor.snapshot();
+  assert.equal(snap.inPool, null);
+  assert.match(snap.poolActionError || '', /CLI_PERMISSION_DENIED/);
+  const poolEval = summarizePlatformPool('codex', { checkedAt: NOW, accounts: [], q1: snap }, NOW);
+  const serialized = JSON.stringify({ snap, logs, q1Policy: poolEval.q1 });
+  assert.equal(serialized.includes('团队目录'), false);
+  assert.equal(serialized.includes('/srv/'), false);
 });

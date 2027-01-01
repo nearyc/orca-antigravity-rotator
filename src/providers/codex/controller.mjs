@@ -768,11 +768,15 @@ export function createCodexController(orca, {
       q1Snap?.inPool === false ||
       q1Snap?.poolPaused === true,
     );
-    const q1StatusText = q1Snap?.pendingPoolAction === 'remove' && q1Snap?.inPool === true
-      ? 'q1 降智但移出号池失败（仍在池中，重试中）'
-      : q1Snap?.poolPaused === true && q1Snap?.inPool === true
-        ? 'q1 已在号池中暂停，不可保底'
-        : 'q1 保底已移出号池';
+    const q1StatusText = q1Snap?.status === 'blocked'
+      ? (q1Snap.inPool === false
+          ? 'q1 降智已移出号池'
+          : (q1Snap.inPool === true
+              ? 'q1 降智但移出失败（仍在池中，重试中）'
+              : 'q1 降智已触发移出（号池状态待核实）'))
+      : (q1Snap?.inPool === true && q1Snap?.poolPaused === true
+          ? 'q1 已在号池中暂停，不可保底'
+          : (q1Snap?.inPool === false ? 'q1 保底已移出号池' : 'q1 号池状态待核实'));
     const noFallbackLowAlert = cockpitManaged && q1Blocked && (poolAvailableOAuthCount <= 2 || fiveHourTotal < 150)
       ? {
           active: true,

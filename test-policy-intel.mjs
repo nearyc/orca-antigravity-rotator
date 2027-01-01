@@ -3204,7 +3204,7 @@ test('R8 P1-1 + P2-3 + P2-4: fail-closed O(N) KV redactor (Cookie, unquoted base
       assert.equal(sends.length, 1, 'q1_blocked must be skipped when q1 recovered to ok during alert #1');
     } else if (mode === 'q1_update_5h') {
       assert.equal(sends.length, 2);
-      assert.match(sends[1].subject, /公司 q1 已移出号池 · Codex 5h 12%/);
+      assert.match(sends[1].subject, /公司 q1 降智已移出号池 · Codex 5h 12%/);
       assert.equal(sends[1].subject.includes('5%'), false);
     }
   }
@@ -3913,7 +3913,7 @@ test('q1-health-matrix: 4-cell truth table for Codex pool vs q1 fallback and ind
   });
   assert.equal(cNormalBlocked.health, 'healthy');
   assert.equal(cNormalBlocked.healthLabel, '双池正常');
-  assert.ok(cNormalBlocked.highlights.some((h) => h.includes('公司 q1 已移出号池')));
+  assert.ok(cNormalBlocked.highlights.some((h) => h.includes('公司 q1 降智已移出号池')));
 
   // ② Pool normal + q1 near_miss -> healthy (retains highlight warning)
   const cNormalNear = evaluatePoolMonitor({
@@ -4228,7 +4228,7 @@ test('unified-aux-funnel: aux receives L2/L3/local_jump/low-pool with 0 direct m
     codex5hRef.val = 15;
     await h.mon.evaluate({ allowDispatch: true });
     assert.equal(h.mainSends.length, 1);
-    assert.match(h.mainSends[0].subject, /公司 q1 已移出号池/);
+    assert.match(h.mainSends[0].subject, /公司 q1 降智已移出号池/);
 
     // Targeted rule L3 -> pushes directly when aux disabled
     clk.now += 2 * MINUTE;
@@ -5040,7 +5040,7 @@ test('cold-start guard: unloaded/empty/stale pools never report exhausted or fir
       assert.equal(auxSends.length, 0);
       assert.equal(mainSends.length, 2);
       assert.ok(mainSends.some((s) => /均余降至 0（无可用号）/.test(s)));
-      assert.ok(mainSends.some((s) => /q1 已移出号池/.test(s)));
+      assert.ok(mainSends.some((s) => /q1 降智已移出号池/.test(s)));
     }
     mon.dispose();
   }

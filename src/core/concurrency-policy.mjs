@@ -476,9 +476,8 @@ function summarizeQ1(state) {
     status = 'blocked';
     if (pendingPoolAction === 'add' && inPool === false) summary = '已恢复但移回失败（重试中）';
     else if (inPool === false) summary = '降智已移出号池';
-    else if (pendingPoolAction === 'remove' && inPool === true) summary = '降智但移出失败（仍在池中，重试中）';
-    else if (inPool === true) summary = '降智（仍在池中，待移出）';
-    else summary = '降智（号池状态未知）';
+    else if (inPool === true) summary = '降智但移出失败（仍在池中，重试中）';
+    else summary = '降智已触发移出（号池状态待核实）';
   } else if (inPool === false) {
     status = 'unknown';
     summary = '已移出号池';
@@ -716,14 +715,16 @@ function buildHighlights(codex, agy) {
     lines.push('AGY 当前无可用账号');
   }
 
-  if (codex.q1?.pendingPoolAction === 'remove' && codex.q1?.inPool !== false) {
-    lines.push('公司 q1 降智但移出号池失败（仍在池中，重试中）');
-  } else if (codex.q1?.pendingPoolAction === 'add' && codex.q1?.inPool === false) {
+  if (codex.q1?.pendingPoolAction === 'add' && codex.q1?.inPool === false) {
     lines.push('公司 q1 已恢复但移回号池失败（重试中）');
+  } else if (codex.q1?.status === 'blocked') {
+    if (codex.q1.inPool === false) lines.push('公司 q1 降智已移出号池');
+    else if (codex.q1.inPool === true) lines.push('公司 q1 降智但移出失败（仍在池中，重试中）');
+    else lines.push('公司 q1 降智已触发移出（号池状态待核实）');
   } else if (codex.q1?.inPool === true && codex.q1?.poolPaused === true) {
     lines.push('公司 q1 已在号池中暂停，当前不可保底');
-  } else if (codex.q1?.gptBlocked) {
-    lines.push(codex.q1?.inPool === false ? '公司 q1 已移出号池' : '公司 q1 降智（号池状态待核实）');
+  } else if (codex.q1?.inPool === false) {
+    lines.push('公司 q1 已移出号池');
   } else if (codex.q1?.legacyProxyUrlDetected) {
     lines.push('公司 q1 仍指向本地旧代理地址，请改回真实上游');
   } else if (codex.q1?.status === 'near_miss') {
@@ -1007,11 +1008,15 @@ function resolveLiveAlertForDispatch(alert, liveView, prevObserved, delivered, {
         headline: buildPoolHeadline('AGY', agy, 'recovered', q1Summary),
       };
     case 'q1_blocked': {
-      const label = codex?.q1?.inPool === false
-        ? '公司 q1 已移出号池'
+      const label = codex?.q1?.status === 'blocked'
+        ? (codex.q1.inPool === false
+            ? '公司 q1 降智已移出号池'
+            : (codex.q1.inPool === true
+                ? '公司 q1 降智但移出失败（仍在池中，重试中）'
+                : '公司 q1 降智已触发移出（号池状态待核实）'))
         : (codex?.q1?.inPool === true && codex?.q1?.poolPaused === true
             ? '公司 q1 已暂停不可保底'
-            : '公司 q1 降智但移出失败（仍在池中）');
+            : (codex?.q1?.inPool === false ? '公司 q1 已移出号池' : '公司 q1 号池状态待核实'));
       return { valid: !d.q1Blocked && q1Blocked && codexLow, headline: `${label} · Codex 5h ${codex?.avgFiveHour ?? '—'}%` };
     }
     case 'q1_recovered':
@@ -1072,11 +1077,15 @@ function buildPendingAlerts(observed, delivered, evalResult, { auxGateEnabled = 
   }
 
   if (observed.q1Blocked && !delivered.q1Blocked && codexLow) {
-    const q1Label = codex.q1?.inPool === false
-      ? '公司 q1 已移出号池'
+    const q1Label = codex.q1?.status === 'blocked'
+      ? (codex.q1.inPool === false
+          ? '公司 q1 降智已移出号池'
+          : (codex.q1.inPool === true
+              ? '公司 q1 降智但移出失败（仍在池中，重试中）'
+              : '公司 q1 降智已触发移出（号池状态待核实）'))
       : (codex.q1?.inPool === true && codex.q1?.poolPaused === true
           ? '公司 q1 已暂停不可保底'
-          : '公司 q1 降智但移出失败（仍在池中）');
+          : (codex.q1?.inPool === false ? '公司 q1 已移出号池' : '公司 q1 号池状态待核实'));
     alerts.push({
       eventKey: 'q1_blocked',
       severity: 'critical',

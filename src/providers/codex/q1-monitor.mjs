@@ -187,9 +187,8 @@ function buildSummaryText({ status, inPool, poolPaused, pendingPoolAction, legac
   if (status === 'blocked') {
     if (pendingPoolAction === 'add' && inPool === false) return '已恢复但移回失败（重试中）';
     if (inPool === false) return '降智已移出号池';
-    if (pendingPoolAction === 'remove' && inPool === true) return '降智但移出失败（仍在池中，重试中）';
-    if (inPool === true) return '降智（仍在池中，待移出）';
-    return '降智（号池状态未知）';
+    if (inPool === true) return '降智但移出失败（仍在池中，重试中）';
+    return '降智已触发移出（号池状态待核实）';
   }
   if (inPool === false) return '已移出号池';
   if (inPool === true && poolPaused === true) return '已在池但已暂停';
@@ -627,6 +626,7 @@ function normalizePendingPoolAction(value) {
 
 function sanitizeHistoryEntry(entry) {
   if (!entry || typeof entry !== 'object') return null;
+  const rawMsg = typeof entry.message === 'string' ? entry.message.replace(/[\r\n]+/g, ' ').trim() : '';
   return {
     at: Number.isFinite(entry.at) ? entry.at : null,
     kind: typeof entry.kind === 'string' ? entry.kind : 'info',
@@ -637,7 +637,7 @@ function sanitizeHistoryEntry(entry) {
     totalPass: Number.isFinite(entry.totalPass) ? entry.totalPass : null,
     totalValid: Number.isFinite(entry.totalValid) ? entry.totalValid : null,
     totalDegraded: Number.isFinite(entry.totalDegraded) ? entry.totalDegraded : null,
-    message: typeof entry.message === 'string' ? scrubError(entry.message, null, 'Q1_EVENT').slice(0, 240) : '',
+    message: rawMsg.slice(0, 240),
   };
 }
 
@@ -672,11 +672,14 @@ export function createQ1Monitor({
   errorRetryMaxMinutes = 15,
 } = {}) {
   let config = { ...DEFAULT_Q1_CONFIG };
+  let upstreamSource = 'auto'; // 'manual' | 'auto'
   let status = 'unknown'; // 'ok' | 'near_miss' | 'blocked' | 'unknown'
   let boundAccountId = null;
   let hasPersistedBoundAccount = false;
+  let listAccountsFailed = false;
   let pendingPoolAction = null; // 'remove' | 'add' | null
   let pendingActionNextRetryAt = null;
+  let pendingActionFingerprint = null;
   let inPool = null; // true | false | null
   let poolPaused = null; // true | false | null
   let lastPoolRefreshedAt = 0;
@@ -724,7 +727,9 @@ export function createQ1Monitor({
     const envKey = (typeof env?.ANTHROPIC_API_KEY === 'string' && env.ANTHROPIC_API_KEY.trim())
       || (typeof env?.Q1_API_KEY === 'string' && env.Q1_API_KEY.trim())
       || null;
-    const manualRaw = typeof config.upstreamBaseUrl === 'string' ? config.upstreamBaseUrl.trim() : '';
+    const manualRaw = upstreamSource === 'manual' && typeof config.upstreamBaseUrl === 'string'
+      ? config.upstreamBaseUrl.trim()
+      : '';
 
     if (manualRaw) {
       const checked = validateUpstreamBaseUrl(manualRaw);
@@ -739,9 +744,28 @@ export function createQ1Monitor({
           fingerprint: `manual:invalid:${checked.code}`,
         };
       }
-      const apiKey = typeof resolveApiKey === 'function'
-        ? resolveApiKey()
-        : (envKey || readQ1ProviderSnapshot(resolvedProvidersPath()).apiKey);
+      const injectedKey = typeof resolveApiKey === 'function' ? resolveApiKey() : null;
+      let apiKey = injectedKey || envKey || null;
+      if (!apiKey) {
+        const snap = readQ1ProviderSnapshot(resolvedProvidersPath());
+        // Fail-Closed: refuse sending a Cockpit-sourced key to a manual override with a different origin.
+        if (snap.found && snap.baseUrlValidation.ok && snap.baseUrl) {
+          let cockpitOrigin = null;
+          try { cockpitOrigin = new URL(snap.baseUrl).origin; } catch { cockpitOrigin = null; }
+          if (cockpitOrigin && cockpitOrigin !== checked.origin) {
+            return {
+              ok: false,
+              upstreamMode: 'manual',
+              code: 'upstream_key_origin_mismatch',
+              reason: '手填上游地址与 Cockpit q1 供应商 origin 不一致，已拒绝发送密钥；请清空手填覆盖或同步 Cockpit',
+              endpoint: null,
+              apiKey: null,
+              fingerprint: 'manual:origin_mismatch',
+            };
+          }
+        }
+        apiKey = snap.apiKey;
+      }
       return {
         ok: true,
         upstreamMode: 'manual',
@@ -805,10 +829,12 @@ export function createQ1Monitor({
     try {
       await storage.set(STORAGE_KEY, {
         config,
+        upstreamSource,
         boundAccountId,
         status,
         pendingPoolAction,
         pendingActionNextRetryAt,
+        pendingActionFingerprint,
         blockedAt,
         nextCheckAt,
         lastCheckedAt,
@@ -827,7 +853,7 @@ export function createQ1Monitor({
   }
 
   function emitLog(kind, message, meta = {}) {
-    const safeMsg = scrubError(message, null, 'Q1_LOG');
+    const safeMsg = String(message ?? '').replace(/[\r\n]+/g, ' ').trim();
     onLog({
       source: 'q1',
       kind,
@@ -884,6 +910,7 @@ export function createQ1Monitor({
     status = 'unknown';
     pendingPoolAction = null;
     pendingActionNextRetryAt = null;
+    pendingActionFingerprint = null;
     blockedAt = null;
     nextCheckAt = null;
     lastCheckedAt = null;
@@ -936,6 +963,15 @@ export function createQ1Monitor({
     if (typeof mutateFn !== 'function' || typeof listFn !== 'function') {
       lastPoolActionError = 'CLI_UNAVAILABLE: Cockpit CLI 缺少号池成员管理接口';
       return { ok: false, error: lastPoolActionError, inPool, poolPaused };
+    }
+
+    if (listAccountsFailed) {
+      lastPoolActionError = 'CLI_LIST_ERROR: 账号列表读取失败，已暂停号池写入直至恢复确认';
+      inPool = null;
+      poolPaused = null;
+      emitLog('warn', `q1 ${action === 'add' ? '移回' : '移出'}号池已暂停：${lastPoolActionError}`);
+      onChanged();
+      return { ok: false, error: lastPoolActionError, inPool: null, poolPaused: null };
     }
 
     const capturedId = typeof targetAccountId === 'string' ? targetAccountId.trim() : '';
@@ -1009,6 +1045,7 @@ export function createQ1Monitor({
     if (action === 'remove' && inPool === false) {
       pendingPoolAction = null;
       pendingActionNextRetryAt = null;
+      pendingActionFingerprint = null;
       if (lastPoolActionError) lastPoolActionError = null;
       await persist();
       return;
@@ -1018,9 +1055,21 @@ export function createQ1Monitor({
       blockedAt = null;
       pendingPoolAction = null;
       pendingActionNextRetryAt = null;
+      pendingActionFingerprint = null;
       if (lastPoolActionError) lastPoolActionError = null;
       await persist();
       return;
+    }
+    if (action === 'add' && pendingActionFingerprint) {
+      const liveFp = resolveUpstreamAndKeyAtomic();
+      if (!liveFp.ok || liveFp.fingerprint !== pendingActionFingerprint) {
+        pendingPoolAction = null;
+        pendingActionNextRetryAt = null;
+        pendingActionFingerprint = null;
+        emitLog('info', 'q1 待办移回号池动作已因上游配置或密钥变更作废');
+        await persist();
+        return;
+      }
     }
 
     const at = now();
@@ -1031,6 +1080,7 @@ export function createQ1Monitor({
     if (res.ok) {
       pendingPoolAction = null;
       pendingActionNextRetryAt = null;
+      pendingActionFingerprint = null;
       if (action === 'add') {
         status = 'ok';
         blockedAt = null;
@@ -1048,7 +1098,9 @@ export function createQ1Monitor({
     } else {
       pendingActionNextRetryAt = now() + PENDING_ACTION_RETRY_MS;
       const msg = action === 'remove'
-        ? `q1 降智但移出号池失败（仍在池中，2m 后重试）：${res.error}`
+        ? (inPool === true
+            ? `q1 降智但移出失败（仍在池中，重试中）：${res.error}`
+            : `q1 降智已触发移出（号池状态待核实）：${res.error}`)
         : `q1 已恢复但移回号池失败（2m 后重试补回）：${res.error}`;
       appendHistory({ kind: 'warn', status, outcome: `pending_${action}_failed`, inPool, message: msg });
     }
@@ -1063,15 +1115,42 @@ export function createQ1Monitor({
       applyAccountDiscovery(knownCodexAccounts, null);
       return { ok: false, inPool: null, poolPaused: null, accountId, reason: 'unavailable' };
     }
+    let listOk = true;
     if (typeof cockpitCli.listAccounts === 'function') {
       try {
         const listed = await cockpitCli.listAccounts('codex');
-        if (Array.isArray(listed)) knownCodexAccounts = listed;
-      } catch (err) {
-        if (!accountId && !config.accountId) {
-          accountError = `读取 Cockpit Codex 账号列表失败：${scrubError(err, null, 'CLI_LIST_ERROR')}`;
+        if (Array.isArray(listed)) {
+          knownCodexAccounts = listed;
+          listAccountsFailed = false;
+        } else {
+          listOk = false;
+          listAccountsFailed = true;
         }
+      } catch (err) {
+        listOk = false;
+        listAccountsFailed = true;
+        const safeErr = scrubError(err, null, 'CLI_LIST_ERROR');
+        lastPoolActionError = `读取账号列表失败：${safeErr}`;
+        if (!boundAccountId && !config.accountId) accountError = lastPoolActionError;
       }
+    }
+    if (!listOk) {
+      // Preserve boundAccountId / status / pendingPoolAction; set inPool=null and pause all pool writes.
+      lastPoolRefreshedAt = now();
+      inPool = null;
+      poolPaused = null;
+      if (!disposed) onChanged();
+      return {
+        ok: false,
+        inPool: null,
+        poolPaused: null,
+        poolRoutable: false,
+        listAccountsFailed: true,
+        accountId: boundAccountId,
+        accountShortId: formatShortQ1AccountId(boundAccountId),
+        poolActionError: lastPoolActionError,
+        availableApiKeyAccounts: [...availableApiKeyAccounts],
+      };
     }
     const membersRes = await queryMembersSafe();
     lastPoolRefreshedAt = now();
@@ -1092,7 +1171,7 @@ export function createQ1Monitor({
 
     applyMembersToBoundAccount(boundAccountId, membersRes);
     if (membersRes.ok) {
-      if (lastPoolActionError && lastPoolActionError.startsWith('读取号池成员失败：')) {
+      if (lastPoolActionError && (lastPoolActionError.startsWith('读取号池成员失败：') || lastPoolActionError.startsWith('读取账号列表失败：'))) {
         lastPoolActionError = null;
       }
     } else {
@@ -1111,6 +1190,7 @@ export function createQ1Monitor({
       inPool,
       poolPaused,
       poolRoutable: Boolean(inPool === true && poolPaused === false),
+      listAccountsFailed: false,
       accountId: boundAccountId,
       accountShortId: formatShortQ1AccountId(boundAccountId),
       poolActionError: lastPoolActionError,
@@ -1143,20 +1223,33 @@ export function createQ1Monitor({
         if (saved.config && (Object.hasOwn(saved.config, 'proxyPort') || Object.hasOwn(saved.config, 'blockedModelPatterns'))) {
           migrated = true;
         }
-        // Entry 1 (boot migration): strictly validate any persisted upstreamBaseUrl and scrub unsafe/loopback values.
+        // Entry 1 (boot migration): strictly require explicit upstreamSource === 'manual' AND valid URL.
         const rawSavedUrl = saved.config?.upstreamBaseUrl;
+        const explicitManual = saved.upstreamSource === 'manual' || saved.config?.upstreamSource === 'manual';
         let sanitizedSavedConfig = saved.config;
         let migrationErr = null;
         if (typeof rawSavedUrl === 'string' && rawSavedUrl.trim() !== '') {
-          const v = validateUpstreamBaseUrl(rawSavedUrl);
-          if (!v.ok) {
+          if (!explicitManual) {
             sanitizedSavedConfig = { ...saved.config, upstreamBaseUrl: '' };
-            migrationErr = `${v.code}: 已清洗不安全的旧上游地址（${v.reason}）`;
+            upstreamSource = 'auto';
             migrated = true;
-          } else if (v.normalizedUrl !== rawSavedUrl) {
-            sanitizedSavedConfig = { ...saved.config, upstreamBaseUrl: v.normalizedUrl };
-            migrated = true;
+          } else {
+            const v = validateUpstreamBaseUrl(rawSavedUrl);
+            if (!v.ok) {
+              sanitizedSavedConfig = { ...saved.config, upstreamBaseUrl: '' };
+              upstreamSource = 'auto';
+              migrationErr = `${v.code}: 已清洗不安全的旧上游地址（${v.reason}）`;
+              migrated = true;
+            } else {
+              upstreamSource = 'manual';
+              if (v.normalizedUrl !== rawSavedUrl) {
+                sanitizedSavedConfig = { ...saved.config, upstreamBaseUrl: v.normalizedUrl };
+                migrated = true;
+              }
+            }
           }
+        } else {
+          upstreamSource = 'auto';
         }
         config = sanitizeQ1Config(sanitizedSavedConfig, DEFAULT_Q1_CONFIG);
         if (Object.hasOwn(saved, 'boundAccountId')) {
@@ -1169,6 +1262,9 @@ export function createQ1Monitor({
         pendingPoolAction = normalizePendingPoolAction(saved.pendingPoolAction);
         pendingActionNextRetryAt = Number.isFinite(saved.pendingActionNextRetryAt) && saved.pendingActionNextRetryAt > 0
           ? saved.pendingActionNextRetryAt
+          : null;
+        pendingActionFingerprint = typeof saved.pendingActionFingerprint === 'string' && saved.pendingActionFingerprint
+          ? saved.pendingActionFingerprint
           : null;
         blockedAt = Number.isFinite(saved.blockedAt) && saved.blockedAt > 0 ? saved.blockedAt : null;
         nextCheckAt = Number.isFinite(saved.nextCheckAt) && saved.nextCheckAt > 0 ? saved.nextCheckAt : null;
@@ -1212,16 +1308,19 @@ export function createQ1Monitor({
     return true;
   }
 
-  async function executeCheck({ manual = false } = {}) {
+  async function executeCheck({ manual = false, trigger = manual ? 'manual' : 'scheduled' } = {}) {
     await ready;
 
-    // Phase 1: briefly hold lock to validate inputs, check busy, and snapshot epoch/target/provider atomically.
+    // Phase 1: briefly hold lock to validate inputs, check busy & schedule due, and snapshot epoch/target/provider atomically.
     const startSnap = await withMutationLock(async () => {
       if (disposed || inFlight) return { ok: false, ran: false, reason: inFlight ? 'busy' : 'disposed' };
+      if (trigger === 'scheduled' && nextCheckAt !== null && now() < nextCheckAt) {
+        return { ok: true, ran: false, skipped: 'not_due', reason: 'not_due' };
+      }
       // Entry 3 (executeCheck): validate upstream URL and atomically pair (baseUrl, apiKey, fingerprint).
       const resolved = resolveUpstreamAndKeyAtomic();
       if (!resolved.ok) {
-        lastError = scrubError(resolved.reason, null, resolved.code || 'Q1_UPSTREAM_INVALID');
+        lastError = `${resolved.code}: ${resolved.reason}`;
         onChanged();
         return { ok: false, ran: false, skipped: resolved.code, reason: resolved.code, error: lastError };
       }
@@ -1253,7 +1352,7 @@ export function createQ1Monitor({
       };
     });
 
-    if (!startSnap.ok) return startSnap;
+    if (!startSnap.ok || !startSnap.captured) return startSnap;
     const { captured } = startSnap;
 
     try {
@@ -1307,6 +1406,7 @@ export function createQ1Monitor({
               blockedAt = null;
               pendingPoolAction = null;
               pendingActionNextRetryAt = null;
+              pendingActionFingerprint = null;
               nextCheckAt = endAt + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
               const msg = `q1 恢复复测连续 ${rounds.length} 轮满样全真（${totalPass}/${totalValid}），自动移入移出已关闭`;
               emitLog('pass', msg);
@@ -1316,12 +1416,14 @@ export function createQ1Monitor({
             }
 
             pendingPoolAction = 'add';
+            pendingActionFingerprint = captured.providerFingerprint;
             const poolRes = await performPoolMutationLocked('add', captured.targetAccountId, '复测连续全真自动移回号池');
             if (poolRes.ok) {
               status = 'ok';
               blockedAt = null;
               pendingPoolAction = null;
               pendingActionNextRetryAt = null;
+              pendingActionFingerprint = null;
               nextCheckAt = endAt + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
               const msg = `q1 复测连续 ${rounds.length} 轮满样全真（${totalPass}/${totalValid}），已移回 Cockpit 号池`;
               emitLog('recover', msg);
@@ -1342,6 +1444,12 @@ export function createQ1Monitor({
 
           // Strict recovery NOT passed (degraded, error, timeout, or insufficient samples).
           const outcome = sawDegraded ? 'still_blocked' : 'blocked_inconclusive';
+          if (sawDegraded && pendingPoolAction === 'add') {
+            // Immediately revoke stale pending 'add' upon fresh degradation verdict.
+            pendingPoolAction = (config.enabled !== false && inPool === true) ? 'remove' : null;
+            pendingActionNextRetryAt = null;
+            pendingActionFingerprint = null;
+          }
           nextCheckAt = endAt + randomRangeMs(config.blockedRetryMinMinutes, config.blockedRetryMaxMinutes);
           lastSummary = {
             outcome,
@@ -1464,6 +1572,7 @@ export function createQ1Monitor({
         if (confirmRound.degradedCount >= 1) {
           status = 'blocked';
           blockedAt = endAt;
+          pendingActionFingerprint = null;
           let poolRes = { ok: true, error: null, inPool, poolPaused };
           if (config.enabled !== false) {
             pendingPoolAction = 'remove';
@@ -1495,11 +1604,13 @@ export function createQ1Monitor({
             msg = `q1 补测第 3 轮仍检出降智（${confirmRound.degradedCount}/${confirmRound.validCount}），自动移入移出已关闭，未改动号池`;
             emitLog('degraded', msg);
           } else if (poolRes.ok) {
-            msg = `q1 补测第 3 轮仍检出降智（${confirmRound.degradedCount}/${confirmRound.validCount}），已移出 Cockpit 号池（2~3h 后复测）`;
+            msg = `q1 降智已移出号池（补测 ${confirmRound.degradedCount}/${confirmRound.validCount}，2~3h 后复测）`;
             emitLog('block', msg);
             notify('q1 已移出 Cockpit 号池', `检测到持续降智（${allDegModels.join(' / ') || '异常'}），已将 q1 移出 Codex 号池。`);
           } else {
-            msg = `q1 降智但移出号池失败（仍在池中，2m 后重试）：${poolRes.error}`;
+            msg = inPool === true
+              ? `q1 降智但移出失败（仍在池中，重试中）：${poolRes.error}`
+              : `q1 降智已触发移出（号池状态待核实）：${poolRes.error}`;
             emitLog('warn', msg);
             notify('q1 降智但移出号池失败', msg);
           }
@@ -1556,7 +1667,7 @@ export function createQ1Monitor({
     if (disposed || !config.enabled) return { ran: false, reason: 'idle' };
     const upstreamCheck = resolveUpstreamAndKeyAtomic();
     if (!upstreamCheck.ok) {
-      lastError = scrubError(upstreamCheck.reason, null, upstreamCheck.code || 'Q1_UPSTREAM_INVALID');
+      lastError = `${upstreamCheck.code}: ${upstreamCheck.reason}`;
       return { ran: false, skipped: upstreamCheck.code, reason: upstreamCheck.code };
     }
     const at = now();
@@ -1566,7 +1677,7 @@ export function createQ1Monitor({
       return { ran: false, reason: 'scheduled_initial' };
     }
     if (at < nextCheckAt) return { ran: false, reason: 'not_due' };
-    return executeCheck({ manual: false });
+    return executeCheck({ manual: false, trigger: 'scheduled' });
   }
 
   function scheduleLoop() {
@@ -1626,6 +1737,7 @@ export function createQ1Monitor({
       blockedAt = at;
       pendingPoolAction = null;
       pendingActionNextRetryAt = null;
+      pendingActionFingerprint = null;
       nextCheckAt = at + randomRangeMs(config.blockedRetryMinMinutes, config.blockedRetryMaxMinutes);
       const msg = reason || `手动将 q1（${formatShortQ1AccountId(targetId) || 'q1'}）移出 Cockpit 号池`;
       emitLog('block', msg);
@@ -1664,6 +1776,7 @@ export function createQ1Monitor({
       blockedAt = null;
       pendingPoolAction = null;
       pendingActionNextRetryAt = null;
+      pendingActionFingerprint = null;
       nextCheckAt = at + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
       const msg = reason || `手动将 q1（${formatShortQ1AccountId(targetId) || 'q1'}）移回 Cockpit 号池`;
       emitLog('recover', msg);
@@ -1706,11 +1819,16 @@ export function createQ1Monitor({
       }
 
       const prevConfig = config;
+      const prevSource = upstreamSource;
       config = sanitizeQ1Config(patch, config);
+      if (patch && typeof patch === 'object' && typeof patch.upstreamBaseUrl === 'string') {
+        upstreamSource = config.upstreamBaseUrl ? 'manual' : 'auto';
+      }
       const accountChanged = config.accountId !== prevConfig.accountId;
-      const upstreamChanged = config.upstreamBaseUrl !== prevConfig.upstreamBaseUrl;
+      const upstreamChanged = config.upstreamBaseUrl !== prevConfig.upstreamBaseUrl || upstreamSource !== prevSource;
       const enabledChanged = config.enabled !== prevConfig.enabled;
-      if (accountChanged || upstreamChanged || enabledChanged) {
+      const anyConfigChanged = upstreamChanged || JSON.stringify(config) !== JSON.stringify(prevConfig);
+      if (anyConfigChanged) {
         stateEpoch += 1;
       }
       if (upstreamChanged && config.upstreamBaseUrl === '') {
@@ -1756,7 +1874,7 @@ export function createQ1Monitor({
     const legacyProxyUrlDetected = Boolean(providerInfo.legacyProxyUrlDetected);
     const activeId = boundAccountId || accountId;
     const accountShortId = formatShortQ1AccountId(activeId);
-    const upstreamMode = config.upstreamBaseUrl ? 'manual' : 'auto';
+    const upstreamMode = upstreamSource === 'manual' && config.upstreamBaseUrl ? 'manual' : 'auto';
     const poolRoutable = Boolean(inPool === true && poolPaused === false);
     return {
       loaded,
@@ -1776,6 +1894,7 @@ export function createQ1Monitor({
       poolActionError: lastPoolActionError,
       lastPoolActionError,
       upstreamMode,
+      upstreamSource,
       legacyProxyUrlDetected,
       cockpitBaseUrl: providerInfo.cockpitBaseUrl,
       cockpitProviderFound: Boolean(providerInfo.found),
