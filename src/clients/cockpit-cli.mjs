@@ -7,6 +7,7 @@ const DISCOVERY_TIMEOUT_MS = 4_000;
 const NEGATIVE_CACHE_MS = 5 * 60_000;
 const MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 const SAFE_ID_RE = /^[\w.-]{1,160}$/;
+const SAFE_PLATFORM_RE = /^[a-z][a-z0-9_-]{0,39}$/i;
 const CLI_NAMES_WIN = ['cockpit-cli-bundled.exe', 'cockpit-cli.exe'];
 const CLI_NAMES_POSIX = ['cockpit-cli-bundled', 'cockpit-cli'];
 const CLI_NOT_FOUND_MESSAGE = '未找到 Cockpit CLI（cockpit-cli-bundled.exe）：请将 Cockpit Tools 升级至最新版（≥1.7），或在环境变量 COCKPIT_CLI_PATH 中指定自定义安装路径。';
@@ -187,6 +188,40 @@ function parseJsonOutput(raw, { allowNull = false } = {}) {
   }
 }
 
+function normalizeApiServiceMember(raw) {
+  if (typeof raw === 'string') {
+    const accountId = raw.trim();
+    return accountId ? { accountId, mode: 'codex', paused: false, sourceAccountId: null } : null;
+  }
+  if (!raw || typeof raw !== 'object') return null;
+  const accountId = typeof raw.accountId === 'string'
+    ? raw.accountId.trim()
+    : (typeof raw.id === 'string' ? raw.id.trim() : '');
+  if (!accountId) return null;
+  return {
+    accountId,
+    mode: typeof raw.mode === 'string' && raw.mode.trim() ? raw.mode.trim() : 'codex',
+    paused: Boolean(raw.paused),
+    sourceAccountId: typeof raw.sourceAccountId === 'string' && raw.sourceAccountId.trim()
+      ? raw.sourceAccountId.trim()
+      : null,
+  };
+}
+
+function normalizeListedAccount(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  if (!id || id === '.' || id === '..' || id.startsWith('-') || !SAFE_ID_RE.test(id)) return null;
+  const email = typeof raw.email === 'string' ? raw.email.trim() : '';
+  const plan = typeof raw.plan === 'string'
+    ? raw.plan.trim()
+    : (typeof raw.planType === 'string' ? raw.planType.trim() : '');
+  const tags = Array.isArray(raw.tags)
+    ? raw.tags.map((t) => (typeof t === 'string' ? t.trim() : '')).filter(Boolean).join(',')
+    : (typeof raw.tags === 'string' ? raw.tags.trim() : '');
+  return { id, email, plan, tags };
+}
+
 export function createCockpitCli({
   cliPath = null,
   env = process.env,
@@ -267,8 +302,45 @@ export function createCockpitCli({
     return parseJsonOutput(stdout, { allowNull });
   }
 
+  async function listAccounts(platform = 'codex') {
+    const safePlatform = cleanArg(platform, 'platform').toLowerCase();
+    if (!SAFE_PLATFORM_RE.test(safePlatform)) {
+      throw new Error(`无效的 platform 参数：${safePlatform.slice(0, 40)}`);
+    }
+    const data = await invoke(['list', safePlatform, '--json'], { allowNull: true });
+    const rows = Array.isArray(data)
+      ? data
+      : (Array.isArray(data?.accounts) ? data.accounts : (Array.isArray(data?.items) ? data.items : []));
+    return rows.map(normalizeListedAccount).filter(Boolean);
+  }
+
+  async function listApiServiceMembers() {
+    const data = await invoke(['api-service', 'members', '--json'], { allowNull: true });
+    const rows = Array.isArray(data)
+      ? data
+      : (Array.isArray(data?.members)
+          ? data.members
+          : (Array.isArray(data?.accountIds) ? data.accountIds : []));
+    return rows.map(normalizeApiServiceMember).filter(Boolean);
+  }
+
+  async function addApiServiceMembers(accountIds) {
+    const safeIds = assertSafeIds(accountIds);
+    return invoke(['api-service', 'add', ...safeIds, '--json']);
+  }
+
+  async function removeApiServiceMembers(accountIds) {
+    const safeIds = assertSafeIds(accountIds);
+    return invoke(['api-service', 'remove', ...safeIds, '--json']);
+  }
+
   return {
     isAvailable: () => Boolean((execCli && !discoverInstallDirs) || resolveSyncBinary()),
+
+    listAccounts,
+    listApiServiceMembers,
+    addApiServiceMembers,
+    removeApiServiceMembers,
 
     async pelicanStartFingerprint(accountId, { model = 'gpt-6.3-astra', concurrency = 1 } = {}) {
       const [id] = assertSafeIds([accountId]);
@@ -292,25 +364,9 @@ export function createCockpitCli({
       return invoke(['pelican', 'active', '--json'], { allowNull: true });
     },
 
-    async apiServiceMembers() {
-      const data = await invoke(['api-service', 'members', '--json'], { allowNull: true });
-      if (Array.isArray(data)) return data;
-      if (Array.isArray(data?.members)) return data.members;
-      if (Array.isArray(data?.accountIds)) {
-        return data.accountIds.map((accountId) => ({ accountId, mode: 'codex', paused: false }));
-      }
-      return [];
-    },
-
-    async apiServiceAdd(ids) {
-      const safeIds = assertSafeIds(ids);
-      return invoke(['api-service', 'add', '--json', ...safeIds]);
-    },
-
-    async apiServiceRemove(ids) {
-      const safeIds = assertSafeIds(ids);
-      return invoke(['api-service', 'remove', '--json', ...safeIds]);
-    },
+    apiServiceMembers: listApiServiceMembers,
+    apiServiceAdd: addApiServiceMembers,
+    apiServiceRemove: removeApiServiceMembers,
 
     async accountTagsUpdate(ids, { add = [], remove = [] } = {}) {
       const safeIds = assertSafeIds(ids);

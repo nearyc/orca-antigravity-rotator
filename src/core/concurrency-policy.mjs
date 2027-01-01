@@ -71,8 +71,9 @@ export const HEALTH_LABELS = Object.freeze({
 
 export function hasHealthyQ1Fallback(q1) {
   if (!q1 || typeof q1 !== 'object') return false;
-  if (q1.gptBlocked === true) return false;
-  if (q1.linked !== true) return false;
+  if (q1.inPool !== true) return false;
+  if (q1.status === 'blocked' || q1.gptBlocked === true) return false;
+  if (q1.legacyProxyUrlDetected === true) return false;
   return q1.status === 'ok' || q1.status === 'near_miss';
 }
 
@@ -395,21 +396,48 @@ function resolveSnapshotAt(state) {
   return null;
 }
 
+function maskQ1AccountIdForSummary(rawId) {
+  const id = typeof rawId === 'string' ? rawId.trim() : '';
+  if (!id) return null;
+  const match = id.match(/^codex_apikey_(.+)$/);
+  if (match) {
+    const tail = match[1];
+    return tail.length > 8 ? `apikey_…${tail.slice(-6)}` : `apikey_${tail}`;
+  }
+  if (id.length <= 18) return id;
+  return `${id.slice(0, 6)}…${id.slice(-6)}`;
+}
+
 function summarizeQ1(state) {
   const q1Snap = state?.q1;
   if (!q1Snap || typeof q1Snap !== 'object') {
     const fallbackBlocked = Boolean(state?.q1Blocked);
     return {
       status: fallbackBlocked ? 'blocked' : 'unknown',
-      gptBlocked: fallbackBlocked,
-      linked: false,
+      inPool: fallbackBlocked ? false : null,
+      accountId: null,
+      legacyProxyUrlDetected: false,
       lastCheckedAt: null,
       degradedRate: null,
-      summary: fallbackBlocked ? '降智已熔断' : '未检/样本不足',
+      summary: fallbackBlocked ? '降智已移出号池' : '未检/样本不足',
+      poolActionError: null,
+      gptBlocked: fallbackBlocked,
+      linked: false,
     };
   }
-  const gptBlocked = Boolean(q1Snap.gptBlocked || q1Snap.status === 'blocked' || state?.q1Blocked);
-  const linked = Boolean(q1Snap.routingStatus?.linked ?? q1Snap.linked);
+  const inPool = typeof q1Snap.inPool === 'boolean' ? q1Snap.inPool : null;
+  const legacyProxyUrlDetected = Boolean(q1Snap.legacyProxyUrlDetected);
+  const accountId = typeof q1Snap.accountShortId === 'string' && q1Snap.accountShortId.trim()
+    ? q1Snap.accountShortId.trim()
+    : (typeof q1Snap.accountId === 'string' && q1Snap.accountId.trim() ? maskQ1AccountIdForSummary(q1Snap.accountId) : null);
+  const poolActionError = typeof q1Snap.poolActionError === 'string' && q1Snap.poolActionError.trim()
+    ? cleanRedactedText(q1Snap.poolActionError.trim(), 160)
+    : (typeof q1Snap.lastPoolActionError === 'string' && q1Snap.lastPoolActionError.trim()
+        ? cleanRedactedText(q1Snap.lastPoolActionError.trim(), 160)
+        : null);
+  const statusBlocked = Boolean(q1Snap.status === 'blocked' || q1Snap.gptBlocked === true || state?.q1Blocked);
+  const gptBlocked = Boolean(statusBlocked || inPool === false);
+  const linked = Boolean(accountId && inPool === true && !legacyProxyUrlDetected);
   const lastCheckedAt = Number.isFinite(q1Snap.lastCheckedAt) ? q1Snap.lastCheckedAt : null;
   const lastSummary = q1Snap.lastSummary && typeof q1Snap.lastSummary === 'object' ? q1Snap.lastSummary : null;
   const validSamples = lastSummary && Number.isFinite(lastSummary.totalValid)
@@ -427,9 +455,14 @@ function summarizeQ1(state) {
 
   let status = 'unknown';
   let summary = '未检/样本不足';
-  if (gptBlocked) {
+  if (statusBlocked) {
     status = 'blocked';
-    summary = '降智已熔断';
+    if (inPool === false) summary = '降智已移出号池';
+    else if (inPool === true) summary = '降智（待移出号池）';
+    else summary = '降智（号池状态未知）';
+  } else if (inPool === false) {
+    status = 'unknown';
+    summary = '已移出号池';
   } else if (lastSummary?.outcome === 'near_miss' || q1Snap.status === 'near_miss') {
     status = 'near_miss';
     summary = '惊险告警（复测通过）';
@@ -438,12 +471,24 @@ function summarizeQ1(state) {
     summary = '未检/样本不足';
   } else if (
     (validSamples !== null && validSamples > 0) ||
-    (lastSummary && Number.isFinite(lastSummary.hitRate))
+    (lastSummary && Number.isFinite(lastSummary.hitRate)) ||
+    q1Snap.status === 'ok'
   ) {
     status = 'ok';
-    summary = '正常';
+    summary = legacyProxyUrlDetected ? '正常（待改回上游URL）' : '正常';
   }
-  return { status, gptBlocked, linked, lastCheckedAt, degradedRate, summary };
+  return {
+    status,
+    inPool,
+    accountId,
+    legacyProxyUrlDetected,
+    lastCheckedAt,
+    degradedRate,
+    summary,
+    poolActionError,
+    gptBlocked,
+    linked,
+  };
 }
 
 function compactIntelEntry(entry) {
@@ -647,7 +692,9 @@ function buildHighlights(codex, agy) {
   }
 
   if (codex.q1?.gptBlocked) {
-    lines.push('公司 q1 降智已熔断');
+    lines.push('公司 q1 已移出号池');
+  } else if (codex.q1?.legacyProxyUrlDetected) {
+    lines.push('公司 q1 仍指向本地旧代理地址，请改回真实上游');
   } else if (codex.q1?.status === 'near_miss') {
     lines.push('公司 q1 近期触发惊险告警（复测通过）');
   }
@@ -790,7 +837,7 @@ export function evaluatePoolMonitor({
     healthLabel,
     highlights,
     platforms: { codex, antigravity },
-    _q1Status: `${codex.q1?.status ?? ''}:${Boolean(codex.q1?.linked)}:${Boolean(codex.q1?.gptBlocked)}`,
+    _q1Status: `${codex.q1?.status ?? ''}:${String(codex.q1?.inPool ?? '')}:${Boolean(codex.q1?.legacyProxyUrlDetected)}:${Boolean(codex.q1?.gptBlocked)}`,
     _intelEventIds: {
       codex: codexIntelRaw?.eventId ?? null,
       antigravity: agyIntelRaw?.eventId ?? null,
@@ -929,9 +976,9 @@ function resolveLiveAlertForDispatch(alert, liveView, prevObserved, delivered, {
         headline: buildPoolHeadline('AGY', agy, 'recovered', q1Summary),
       };
     case 'q1_blocked':
-      return { valid: !d.q1Blocked && q1Blocked && codexLow, headline: `公司 q1 降智已熔断 · Codex 5h ${codex?.avgFiveHour ?? '—'}%` };
+      return { valid: !d.q1Blocked && q1Blocked && codexLow, headline: `公司 q1 已移出号池 · Codex 5h ${codex?.avgFiveHour ?? '—'}%` };
     case 'q1_recovered':
-      return { valid: Boolean(d.q1Blocked) && !q1Blocked && codex?.q1?.status === 'ok' && codexLow, headline: `公司 q1 恢复正常 · Codex 5h ${codex?.avgFiveHour ?? '—'}%` };
+      return { valid: Boolean(d.q1Blocked) && !q1Blocked && codex?.q1?.status === 'ok' && codexLow, headline: `公司 q1 已移回号池 · Codex 5h ${codex?.avgFiveHour ?? '—'}%` };
     default:
       return { valid: true, headline: alert.headline };
   }
@@ -991,14 +1038,14 @@ function buildPendingAlerts(observed, delivered, evalResult, { auxGateEnabled = 
     alerts.push({
       eventKey: 'q1_blocked',
       severity: 'critical',
-      headline: `公司 q1 降智已熔断 · Codex 5h ${codex.avgFiveHour ?? '—'}%`,
+      headline: `公司 q1 已移出号池 · Codex 5h ${codex.avgFiveHour ?? '—'}%`,
       commitDelivered: (d) => { d.q1Blocked = true; },
     });
   } else if (!observed.q1Blocked && delivered.q1Blocked && codex.q1?.status === 'ok' && codexLow) {
     alerts.push({
       eventKey: 'q1_recovered',
       severity: 'info',
-      headline: `公司 q1 恢复正常 · Codex 5h ${codex.avgFiveHour ?? '—'}%`,
+      headline: `公司 q1 已移回号池 · Codex 5h ${codex.avgFiveHour ?? '—'}%`,
       commitDelivered: (d) => { d.q1Blocked = false; },
     });
   }
@@ -1075,6 +1122,8 @@ function buildDiskFingerprint(result, recommendation, recommendationVersion, rec
     agyUsageWeek: result.platforms.antigravity.usage?.weekTotalTokens,
     agyCacheHit: result.platforms.antigravity.usage?.todayCacheHitRate ?? null,
     q1Status: result.platforms.codex.q1?.status,
+    q1InPool: result.platforms.codex.q1?.inPool ?? null,
+    q1LegacyProxy: Boolean(result.platforms.codex.q1?.legacyProxyUrlDetected),
     codexIntel: result.platforms.codex.resetIntel,
     agyIntel: result.platforms.antigravity.resetIntel,
     mainModel: mainSession?.modelFamily ?? null,
@@ -1169,7 +1218,7 @@ function projectLiveEvalView(result, at = Date.now(), intelSource = null) {
   const nextAgy = { ...scrubbed.platforms.antigravity, resetIntel: liveAgy.compact };
   const health = resolveHealth(nextCodex, nextAgy, at);
   const healthLabel = HEALTH_LABELS[health];
-  const curQ1Status = `${nextCodex.q1?.status ?? ''}:${Boolean(nextCodex.q1?.linked)}:${Boolean(nextCodex.q1?.gptBlocked)}`;
+  const curQ1Status = `${nextCodex.q1?.status ?? ''}:${String(nextCodex.q1?.inPool ?? '')}:${Boolean(nextCodex.q1?.legacyProxyUrlDetected)}:${Boolean(nextCodex.q1?.gptBlocked)}`;
   const changed = JSON.stringify(liveCodex.compact) !== JSON.stringify(prevCodexIntel)
     || JSON.stringify(liveAgy.compact) !== JSON.stringify(prevAgyIntel)
     || curQ1Status !== (scrubbed._q1Status ?? null)

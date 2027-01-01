@@ -34,7 +34,6 @@ import {
 } from './cockpit-local-access.mjs';
 import { createCodexIqMonitor } from './iq-monitor.mjs';
 import { createQ1Monitor } from './q1-monitor.mjs';
-import { createQ1Proxy, DEFAULT_Q1_PROXY_PORT, DEFAULT_Q1_UPSTREAM_URL } from './q1-proxy.mjs';
 import {
   applyCustomProviderFallback,
   applyOpenAiRelayFallback,
@@ -122,7 +121,6 @@ export function createCodexController(orca, {
   cockpitCli = null,
   iqMonitor: injectedIqMonitor = null,
   ensureSilentGroup = undefined,
-  q1Proxy: injectedQ1Proxy = null,
   q1Monitor: injectedQ1Monitor = null,
   q1RunBatch = undefined,
   q1ApiKey = undefined,
@@ -135,15 +133,7 @@ export function createCodexController(orca, {
   const relay = sseRelay ?? createCodexSseRelay({ log: (msg) => orca.log(msg) });
   const resolvedLocalAccessPath = localAccessPath === undefined ? defaultCockpitLocalAccessPath({ env }) : localAccessPath;
   const loadLocalAccess = readLocalAccess ?? (() => readCockpitLocalAccess(resolvedLocalAccessPath));
-  const resolvedCli = cockpitCli ?? (enableIqMonitor ? createCockpitCli({ env }) : null);
-  const ownsQ1Proxy = !injectedQ1Proxy && Boolean(enableQ1Monitor);
-  const q1Proxy = injectedQ1Proxy ?? (enableQ1Monitor
-    ? createQ1Proxy({
-        preferredPort: DEFAULT_Q1_PROXY_PORT,
-        upstreamBaseUrl: DEFAULT_Q1_UPSTREAM_URL,
-        log: (msg) => orca.log(msg),
-      })
-    : null);
+  const resolvedCli = cockpitCli ?? ((enableIqMonitor || enableQ1Monitor) ? createCockpitCli({ env }) : null);
   let prefs = {
     auto: false,
     automationMode: 'plugin',
@@ -254,13 +244,18 @@ export function createCodexController(orca, {
   const q1Monitor = injectedQ1Monitor ?? ((enableQ1Monitor || q1RunBatch || q1ApiKey !== undefined)
     ? createQ1Monitor({
         storage: orca.storage,
-        proxy: q1Proxy,
+        cockpitCli: resolvedCli,
+        loadLocalAccess,
         ...(q1RunBatch ? { runBatch: q1RunBatch } : {}),
         ...(q1ApiKey !== undefined ? { resolveApiKey: () => q1ApiKey } : {}),
         ...(q1ProvidersPath !== undefined ? { providersPath: q1ProvidersPath } : {}),
         env,
         now,
         onChanged: () => { if (!disposed) publish(); },
+        onPoolChanged: () => {
+          localAccessState = loadLocalAccess();
+          if (!disposed) publish();
+        },
         onLog: appendIqLog,
         notify: (title, body) => notify(title, body),
       })
@@ -426,12 +421,6 @@ export function createCodexController(orca, {
       }
     }
 
-    if (!disposed && enableQ1Monitor && ownsQ1Proxy && q1Proxy && q1Monitor) {
-      const q1Cfg = q1Monitor.snapshot()?.config;
-      void q1Proxy.start({ port: q1Cfg?.proxyPort ?? DEFAULT_Q1_PROXY_PORT }).catch((err) => {
-        orca.log(explain(err, '无法启动 q1 本地透明熔断代理。'));
-      });
-    }
     if (!disposed && enableIqMonitor && iqMonitor) iqMonitor.start();
     if (!disposed && enableQ1Monitor && q1Monitor) q1Monitor.start();
   });
@@ -773,13 +762,13 @@ export function createCodexController(orca, {
       nextRecoveryLabel: recoveryLabel,
     };
 
-    const q1Blocked = Boolean(q1Snap?.gptBlocked || q1Snap?.status === 'blocked');
+    const q1Blocked = Boolean(q1Snap?.gptBlocked || q1Snap?.status === 'blocked' || q1Snap?.inPool === false);
     const noFallbackLowAlert = cockpitManaged && q1Blocked && (poolAvailableOAuthCount <= 2 || fiveHourTotal < 150)
       ? {
           active: true,
           poolAvailableOAuthCount,
           fiveHourTotal,
-          message: `q1 保底已熔断，且托管池仅剩 ${poolAvailableOAuthCount} 个可用 OAuth（5h 汇总 ${fiveHourTotal}%），请立即关注或补充账号！`,
+          message: `q1 保底已移出号池，且托管池仅剩 ${poolAvailableOAuthCount} 个可用 OAuth（5h 汇总 ${fiveHourTotal}%），请立即关注或补充账号！`,
         }
       : null;
     if (noFallbackLowAlert && at - lowCapacityNotifiedAt >= LOW_CAPACITY_ALERT_COOLDOWN_MS) {
@@ -2108,6 +2097,14 @@ export function createCodexController(orca, {
     return q1Monitor.setBlocked(Boolean(blocked));
   }
 
+  async function q1RefreshPoolState() {
+    await ready;
+    if (disposed) return refusal('插件已停止。');
+    if (!q1Monitor?.refreshPoolState) return refusal('q1 测智模块未启用。');
+    const res = await q1Monitor.refreshPoolState({ reconcile: true });
+    return { success: Boolean(res?.ok), ...res };
+  }
+
   async function q1SetConfig(patch) {
     await ready;
     if (disposed) return refusal('插件已停止。');
@@ -2137,12 +2134,12 @@ export function createCodexController(orca, {
     iqRetestAllDegraded,
     q1TestNow,
     q1SetBlocked,
+    q1RefreshPoolState,
     q1SetConfig,
     dispose() {
       disposed = true;
       iqMonitor?.dispose?.();
       q1Monitor?.dispose?.();
-      if (ownsQ1Proxy) void q1Proxy?.stop?.();
       void relay.stop();
     },
   };

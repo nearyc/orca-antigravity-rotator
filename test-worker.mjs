@@ -1189,8 +1189,11 @@ test('panel/index.html inline script parses cleanly and exposes strategy control
     'codex-weekly-floor',
     'codex-upgrade-minutes-rule',
     'codex-iq-retest-degraded',
-    'codex-q1-link-badge',
-    'codex-q1-guide',
+    'codex-q1-pool-badge',
+    'codex-q1-legacy-warning',
+    'codex-q1-account-select',
+    'codex-q1-toggle-pool',
+    'codex-q1-refresh-pool',
   ]) {
     assert.ok(ids.has(requiredId), `missing required DOM id: ${requiredId}`);
   }

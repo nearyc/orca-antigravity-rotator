@@ -43,49 +43,78 @@ export function defaultCockpitAccountGroupsPath(opts = {}) {
 
 const CODEX_ACCOUNT_GROUPS_SCOPE = 'codex_account_groups.json';
 
-function normalizeComparableBaseUrl(rawUrl) {
+export function isLoopbackHttpUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const host = new URL(trimmed).hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+export function isNonLoopbackHttpUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const host = new URL(trimmed).hostname.toLowerCase();
+    return Boolean(host) && host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeBaseUrlSummary(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
   try {
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    let host = parsed.hostname.toLowerCase();
-    if (host === 'localhost' || host === '127.0.0.1') host = '127.0.0.1';
-    const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
-    const path = parsed.pathname.replace(/\/+$/, '');
-    return `${parsed.protocol}//${host}:${port}${path}${parsed.search}`;
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString().replace(/\/+$/, '');
   } catch {
-    return rawUrl.trim().replace(/\/+$/, '').toLowerCase();
+    return null;
   }
 }
 
 /**
- * Strictly read-only check of whether the active `q1` provider in `codex_model_providers.json`
- * points to the local circuit-breaker proxy URL. NEVER reads, returns, or logs `apiKey`/`apiKeys`.
+ * Strictly read-only inspection of the active `q1` provider in `codex_model_providers.json`.
+ * Detects whether `q1.baseUrl` still points to a loopback address (legacy local proxy migration check).
+ * NEVER reads, returns, or logs `apiKey`/`apiKeys` or URL query credentials.
  */
-export function readQ1ProviderRoutingStatus(providersPath = defaultCockpitProvidersPath(), localBaseUrl = '') {
-  if (!providersPath) return { found: false, linked: false, currentBaseUrl: null };
+export function readQ1ProviderInfo(providersPath = defaultCockpitProvidersPath()) {
+  if (!providersPath) {
+    return { found: false, currentBaseUrl: null, cockpitBaseUrl: null, legacyProxyUrlDetected: false };
+  }
   let parsed;
   try {
     parsed = JSON.parse(readFileSync(providersPath, 'utf8'));
   } catch {
-    return { found: false, linked: false, currentBaseUrl: null };
+    return { found: false, currentBaseUrl: null, cockpitBaseUrl: null, legacyProxyUrlDetected: false };
   }
-  if (!Array.isArray(parsed)) return { found: false, linked: false, currentBaseUrl: null };
+  if (!Array.isArray(parsed)) {
+    return { found: false, currentBaseUrl: null, cockpitBaseUrl: null, legacyProxyUrlDetected: false };
+  }
   const entry = parsed.find((item) =>
     item && typeof item === 'object' &&
     !item.deletedAt &&
     typeof item.name === 'string' &&
     item.name.trim().toLowerCase() === 'q1');
-  if (!entry) return { found: false, linked: false, currentBaseUrl: null };
-  const currentBaseUrl = typeof entry.baseUrl === 'string' && entry.baseUrl.trim()
-    ? entry.baseUrl.trim()
-    : null;
-  const expected = normalizeComparableBaseUrl(localBaseUrl);
-  const actual = normalizeComparableBaseUrl(currentBaseUrl);
+  if (!entry) {
+    return { found: false, currentBaseUrl: null, cockpitBaseUrl: null, legacyProxyUrlDetected: false };
+  }
+  const currentBaseUrl = sanitizeBaseUrlSummary(entry.baseUrl);
+  const legacyProxyUrlDetected = Boolean(entry.baseUrl && isLoopbackHttpUrl(entry.baseUrl));
   return {
     found: true,
-    linked: Boolean(expected && actual && expected === actual),
     currentBaseUrl,
+    cockpitBaseUrl: currentBaseUrl,
+    legacyProxyUrlDetected,
   };
 }
 

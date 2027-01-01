@@ -855,9 +855,16 @@ export function createCodexIqMonitor({
     if (typeof timerId?.unref === 'function') timerId.unref();
   }
 
+  function isApiKeyTarget(accountId) {
+    if (accountId.startsWith('codex_apikey_') || accountId.startsWith('api-key-')) return true;
+    const matched = getAccounts().find((acc) => acc && acc.id === accountId);
+    return Boolean(matched?.isApiKeyAccount);
+  }
+
   async function testAccountNow(accountId, { startImmediately = true } = {}) {
     await ready;
     if (!accountId || typeof accountId !== 'string') return { success: false, reason: '缺少账号 ID。' };
+    if (isApiKeyTarget(accountId)) return { success: false, reason: 'API Key 账号不支持 Pelican 测智隔离。' };
     if (!cli) return { success: false, reason: 'Cockpit CLI 未就绪。' };
     priorityQueue = [accountId, ...priorityQueue.filter((id) => id !== accountId)];
     emitLog('manual', accountId, `已插队请求单测：${accountId}`);
@@ -892,6 +899,7 @@ export function createCodexIqMonitor({
   async function reviveNow(accountId, { startImmediately = true } = {}) {
     await ready;
     if (!accountId || typeof accountId !== 'string') return { success: false, reason: '缺少账号 ID。' };
+    if (isApiKeyTarget(accountId)) return { success: false, reason: 'API Key 账号不支持 Pelican 测智隔离。' };
     if (!cli) return { success: false, reason: 'Cockpit CLI 未就绪。' };
     const rec = ensureRecord(accountId);
     try {

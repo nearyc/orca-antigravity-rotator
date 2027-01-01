@@ -158,8 +158,12 @@
   .alert-strong { border-width: 1.5px; border-color: var(--danger); background: color-mix(in srgb, var(--danger) 11%, var(--card)); color: var(--danger); font-weight: 600; }
   .q1-card { padding: 9px 11px; gap: 7px; }
   .q1-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-  .q1-proxy-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 8px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border); font-size: 11px; min-width: 0; flex-wrap: wrap; }
+  .q1-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 8px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border); font-size: 11px; min-width: 0; flex-wrap: wrap; }
+  .q1-banner-warn { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: 7px; border: 1px solid color-mix(in srgb, var(--warn) 65%, var(--border)); background: color-mix(in srgb, var(--warn) 12%, var(--card)); color: var(--fg); font-size: 11px; flex-wrap: wrap; }
   .q1-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .q1-history { border: 1px solid var(--border); border-radius: 7px; background: var(--bg); }
+  .q1-history > summary { padding: 5px 8px; font-size: 11px; }
+  .q1-history .details-body { padding: 6px 8px 8px; gap: 5px; }
   .iq-settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 8px; }
   .iq-field { display: grid; gap: 3px; font-size: 11px; color: var(--quiet); min-width: 0; }
   .iq-field input[type="text"], .iq-field input[type="number"] { height: 25px; font-size: 11.5px; padding: 0 7px; }
@@ -716,34 +720,49 @@
       </div>
     </section>
 
-    <section id="codex-q1-card" class="card q1-card" aria-label="q1 保底与透明熔断" hidden>
+    <section id="codex-q1-card" class="card q1-card" aria-label="q1 保底与号池管理" hidden>
       <div class="q1-head">
         <div class="badges">
-          <strong style="font-size:12px;">q1 保底与透明熔断</strong>
-          <span id="codex-q1-status-badge" class="badge">待命</span>
-          <span id="codex-q1-link-badge" class="badge warn">未接入代理</span>
+          <strong style="font-size:12px;">q1 保底与号池管理</strong>
+          <span id="codex-q1-pool-badge" class="badge warn">未绑定</span>
+          <span id="codex-q1-status-badge" class="badge">待检测</span>
           <span id="codex-q1-hit-badge" class="badge number" hidden>—</span>
         </div>
         <span id="codex-q1-checked" class="quiet number">—</span>
       </div>
-      <div class="q1-proxy-row">
-        <span class="quiet">本地代理：<code id="codex-q1-proxy-url">http://127.0.0.1:28473/v1</code></span>
-        <div class="account-actions">
-          <span id="codex-q1-counters" class="quiet number">拦截 0 · 透传 0</span>
-          <button id="codex-q1-copy-proxy" class="ghost compact" type="button">复制</button>
-        </div>
+      <div id="codex-q1-legacy-warning" class="q1-banner-warn" hidden>
+        <span>已移除本地 :28473 中转代理，请在 Cockpit → 模型供应商 → q1 中将 Base URL 改回真实上游地址。<span id="codex-q1-legacy-current" class="quiet"></span></span>
+        <button id="codex-q1-copy-upstream" class="compact" type="button" disabled>复制上游地址</button>
       </div>
-      <div class="q1-proxy-row" style="flex-wrap:nowrap;">
-        <label class="quiet" for="codex-q1-card-upstream" style="flex-shrink:0;">上游</label>
-        <input id="codex-q1-card-upstream" type="text" placeholder="https://api.example.com/v1" style="flex:1;min-width:0;height:24px;font-size:11.5px;padding:0 7px;">
+      <div class="q1-row" style="flex-wrap:nowrap;">
+        <span class="quiet" style="flex-shrink:0;">目标账号</span>
+        <span id="codex-q1-account-short" class="badge outline number" style="flex-shrink:0;">未绑定</span>
+        <select id="codex-q1-account-select" aria-label="选择 q1 API Key 账号" style="flex:1;min-width:0;height:24px;font-size:11.5px;padding:0 6px;" disabled>
+          <option value="">自动发现</option>
+        </select>
+      </div>
+      <div class="q1-row" style="flex-wrap:nowrap;">
+        <label class="quiet" for="codex-q1-card-upstream" style="flex-shrink:0;">测智上游</label>
+        <input id="codex-q1-card-upstream" type="text" placeholder="留空自动读取 Cockpit q1 非回环配置" style="flex:1;min-width:0;height:24px;font-size:11.5px;padding:0 7px;">
         <button id="codex-q1-card-save-upstream" class="compact" type="button" style="flex-shrink:0;" disabled>保存</button>
       </div>
       <div class="q1-actions">
-        <button id="codex-q1-test" class="compact" type="button" disabled>立即测 q1</button>
-        <button id="codex-q1-toggle-block" class="compact" type="button" disabled>手动熔断</button>
-        <span id="codex-q1-meta" class="quiet"></span>
+        <button id="codex-q1-test" class="compact" type="button" disabled>立即测智</button>
+        <button id="codex-q1-toggle-pool" class="compact" type="button" disabled>移出号池</button>
+        <button id="codex-q1-refresh-pool" class="ghost compact" type="button" disabled>刷新号池</button>
+        <label class="toggle" style="margin-left:auto;"><input id="codex-q1-card-enabled" type="checkbox" disabled><span>自动移入移出</span></label>
       </div>
-      <p id="codex-q1-guide" class="quiet" hidden>在 Cockpit → 模型供应商 → q1 中将 Base URL 改为上方地址（保留原有 API Key 与优先级）即可自动生效</p>
+      <span id="codex-q1-meta" class="quiet"></span>
+      <details id="codex-q1-history" class="q1-history" data-collapse-key="codex-q1-history">
+        <summary>
+          <span class="summary-left"><span class="chev">▸</span><span>检测日志</span></span>
+          <span id="codex-q1-history-count" class="badge number">0</span>
+        </summary>
+        <div class="details-body">
+          <p id="codex-q1-history-empty" class="quiet">暂无检测或号池移入移出记录。</p>
+          <ul id="codex-q1-history-list" class="history-list" hidden></ul>
+        </div>
+      </details>
     </section>
 
     <details id="codex-settings" class="card" data-collapse-key="codex-settings">
@@ -882,20 +901,19 @@
 
             <div class="divider"></div>
             <div class="field-head">
-              <strong>q1 独立测智与透明熔断</strong>
-              <label class="toggle"><input id="codex-q1-enabled" type="checkbox" disabled><span>启用</span></label>
+              <strong>q1 独立测智与号池管理</strong>
+              <label class="toggle"><input id="codex-q1-enabled" type="checkbox" disabled><span>自动移入移出</span></label>
             </div>
             <div class="iq-settings-grid">
               <label class="iq-field">目标模型<input id="codex-q1-model" type="text" placeholder="gpt-6.3-astra"></label>
-              <label class="iq-field">代理端口<input id="codex-q1-port" type="number" min="1024" max="65535"></label>
-              <label class="iq-field" style="grid-column:1 / -1;">上游 Base URL<input id="codex-q1-upstream" type="text" placeholder="https://api.example.com/v1"></label>
+              <label class="iq-field">目标账号<select id="codex-q1-settings-account" aria-label="设置 q1 目标账号" style="height:25px;font-size:11.5px;padding:0 6px;" disabled><option value="">自动发现</option></select></label>
+              <label class="iq-field" style="grid-column:1 / -1;">测智上游 Base URL（留空自动读取 Cockpit q1 非回环配置）<input id="codex-q1-upstream" type="text" placeholder="https://api.example.com/v1"></label>
               <label class="iq-field">每轮并发样本<input id="codex-q1-samples" type="number" min="1" max="10"></label>
               <label class="iq-field">常规轮数<input id="codex-q1-rounds" type="number" min="1" max="5"></label>
               <label class="iq-field">巡检最小 (m)<input id="codex-q1-int-min" type="number" min="5" max="1440"></label>
               <label class="iq-field">巡检最大 (m)<input id="codex-q1-int-max" type="number" min="5" max="1440"></label>
-              <label class="iq-field">熔断复测最小 (m)<input id="codex-q1-blk-min" type="number" min="5" max="1440"></label>
-              <label class="iq-field">熔断复测最大 (m)<input id="codex-q1-blk-max" type="number" min="5" max="1440"></label>
-              <label class="iq-field" style="grid-column:1 / -1;">禁模规则（逗号分隔通配符或 /regex/）<input id="codex-q1-patterns" type="text" placeholder="gpt-*"></label>
+              <label class="iq-field">移出复测最小 (m)<input id="codex-q1-blk-min" type="number" min="5" max="1440"></label>
+              <label class="iq-field">移出复测最大 (m)<input id="codex-q1-blk-max" type="number" min="5" max="1440"></label>
             </div>
             <button id="codex-q1-save-cfg" class="compact primary" type="button" disabled>保存 q1 设置</button>
           </div>
@@ -934,7 +952,7 @@
           <span class="quiet">最近 50 条事件</span>
           <button id="codex-iq-clear-logs" class="ghost" type="button" disabled>清空</button>
         </div>
-        <p id="codex-iq-logs-empty" class="quiet">暂无测智或熔断事件。</p>
+        <p id="codex-iq-logs-empty" class="quiet">暂无测智或号池移出事件。</p>
         <ul id="codex-iq-logs-list" class="history-list" hidden></ul>
       </div>
     </details>
@@ -2553,17 +2571,20 @@
     else if (pool.managedMode === false) planBadge.title = '直连账号池';
     badges.push(planBadge);
 
-    const q1Status = q1.gptBlocked === true ? 'blocked' : (q1.status || 'unknown');
+    const q1Status = q1.status || (q1.gptBlocked === true ? 'blocked' : 'unknown');
     let q1Text = 'q1 未测';
     let q1Tone = '';
-    if (q1Status === 'ok') { q1Text = 'q1 正常'; q1Tone = 'good'; }
+    if (q1Status === 'blocked') { q1Text = q1.inPool === false ? 'q1 降智已移出' : 'q1 降智待移出'; q1Tone = 'danger'; }
+    else if (q1.inPool === false) { q1Text = 'q1 已移出'; q1Tone = 'warn'; }
+    else if (q1Status === 'ok') { q1Text = 'q1 正常'; q1Tone = 'good'; }
     else if (q1Status === 'near_miss') { q1Text = 'q1 惊险'; q1Tone = 'warn'; }
-    else if (q1Status === 'blocked') { q1Text = 'q1 降智熔断'; q1Tone = 'danger'; }
     const q1Badge = node('span', q1Text, `badge${q1Tone ? ` ${q1Tone}` : ''}`);
     const q1Tip = [];
     if (q1.summary) q1Tip.push(q1.summary);
-    if (q1.linked === true) q1Tip.push('已接入熔断代理');
-    else if (q1.linked === false) q1Tip.push('未接入熔断代理');
+    if (q1.inPool === true) q1Tip.push('已在号池');
+    else if (q1.inPool === false) q1Tip.push('已移出号池');
+    else q1Tip.push('号池状态未知');
+    if (q1.legacyProxyUrlDetected === true) q1Tip.push('需改回 Cockpit q1 上游地址');
     if (Number.isFinite(q1.degradedRate)) q1Tip.push(`降智率 ${Math.round(q1.degradedRate * 100)}%`);
     if (Number.isFinite(q1.lastCheckedAt)) q1Tip.push(`测于 ${ageText(q1.lastCheckedAt, now)}`);
     if (q1Tip.length) q1Badge.title = q1Tip.join(' · ');
@@ -4730,7 +4751,23 @@
       $('codex-stat-pool-label').textContent = '池内可用 OAuth';
       $('codex-stat-pool').textContent = hasData && ps ? `${ps.poolAvailableOAuthCount ?? 0} / ${ps.poolTotalCount ?? 0}` : '—';
       $('codex-stat-next-label').textContent = 'q1 保底状态';
-      const q1Label = !q1 ? '未启用' : (q1.running ? '检测中…' : (q1.gptBlocked ? '已熔断 gpt-*' : '正常透传'));
+      const q1Label = !q1
+        ? '未启用'
+        : q1.running
+          ? '检测中…'
+          : q1.inPool === false
+            ? '已移出号池'
+            : q1.status === 'blocked'
+              ? '降智待移出'
+              : q1.legacyProxyUrlDetected
+                ? '待改回上游'
+                : q1.inPool === true && q1.status === 'ok'
+                  ? '在池正常'
+                  : q1.inPool === true && q1.status === 'near_miss'
+                    ? '在池惊险'
+                    : q1.inPool === true
+                      ? '在池待检'
+                      : '未绑定';
       $('codex-stat-next').textContent = q1Label;
       $('codex-stat-next').title = q1?.lastSummary?.degradedModels?.length
         ? `最近异常模型：${q1.lastSummary.degradedModels.join('、')}`
@@ -4827,36 +4864,92 @@
     });
   }
 
+  function shortQ1AccountLabel(id) {
+    const raw = typeof id === 'string' ? id.trim() : '';
+    if (!raw) return '未绑定';
+    const match = raw.match(/^codex_apikey_(.+)$/);
+    if (match) {
+      const tail = match[1];
+      return tail.length > 8 ? `apikey_…${tail.slice(-6)}` : `apikey_${tail}`;
+    }
+    return raw.length > 18 ? `${raw.slice(0, 6)}…${raw.slice(-6)}` : raw;
+  }
+
+  function populateQ1AccountSelect(selectEl, q1, blocked) {
+    if (!selectEl) return;
+    const accounts = Array.isArray(q1.availableApiKeyAccounts) ? q1.availableApiKeyAccounts : [];
+    const configuredId = q1.config?.accountId || '';
+    const opts = [];
+    const autoOpt = node('option', accounts.length === 1 ? '自动发现（当前唯一账号）' : '自动发现（多号匹配保底）');
+    autoOpt.value = '';
+    opts.push(autoOpt);
+    const seen = new Set();
+    for (const acc of accounts) {
+      if (!acc?.id || seen.has(acc.id)) continue;
+      seen.add(acc.id);
+      const poolText = acc.inPool === true ? ' · 在池' : (acc.inPool === false ? ' · 池外' : '');
+      const opt = node('option', `${acc.label || acc.shortId || shortQ1AccountLabel(acc.id)}${poolText}`);
+      opt.value = acc.id;
+      opts.push(opt);
+    }
+    if (configuredId && !seen.has(configuredId)) {
+      const opt = node('option', `${shortQ1AccountLabel(configuredId)}（已配置）`);
+      opt.value = configuredId;
+      opts.push(opt);
+    }
+    selectEl.disabled = blocked || !q1.config;
+    if (document.activeElement !== selectEl) {
+      selectEl.replaceChildren(...opts);
+      selectEl.value = configuredId;
+    }
+  }
+
   function renderCodexQ1Card(state, blocked, now) {
     const q1 = state.q1;
     const card = $('codex-q1-card');
     card.hidden = !q1;
     if (!q1) return;
+
+    const poolBadge = $('codex-q1-pool-badge');
+    if (q1.inPool === true) {
+      poolBadge.textContent = '已在号池';
+      poolBadge.className = 'badge good';
+    } else if (q1.inPool === false) {
+      poolBadge.textContent = '已移出号池';
+      poolBadge.className = 'badge danger';
+    } else {
+      poolBadge.textContent = '未绑定';
+      poolBadge.className = 'badge warn';
+    }
+    poolBadge.title = q1.accountSource ? `绑定方式：${q1.accountSource}` : '';
+
     const badge = $('codex-q1-status-badge');
     if (q1.running) {
       badge.textContent = '检测中…';
       badge.className = 'badge info';
-    } else if (q1.gptBlocked) {
-      badge.textContent = '已熔断 gpt-*';
+    } else if (q1.status === 'blocked') {
+      badge.textContent = q1.inPool === false ? '降智已移出' : '降智待移出';
       badge.className = 'badge danger';
-    } else if (q1.config?.enabled === false) {
-      badge.textContent = '已禁用';
-      badge.className = 'badge';
-    } else if (!q1.config?.upstreamBaseUrl) {
-      badge.textContent = '待填上游';
+    } else if (q1.status === 'near_miss') {
+      badge.textContent = '惊险(复测通过)';
       badge.className = 'badge warn';
-    } else {
-      badge.textContent = '正常透传';
+    } else if (q1.status === 'ok') {
+      badge.textContent = '正常';
       badge.className = 'badge good';
+    } else {
+      badge.textContent = '待检测';
+      badge.className = 'badge';
     }
-    const linked = Boolean(q1.routingStatus?.linked);
-    const linkBadge = $('codex-q1-link-badge');
-    linkBadge.textContent = linked ? '已接管熔断' : '未接入代理';
-    linkBadge.className = `badge ${linked ? 'good' : 'warn'}`;
-    linkBadge.title = q1.routingStatus?.currentBaseUrl
-      ? `当前 q1 Base URL：${q1.routingStatus.currentBaseUrl}`
-      : (q1.routingStatus?.found ? '未检测到 q1 Base URL' : '未在 codex_model_providers.json 中找到 q1');
-    $('codex-q1-guide').hidden = linked;
+
+    const legacyBanner = $('codex-q1-legacy-warning');
+    const showLegacy = Boolean(q1.legacyProxyUrlDetected);
+    legacyBanner.hidden = !showLegacy;
+    $('codex-q1-legacy-current').textContent = showLegacy && q1.cockpitBaseUrl
+      ? `（当前：${q1.cockpitBaseUrl}）`
+      : '';
+    const copyUpBtn = $('codex-q1-copy-upstream');
+    copyUpBtn.disabled = !q1.config?.upstreamBaseUrl;
+
     const hitBadge = $('codex-q1-hit-badge');
     const summary = q1.lastSummary;
     if (summary && Number.isFinite(summary.hitRate)) {
@@ -4867,9 +4960,12 @@
       hitBadge.hidden = true;
     }
     $('codex-q1-checked').textContent = q1.lastCheckedAt ? ageText(q1.lastCheckedAt, now) : '未检测';
-    const proxyUrl = q1.proxy?.localBaseUrl || `http://127.0.0.1:${q1.config?.proxyPort ?? 28473}/v1`;
-    $('codex-q1-proxy-url').textContent = proxyUrl;
-    $('codex-q1-counters').textContent = `拦截 ${q1.proxy?.blockedCount ?? 0} · 透传 ${q1.proxy?.passedCount ?? 0}`;
+
+    const accountShort = $('codex-q1-account-short');
+    accountShort.textContent = q1.accountShortId || shortQ1AccountLabel(q1.accountId);
+    accountShort.className = `badge outline number${q1.accountId ? '' : ' warn'}`;
+    populateQ1AccountSelect($('codex-q1-account-select'), q1, blocked);
+
     const cardUpstreamInput = $('codex-q1-card-upstream');
     const cardSaveUpstreamBtn = $('codex-q1-card-save-upstream');
     if (cardUpstreamInput) {
@@ -4879,12 +4975,47 @@
       }
     }
     if (cardSaveUpstreamBtn) cardSaveUpstreamBtn.disabled = blocked || !q1.config;
+
+    const cardEnabled = $('codex-q1-card-enabled');
+    if (cardEnabled) {
+      cardEnabled.disabled = blocked || !q1.config;
+      cardEnabled.checked = Boolean(q1.config?.enabled);
+    }
+
     $('codex-q1-test').disabled = blocked || !!q1.running;
-    $('codex-q1-test').textContent = q1.running || codexPending === 'codex.q1TestNow' ? '检测中…' : '立即测 q1';
-    $('codex-q1-toggle-block').disabled = blocked;
-    $('codex-q1-toggle-block').textContent = q1.gptBlocked ? '手动恢复' : '手动熔断';
+    $('codex-q1-test').textContent = q1.running || codexPending === 'codex.q1TestNow' ? '检测中…' : '立即测智';
+    const showAddBack = q1.inPool === false || (q1.inPool === null && q1.status === 'blocked');
+    $('codex-q1-toggle-pool').disabled = blocked || !q1.accountId;
+    $('codex-q1-toggle-pool').textContent = showAddBack ? '移回号池' : '移出号池';
+    $('codex-q1-refresh-pool').disabled = blocked;
+
     const nextHint = q1.nextCheckAt && q1.nextCheckAt > now ? `下次复测 ${resetCountdown(q1.nextCheckAt, now)}` : '';
-    $('codex-q1-meta').textContent = [q1.lastError || '', nextHint].filter(Boolean).join(' · ');
+    const errText = q1.poolActionError || q1.accountError || q1.lastError || '';
+    $('codex-q1-meta').textContent = [errText, nextHint].filter(Boolean).join(' · ');
+
+    const hist = Array.isArray(q1.history) ? q1.history : [];
+    $('codex-q1-history-count').textContent = String(hist.length);
+    $('codex-q1-history-empty').hidden = hist.length > 0;
+    const histList = $('codex-q1-history-list');
+    histList.hidden = hist.length === 0;
+    if (!hist.length) {
+      histList.replaceChildren();
+    } else {
+      const frag = document.createDocumentFragment();
+      for (const entry of hist.slice(0, 12)) {
+        const li = node('li', null, `history-item${entry.kind === 'block' ? ' failed' : ''}`);
+        const head = node('div', null, 'history-head');
+        const labelMap = { pass: ['正常', 'good'], recover: ['移回', 'good'], near_miss: ['惊险', 'warn'], warn: ['告警', 'warn'], block: ['移出', 'danger'] };
+        const [lbl, tone] = labelMap[entry.kind] || ['记录', ''];
+        const left = node('div', null, 'badges');
+        left.append(node('span', lbl, `badge${tone ? ` ${tone}` : ''}`));
+        if (typeof entry.inPool === 'boolean') left.append(node('span', entry.inPool ? '在池' : '池外', 'badge outline'));
+        head.append(left, node('span', entry.at ? historyStamp.format(entry.at) : '—', 'quiet number'));
+        li.append(head, node('p', entry.message || '—', 'quiet'));
+        frag.append(li);
+      }
+      histList.replaceChildren(frag);
+    }
   }
 
   function renderCodexIqSettings(state, blocked) {
@@ -4892,7 +5023,7 @@
     const q1Cfg = state.q1?.config;
     $('codex-iq-settings-summary').textContent = [
       iqCfg ? (iqCfg.enabled ? `测智开·${iqCfg.model}` : '测智关') : '测智未启用',
-      q1Cfg ? (q1Cfg.enabled ? `q1:${q1Cfg.proxyPort}` : 'q1关') : '',
+      q1Cfg ? (q1Cfg.enabled ? 'q1自动管理开' : 'q1自动管理关') : '',
     ].filter(Boolean).join(' · ');
     $('codex-iq-enabled').disabled = blocked || !iqCfg;
     $('codex-iq-save-cfg').disabled = blocked || !iqCfg;
@@ -4920,7 +5051,7 @@
     if (q1Cfg) {
       $('codex-q1-enabled').checked = Boolean(q1Cfg.enabled);
       setIfIdle('codex-q1-model', q1Cfg.model);
-      setIfIdle('codex-q1-port', q1Cfg.proxyPort);
+      populateQ1AccountSelect($('codex-q1-settings-account'), state.q1, blocked);
       setIfIdle('codex-q1-upstream', q1Cfg.upstreamBaseUrl);
       setIfIdle('codex-q1-samples', q1Cfg.samplesPerRound);
       setIfIdle('codex-q1-rounds', q1Cfg.normalRounds);
@@ -4928,7 +5059,6 @@
       setIfIdle('codex-q1-int-max', q1Cfg.intervalMaxMinutes);
       setIfIdle('codex-q1-blk-min', q1Cfg.blockedRetryMinMinutes);
       setIfIdle('codex-q1-blk-max', q1Cfg.blockedRetryMaxMinutes);
-      setIfIdle('codex-q1-patterns', Array.isArray(q1Cfg.blockedModelPatterns) ? q1Cfg.blockedModelPatterns.join(', ') : 'gpt-*');
     }
   }
 
@@ -4947,7 +5077,7 @@
       switch (k) {
         case 'pass': case 'recover': return ['正常', 'good'];
         case 'degraded': case 'near_miss': case 'warn': return ['告警', 'warn'];
-        case 'quarantine': case 'block': return ['隔离/熔断', 'danger'];
+        case 'quarantine': case 'block': return ['隔离/移出', 'danger'];
         case 'revive_start': case 'manual': case 'pool': return ['操作', 'info'];
         default: return ['记录', ''];
       }
@@ -6657,8 +6787,9 @@
   $('codex-iq-retest-degraded').addEventListener('click', () => {
     void codexAction('codex.iqRetestAllDegraded', undefined, '已加入弱智号复测队列。');
   });
-  $('codex-q1-copy-proxy').addEventListener('click', async (event) => {
-    const url = $('codex-q1-proxy-url').textContent;
+  $('codex-q1-copy-upstream').addEventListener('click', async (event) => {
+    const url = codexState?.q1?.config?.upstreamBaseUrl || '';
+    if (!url) return;
     try {
       await navigator.clipboard.writeText(url);
       showCtxToast(event.currentTarget, `已复制 ${url}`, 'good');
@@ -6666,10 +6797,25 @@
       showCtxToast(event.currentTarget, `请手动复制：${url}`, 'warn');
     }
   });
+  $('codex-q1-account-select').addEventListener('change', (event) => {
+    const val = event.target.value;
+    const settingsSel = $('codex-q1-settings-account');
+    if (settingsSel) settingsSel.value = val;
+    void codexAction('codex.q1ConfigSet', { accountId: val }, val ? '已切换 q1 目标账号。' : '已切换为自动发现 q1 账号。');
+  });
+  $('codex-q1-card-enabled').addEventListener('change', (event) => {
+    const checked = event.target.checked;
+    const settingsChk = $('codex-q1-enabled');
+    if (settingsChk) settingsChk.checked = checked;
+    void codexAction('codex.q1ConfigSet', { enabled: checked }, checked ? '已开启 q1 自动移入移出。' : '已关闭 q1 自动移入移出。');
+  });
   $('codex-q1-test').addEventListener('click', () => { void codexAction('codex.q1TestNow', undefined, '已完成 q1 检测。'); });
-  $('codex-q1-toggle-block').addEventListener('click', () => {
-    const nextBlocked = !(codexState?.q1?.gptBlocked);
-    void codexAction('codex.q1SetBlocked', { blocked: nextBlocked }, nextBlocked ? '已手动熔断 q1 gpt-*。' : '已手动恢复 q1 gpt-*。');
+  $('codex-q1-refresh-pool').addEventListener('click', () => { void codexAction('codex.q1RefreshPoolState', undefined, '已刷新 q1 号池成员状态。'); });
+  $('codex-q1-toggle-pool').addEventListener('click', () => {
+    const q1 = codexState?.q1;
+    const addBack = q1?.inPool === false || (q1?.inPool === null && q1?.status === 'blocked');
+    const nextBlocked = !addBack;
+    void codexAction('codex.q1SetBlocked', { blocked: nextBlocked }, nextBlocked ? '已将 q1 移出号池。' : '已将 q1 移回号池。');
   });
   $('codex-iq-clear-logs').addEventListener('click', () => { void codexAction('codex.iqClearLogs'); });
   $('codex-iq-save-cfg').addEventListener('click', () => {
@@ -6712,10 +6858,13 @@
     const upstreamVal = $('codex-q1-upstream').value.trim();
     const cardInput = $('codex-q1-card-upstream');
     if (cardInput) cardInput.value = upstreamVal;
+    const accountIdVal = $('codex-q1-settings-account').value;
+    const cardSel = $('codex-q1-account-select');
+    if (cardSel) cardSel.value = accountIdVal;
     void codexAction('codex.q1ConfigSet', {
       enabled: $('codex-q1-enabled').checked,
+      accountId: accountIdVal,
       model: $('codex-q1-model').value.trim(),
-      proxyPort: Number($('codex-q1-port').value),
       upstreamBaseUrl: upstreamVal,
       samplesPerRound: Number($('codex-q1-samples').value),
       normalRounds: Number($('codex-q1-rounds').value),
@@ -6723,7 +6872,6 @@
       intervalMaxMinutes: Number($('codex-q1-int-max').value),
       blockedRetryMinMinutes: Number($('codex-q1-blk-min').value),
       blockedRetryMaxMinutes: Number($('codex-q1-blk-max').value),
-      blockedModelPatterns: $('codex-q1-patterns').value.split(',').map((s) => s.trim()).filter(Boolean),
     }, 'q1 设置已保存。');
   });
   $('cockpit-sync-cancel').addEventListener('click', closeSyncModal);

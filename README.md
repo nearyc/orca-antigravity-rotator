@@ -1,8 +1,8 @@
-# Orca ADE 多平台账号轮换与测智熔断插件
+# Orca ADE 多平台账号轮换与测智管理插件
 
 > [!NOTE]
 > **2 分钟快速上手指南（中文完整版）**
-> 本插件原生运行在 Orca ADE 内，统一管理 **Antigravity / Codex / DeepSeek (`dsh`) / 代理监控 / 号池监控** 五大工作流，支持 24h 临期高加成打分、Codex Cockpit 托管模式、零请求静置 3 天隔离闭环、`q1` 本地透明熔断代理与客观号池监控（含 Astra/Neon/Helium 用量与剩余亿 Token 测算）。
+> 本插件原生运行在 Orca ADE 内，统一管理 **Antigravity / Codex / DeepSeek (`dsh`) / 代理监控 / 号池监控** 五大工作流，支持 24h 临期高加成打分、Codex Cockpit 托管模式、零请求静置 3 天隔离闭环、`q1` 自动测智与号池整体移入/移出管理，以及客观号池监控（含 Astra/Neon/Helium 用量与剩余亿 Token 测算）。
 
 ---
 
@@ -21,7 +21,7 @@ orca plugin open local.antigravity-rotator
 | 页签 | 核心功能 |
 |---|---|
 | **Antigravity** | 多账号 5h/周额度监控、24h 临期加权打分与自动切换、API 保底（`modelProvider: gemini`）自动恢复、每号独立代理出口与健康避开 |
-| **Codex** | 双模式：直连轮换（含重置券防浪费与 API 网关 SSE 保底）/ **Cockpit 托管模式**（Pool 三色汇总、Pelican 串行自动测智、3 天零请求静置隔离、`q1` 透明熔断代理） |
+| **Codex** | 双模式：直连轮换（含重置券防浪费与 API 网关 SSE 保底）/ **Cockpit 托管模式**（Pool 三色汇总、Pelican 串行自动测智、3 天零请求静置隔离、`q1` 号池整体移入/移出） |
 | **DeepSeek** | 统一管理 `~/.dsh` 各 Profile（`web`/`acp`/`desktop`/`dsh-tui`）的模型开关、在线编辑、测活、快捷特性与快照一键回滚 |
 | **代理监控** | 本地 Mihomo 仪表盘联动、自定义出口池管理、Google 定位防送中检测与锁区一键换节点、ProxyBridge 进程级代理与 `agy` 透明代理包装器状态 |
 | **号池监控** | 纯客观汇总 Codex（`GPT-6.3 Astra`）与 Antigravity（`Gemini 4 Neon / Helium`）双池水位与预计剩余/已用亿 Token、**4 项软并发推荐与二次确认手动覆盖**、`q1` 保底状态、三源重置情报、策略变更记录、可手调每周额度基线、`rotator_monitor` MCP 与免手动刷新 Orca 主/辅会话绑定 |
@@ -62,28 +62,25 @@ orca plugin open local.antigravity-rotator
 
 ---
 
-## 5. `q1`（公司 API）独立 `lmfpd` 测智与本地透明熔断代理
+## 5. `q1`（公司 API）独立 `lmfpd` 测智与 Cockpit 号池整体移入/移出
 
-针对公司 API 供应商 `q1`，插件内置独立的 `lmfpd` 检测器与本地透明反向代理（默认 **`http://127.0.0.1:28473/v1`**）：
-- **检测与熔断闭环**：常规每 `30~60` 分钟执行 **2×5**（2 轮 × 每轮 5 样本）检测；若前两轮检出降智，立即补测 **第 3 轮**；第 3 轮仍检出降智（含 `not_model`）则立即熔断 `gpt-*`（本地返回 `503 q1_iq_degraded_blocked`，**非 `gpt-*` 模型继续透传**），随后每 `2~3h` 复测，连续 2 轮全真自动解除熔断；
+针对公司 API 供应商 `q1`，插件不再使用本地透明中转代理，改为通过 Cockpit 官方 CLI（`api-service add/remove/members`）将 `q1` 账号整体移出或移回 Codex 号池：
+- **账号自动发现与护栏**：仅作用于 `API_KEY` 类型账号（单个自动绑定，多个优先匹配 `isBackup: true`，仍歧义时需在面板手动选择），严禁移出任何普通 OAuth Codex 账号；
+- **检测与号池闭环**：常规每 `30~60` 分钟执行 **2×5**（2 轮 × 每轮 5 样本）检测；若前两轮检出降智，立即补测 **第 3 轮**；第 3 轮仍检出降智（含 `not_model`）则调用 `cockpit-cli api-service remove` 移出号池并立即复核成员态，随后每 `2~3h` 复测，连续 2 轮全真自动调用 `api-service add` 移回号池；
+- **不误封与迁移提示**：`near_miss`、`batch_error`、`missing_upstream_url`、`missing_api_key` 绝不移出；若检测到 Cockpit `codex_model_providers.json` 中 `q1` 的 Base URL 仍指向旧本地回环端口，面板会显示琥珀提醒条并支持一键复制已保存的上游地址；
 - **密钥零落盘**：`q1` API Key 仅按 `ANTHROPIC_API_KEY` → `Q1_API_KEY` → `codex_model_providers.json` 顺序读取至内存，严禁写入日志、插件存储或快照返回。
-
-### 3 步接入 Cockpit 熔断代理
-1. 打开 **Codex** 页签，在 `q1 保底与透明熔断` 卡片中点击 **`复制`**，复制上方本地代理地址（默认 `http://127.0.0.1:28473/v1`）；
-2. 打开 **Cockpit Tools → 模型供应商 → `q1`**，将 **Base URL** 粘贴替换为该地址（**保留原有 API Key 与优先级不变**）并保存；
-3. 回到插件面板，顶栏状态徽章会自动从黄标 **`未接入代理`** 切换为绿标 **`已接管熔断`**，底部引导自动收起（全程只读检测 `name / baseUrl / deletedAt`，不接触密钥）。
 
 ---
 
 ## 6. 常见排错
 
-- **端口被占用（如 `28473`）**：在 Codex → 设置 → **测智与 q1 设置** 中修改「代理端口」并点击 **保存 q1 设置**，插件会自动热重启代理（若新端口仍冲突会自动回退原端口并提示）。记得同步更新 Cockpit 中 `q1` 的 Base URL 端口。
+- **迁移提醒（旧本地代理地址）**：若旧版本曾将 Cockpit → 模型供应商 → `q1` 的 Base URL 改到本地回环端口，请在 Cockpit 中将其改回真实上游地址（可点卡片中的「复制上游地址」一键复制）。
 - **找不到 Cockpit CLI / 自动测智不可用**：确认已安装 Cockpit Tools（默认检测 `%LOCALAPPDATA%\Cockpit Tools\cockpit-cli-bundled.exe`），或在环境变量中指定 `COCKPIT_CLI_PATH`。
 - **自动建 `降智隔离` 分组降级提示**：需 Node.js 支持 `node:sqlite` 且 Cockpit `account_groups.sqlite` 处于 `user_version = 1`；若环境不支持或数据库版本变更，插件会自动安全降级为「仅标签隔离」，不崩溃也不破坏数据库。
-- **`q1` 检测提示 `lmfpd` 预热或失败**：确认本机已安装 `bun` 与 `bunx`。首次执行会自动运行 `bunx lmfpd@latest --help` 预热缓存；如网络受限，可先在终端手动预热一次后再点 **立即测 q1**。
+- **`q1` 检测提示 `lmfpd` 预热或失败**：确认本机已安装 `bun` 与 `bunx`。首次执行会自动运行 `bunx lmfpd@latest --help` 预热缓存；如网络受限，可先在终端手动预热一次后再点 **立即测智**。
 - **测试命令（Node 插件 + Python 守护进程）**：
   ```bash
-  node --test test-codex.mjs test-worker.mjs test-deepseek.mjs test-mihomo-nodes.mjs test-codex-iq.mjs test-q1-proxy.mjs
+  node --test test-codex.mjs test-worker.mjs test-deepseek.mjs test-mihomo-nodes.mjs test-codex-iq.mjs test-q1-pool.mjs
   python3 test_rotator.py
   ```
 
@@ -100,7 +97,7 @@ orca plugin open local.antigravity-rotator
 - **版本冲突与持久化保护**：若遇到并发版本冲突（`version_conflict`）或写入失败（`storage_error`），确认面板不会静默关闭，会在状态栏与确认区内红字显示原因（冲突时自动刷新最新快照供核对后再确认）；历史条目对推送失败（`pushStatus === 'failed'` 或 `pushError`）显示 **`推送失败`** 红标与悬停原因。
 
 ### 双池客观现状（Codex + Antigravity）
-- **Codex 现状（`GPT-6.3 Astra`）**：展示套餐构成（如 `16 Plus · 隔离 6`）、公司 `q1` 保底徽章（`q1 正常` / `q1 惊险` / `q1 降智熔断` / `q1 未测`）、5h/周均余双进度条与最早回血倒计时、**预计剩余 Token（周剩 / 5h 可用 / 预计续航）**、**今日已用总 Token（池内 / API / 真实缓存命中率 / 7日汇总）** 以及单行重置情报条；
+- **Codex 现状（`GPT-6.3 Astra`）**：展示套餐构成（如 `16 Plus · 隔离 6`）、公司 `q1` 保底徽章（`q1 正常` / `q1 惊险` / `q1 降智已移出` / `q1 已移出` / `q1 未测`）、5h/周均余双进度条与最早回血倒计时、**预计剩余 Token（周剩 / 5h 可用 / 预计续航）**、**今日已用总 Token（池内 / API / 真实缓存命中率 / 7日汇总）** 以及单行重置情报条；
 - **Antigravity 现状（`Gemini 4 Neon / Helium`）**：展示套餐构成（如 `7 AI Pro`）、`Helium 2×` 换算标、5h/周均余双进度条与最早回血倒计时、**预计剩余 Neon（同步换算 `≈ X 亿 Helium` 与 5h 可用）**、**今日已用总 Token（Neon / Helium / 真实缓存命中率 / 7日汇总）** 以及单行重置情报条；
 - **新鲜度与部分缓存提示**：分池快照过期时会展示 **`数据陈旧`** 徽章；用量存在未读缓存时会追加 **`部分缓存未读`** 提示；Codex 与 Antigravity「今日已用」均展示真实今日缓存命中率（无输入记录时自动省略，不伪造 `0%`）；当日扫描回退旧缓存（`usage.available === true && usage.stale === true`）时追加 **`缓存偏旧`** 并注明非最新实时读数；不可用且 `stale === true` 时精准区分原因——仅 `staleReason === 'day_rollover'` 显示 **`缓存已跨日过期，等待刷新`**（绝不把昨日数值标作今日），其余读取超时或失败显示 **`用量读取超时或暂不可用，等待刷新`**；已过期的 `localJumps` 不再亮绿展示；顶部 **`刷新`** 遇到部分来源失败会直接透传 **`部分刷新失败：...`** 告警；
 - **Cockpit 只读日耗统计**：用量数据直接来自本机 Cockpit 只读统计；未安装或不可达时对应数字格显示 **`仅 Cockpit 可统计`**，不影响其余水位监控。
@@ -357,7 +354,7 @@ Service parameters are defined in `config.json`:
 The test suite exercises account selection, quota ranking, cooldown constraints, circuit breaker limits, streaming pattern detection, and terminal prioritization:
 
 ```bash
-node --test test-codex.mjs test-worker.mjs test-deepseek.mjs test-mihomo-nodes.mjs test-codex-iq.mjs test-q1-proxy.mjs
+node --test test-codex.mjs test-worker.mjs test-deepseek.mjs test-mihomo-nodes.mjs test-codex-iq.mjs test-q1-pool.mjs
 python3 test_rotator.py
 ```
 

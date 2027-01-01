@@ -441,8 +441,14 @@ test('panel/index.html inline script parses cleanly, has unique IDs, and include
     'codex-quota-sum',
     'codex-pool-filters',
     'codex-q1-card',
+    'codex-q1-pool-badge',
+    'codex-q1-legacy-warning',
+    'codex-q1-account-select',
     'codex-q1-card-upstream',
     'codex-q1-card-save-upstream',
+    'codex-q1-toggle-pool',
+    'codex-q1-refresh-pool',
+    'codex-q1-history',
     'codex-no-fallback-alert',
     'codex-iq-settings',
     'codex-iq-logs-card',
@@ -473,6 +479,7 @@ test('createWorker registers all Codex IQ & q1 IPC handlers cleanly', async (t) 
     'codex.iqRetestAllDegraded',
     'codex.q1TestNow',
     'codex.q1SetBlocked',
+    'codex.q1RefreshPoolState',
     'codex.q1ConfigSet',
   ]) {
     assert.ok(mock.handlers.has(name), `Missing IPC handler ${name}`);
