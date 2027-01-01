@@ -1265,6 +1265,27 @@ export function createQ1Monitor({
     return age >= 0 && age <= maxAgeMs;
   }
 
+  function getBlockedCooldownFloor(at = now()) {
+    const anchor = lastCheckedAt ?? blockedAt ?? null;
+    if (anchor === null) return null;
+    return anchor + config.blockedRetryMinMinutes * MINUTE;
+  }
+
+  function canAddToPoolLocked(liveProviderInfo = null) {
+    const info = liveProviderInfo ?? resolveProviderInfoLive();
+    if (info?.legacyProxyUrlDetected) {
+      return { ok: false, code: 'LEGACY_PROXY_URL', reason: 'Cockpit q1 仍指向本地回环地址，已拒绝入池。' };
+    }
+    if (status !== 'ok' && status !== 'near_miss') {
+      return { ok: false, code: 'Q1_NOT_VERIFIED_HEALTHY', reason: '需先点「立即测智」通过后再入池。' };
+    }
+    const live = resolveUpstreamAndKeyAtomic();
+    if (!live.ok || !lastHealthyFingerprint || live.fingerprint !== lastHealthyFingerprint) {
+      return { ok: false, code: 'STALE_HEALTH_FINGERPRINT', reason: '上游配置或密钥已变更，需重新测智通过后再入池。', live };
+    }
+    return { ok: true, code: null, reason: null, live };
+  }
+
   function clearStaleHealthAndPendingIfLegacyLocked() {
     if (!resolveProviderInfoLive().legacyProxyUrlDetected) return false;
     let changed = false;
@@ -1312,18 +1333,20 @@ export function createQ1Monitor({
     const prevNext = nextCheckAt;
 
     if (status === 'blocked') {
-      const baseAt = lastCheckedAt ?? at;
-      const minCooldownFloor = baseAt + config.blockedRetryMinMinutes * MINUTE;
+      const minCooldownFloor = getBlockedCooldownFloor(at);
+      const baseAt = lastCheckedAt ?? blockedAt ?? at;
       const blockedRange = getBlockedRetryRange(config, nextCadence);
       if (isSlowing && (nextTier === 'sleep' || blockedRange.minMinutes > config.blockedRetryMinMinutes)) {
         nextCheckAt = Math.max(nextCheckAt ?? 0, baseAt + randomRangeMs(blockedRange.minMinutes, blockedRange.maxMinutes));
       } else if (isTightening) {
         const maxBound = baseAt + blockedRange.maxMinutes * MINUTE;
         if (nextCheckAt !== null && nextCheckAt > maxBound) {
-          const target = Math.max(minCooldownFloor, baseAt + randomRangeMs(blockedRange.minMinutes, blockedRange.maxMinutes));
+          const target = minCooldownFloor !== null
+            ? Math.max(minCooldownFloor, baseAt + randomRangeMs(blockedRange.minMinutes, blockedRange.maxMinutes))
+            : baseAt + randomRangeMs(blockedRange.minMinutes, blockedRange.maxMinutes);
           nextCheckAt = Math.min(nextCheckAt, target);
         }
-        if (nextCheckAt !== null && nextCheckAt < minCooldownFloor) {
+        if (minCooldownFloor !== null && nextCheckAt !== null && nextCheckAt < minCooldownFloor) {
           nextCheckAt = minCooldownFloor;
         }
       }
@@ -1502,6 +1525,17 @@ export function createQ1Monitor({
       return { ok: false, error: lastPoolActionError, inPool, poolPaused };
     }
 
+    // Unified single gate for EVERY add entry (legacy loopback, unverified health, changed upstream/key).
+    if (action === 'add') {
+      const addGate = canAddToPoolLocked();
+      if (!addGate.ok) {
+        lastPoolActionError = `${addGate.code}: ${addGate.reason}`;
+        emitLog('warn', `q1 入池已拦截：${lastPoolActionError}`);
+        onChanged();
+        return { ok: false, code: addGate.code, error: lastPoolActionError, inPool, poolPaused };
+      }
+    }
+
     const expectedInPool = action === 'add';
     try {
       await mutateFn([capturedId]);
@@ -1579,30 +1613,31 @@ export function createQ1Monitor({
     const hasFreshWater = lastCockpitManaged === true && isValidOAuthSignal(lastOAuthPoolSignal, at);
 
     if (action === 'add') {
-      const healthyNow = status === 'ok' || status === 'near_miss';
       const hasValidTarget = Boolean(boundAccountId && !accountError && !listAccountsFailed);
-      const liveFp = resolveUpstreamAndKeyAtomic();
-      const fpMatches = Boolean(pendingActionFingerprint && liveFp.ok && liveFp.fingerprint === pendingActionFingerprint);
+      const addGate = canAddToPoolLocked();
+      const fpMatches = Boolean(pendingActionFingerprint && addGate.ok && addGate.live.fingerprint === pendingActionFingerprint);
       const modeAllowsAdd = config.poolMode === 'always_in_pool'
         ? manualPoolPin !== 'out'
         : (manualPoolPin === 'in' || (hasFreshWater && isStandbyNeeded(lastOAuthPoolSignal, config)));
-      if (!healthyNow || !hasValidTarget || legacyNow || !fpMatches || !modeAllowsAdd) {
+      if (!addGate.ok || !hasValidTarget || legacyNow || !fpMatches || !modeAllowsAdd) {
         pendingPoolAction = null;
         pendingActionNextRetryAt = null;
         pendingActionFingerprint = null;
-        if (!fpMatches && healthyNow && !legacyNow) {
+        if (!fpMatches && (status === 'ok' || status === 'near_miss') && !legacyNow) {
           emitLog('info', 'q1 待办移回号池动作已因上游配置或密钥变更作废');
         }
         await persist();
         return;
       }
     } else if (action === 'remove' && status !== 'blocked') {
-      // Non-blocked exit-to-standby retry: cancel if switched to always_in_pool, pinned in, or OAuth needs fallback again.
-      if (
-        config.poolMode === 'always_in_pool' ||
-        manualPoolPin === 'in' ||
-        (hasFreshWater && isStandbyNeeded(lastOAuthPoolSignal, config))
-      ) {
+      // STOP-PATCH #1: positive allowlist for non-blocked exit-to-standby retry.
+      const canReplayExit = (
+        config.poolMode === 'on_demand' &&
+        manualPoolPin !== 'in' &&
+        hasFreshWater &&
+        isOAuthRecoveredEnough(lastOAuthPoolSignal, config)
+      );
+      if (!canReplayExit) {
         pendingPoolAction = null;
         pendingActionNextRetryAt = null;
         pendingActionFingerprint = null;
@@ -1757,14 +1792,14 @@ export function createQ1Monitor({
     return withMutationLock(() => refreshPoolStateLocked({ allowPendingRetry }));
   }
 
-  async function refreshPoolStateIfStale(minIntervalMs = Q1_POOL_REFRESH_THROTTLE_MS) {
+  async function refreshPoolStateIfStale(minIntervalMs = Q1_POOL_REFRESH_THROTTLE_MS, { runPending = true } = {}) {
     await ready;
     if (disposed || !cockpitCli) return { ok: false, skipped: true };
     if ((now() - lastPoolRefreshedAt) < minIntervalMs) return { ok: true, skipped: true, inPool, poolPaused };
     return withMutationLock(async () => {
       if (disposed) return { ok: false, skipped: true };
       if ((now() - lastPoolRefreshedAt) < minIntervalMs) return { ok: true, skipped: true, inPool, poolPaused };
-      return refreshPoolStateLocked({ allowPendingRetry: true });
+      return refreshPoolStateLocked({ allowPendingRetry: Boolean(runPending) });
     });
   }
 
@@ -1888,8 +1923,8 @@ export function createQ1Monitor({
         return { ok: true, ran: false, skipped: 'auto_disabled', reason: 'auto_disabled' };
       }
       if (trigger !== 'manual' && status === 'blocked') {
-        const floor = (lastCheckedAt ?? now()) + config.blockedRetryMinMinutes * MINUTE;
-        if (now() < floor) {
+        const floor = getBlockedCooldownFloor(now());
+        if (floor !== null && now() < floor) {
           return { ok: true, ran: false, skipped: 'blocked_cooldown', reason: 'blocked_cooldown' };
         }
       }
@@ -2327,8 +2362,8 @@ export function createQ1Monitor({
         lastError = safeErr;
         const retryAt = now() + randomRangeMs(errorRetryMinMinutes, errorRetryMaxMinutes);
         if (status === 'blocked') {
-          const minCooldownFloor = (lastCheckedAt ?? now()) + config.blockedRetryMinMinutes * MINUTE;
-          nextCheckAt = Math.max(minCooldownFloor, retryAt);
+          const minCooldownFloor = getBlockedCooldownFloor(now());
+          nextCheckAt = minCooldownFloor !== null ? Math.max(minCooldownFloor, retryAt) : retryAt;
         } else {
           nextCheckAt = retryAt;
         }
@@ -2464,21 +2499,12 @@ export function createQ1Monitor({
       if (disposed) return { success: false, status, inPool, poolPaused, reason: 'disposed' };
       const targetMismatch = checkExpectedAccountId(opts?.expectedAccountId);
       if (targetMismatch) return targetMismatch;
-      if (status !== 'ok' && status !== 'near_miss') {
+      const addGate = canAddToPoolLocked();
+      if (!addGate.ok) {
         return {
           success: false,
-          error: 'Q1_NOT_VERIFIED_HEALTHY',
-          reason: '需先点「立即测智」通过后再入池。',
-          status,
-          inPool,
-          poolPaused,
-        };
-      }
-      if (resolveProviderInfoLive().legacyProxyUrlDetected) {
-        return {
-          success: false,
-          error: 'Q1_NOT_VERIFIED_HEALTHY',
-          reason: 'Cockpit q1 仍指向本地回环地址，请先改回真实上游后再入池。',
+          error: addGate.code,
+          reason: addGate.reason,
           status,
           inPool,
           poolPaused,
@@ -2624,6 +2650,9 @@ export function createQ1Monitor({
       };
       if (config.poolMode !== 'on_demand') {
         lastCadenceTier = currentCadence().tier;
+        if (pendingPoolAction) {
+          await processPendingPoolActionLocked();
+        }
         return { ok: true, skipped: 'not_on_demand', action: 'none', inPool, poolPaused };
       }
       if (listAccountsFailed) {
@@ -2665,6 +2694,37 @@ export function createQ1Monitor({
             const rec = reconcileCadenceTransitionLocked(prevTier, { allowPrecheck: false });
             if (rec.changed) await persist();
             return { ok: true, action: 'enter_backoff', inPool, poolPaused };
+          }
+          const providerInfo = resolveProviderInfoLive();
+          const addGate = canAddToPoolLocked(providerInfo);
+          if (!addGate.ok) {
+            if (addGate.code === 'LEGACY_PROXY_URL') {
+              reconcileCadenceTransitionLocked(prevTier, { allowPrecheck: false });
+              await persist();
+              onChanged();
+              return { ok: false, action: 'legacy_proxy_blocked', inPool, poolPaused, error: addGate.reason };
+            }
+            if (addGate.code === 'STALE_HEALTH_FINGERPRINT') {
+              status = 'unknown';
+              lastSummary = null;
+              lastHealthyCheckedAt = null;
+              lastHealthyFingerprint = null;
+              pendingPoolAction = null;
+              pendingActionNextRetryAt = null;
+              pendingActionFingerprint = null;
+              const atFp = now();
+              reconcileCadenceTransitionLocked(prevTier, { allowPrecheck: false });
+              if (!inFlight && (unknownCheckTriggeredAt === 0 || (atFp - unknownCheckTriggeredAt) >= UNKNOWN_PROBE_THROTTLE_MS)) {
+                unknownCheckTriggeredAt = atFp;
+                shouldTriggerProbe = true;
+                probeTriggerName = 'standby_probe';
+                probeExpectedEpoch = stateEpoch;
+                emitLog('info', 'q1 上游配置或密钥已变化，已重置为待检测并触发测智，通过后再入池');
+              }
+              await persist();
+              onChanged();
+              return { ok: true, action: shouldTriggerProbe ? 'probe_triggered' : 'probe_throttled', inPool, poolPaused };
+            }
           }
           const at = now();
           const cliffStaleMs = config.cliffFreshnessMaxMinutes * MINUTE;
@@ -2767,7 +2827,10 @@ export function createQ1Monitor({
         return { ok: false, action: 'exit_failed', inPool, poolPaused, error: res.error };
       }
 
-      // 4. No pool action -> reconcile adaptive cadence transition (zero jitter when tier unchanged).
+      // 4. No pool action -> reconcile adaptive cadence transition & run eligible pending retry under fresh watermark.
+      if (pendingPoolAction) {
+        await processPendingPoolActionLocked();
+      }
       const rec = reconcileCadenceTransitionLocked(prevTier, { allowPrecheck: true });
       if (rec.triggeredPrecheck) {
         shouldTriggerProbe = true;
@@ -2831,14 +2894,18 @@ export function createQ1Monitor({
       const prevConfig = config;
       const prevSource = upstreamSource;
       const prevEffectiveId = boundAccountId || accountId;
+      const prevEffectiveUpstream = resolveUpstreamAndKeyAtomic();
       config = sanitizeQ1Config(patch, config);
       if (patch && typeof patch === 'object' && typeof patch.upstreamBaseUrl === 'string') {
         upstreamSource = config.upstreamBaseUrl ? 'manual' : 'auto';
       }
+      const nextEffectiveUpstream = resolveUpstreamAndKeyAtomic();
       const accountConfigChanged = config.accountId !== prevConfig.accountId;
       const modelChanged = config.model !== prevConfig.model;
       const poolModeChanged = config.poolMode !== prevConfig.poolMode;
       const upstreamChanged = config.upstreamBaseUrl !== prevConfig.upstreamBaseUrl || upstreamSource !== prevSource;
+      const effectiveUpstreamChanged = prevEffectiveUpstream.ok !== nextEffectiveUpstream.ok ||
+        prevEffectiveUpstream.endpoint !== nextEffectiveUpstream.endpoint;
       const enabledChanged = config.enabled !== prevConfig.enabled;
       const anyConfigChanged = upstreamChanged || JSON.stringify(config) !== JSON.stringify(prevConfig);
 
@@ -2865,8 +2932,9 @@ export function createQ1Monitor({
         manualPoolPin = null;
         standbyEnteredAt = null;
       }
-      if (modelChanged || upstreamChanged || effectiveAccountChanged) {
+      if (modelChanged || effectiveUpstreamChanged || effectiveAccountChanged) {
         status = 'unknown';
+        lastSummary = null;
         lastHealthyCheckedAt = null;
         lastHealthyFingerprint = null;
         pendingPoolAction = null;
@@ -2876,12 +2944,12 @@ export function createQ1Monitor({
       if (anyConfigChanged) {
         stateEpoch += 1;
       }
-      if (cadenceChanged && (nextCheckAt !== null || lastCheckedAt !== null)) {
+      if (cadenceChanged && (nextCheckAt !== null || lastCheckedAt !== null || blockedAt !== null)) {
         const at = now();
         const nextCadence = currentCadence();
         lastCadenceTier = nextCadence.tier;
         if (status === 'blocked') {
-          const baseAt = lastCheckedAt ?? at;
+          const baseAt = lastCheckedAt ?? blockedAt ?? at;
           const minCooldownFloor = baseAt + config.blockedRetryMinMinutes * MINUTE;
           const blockedRange = getBlockedRetryRange(config, nextCadence);
           nextCheckAt = Math.max(minCooldownFloor, baseAt + randomRangeMs(blockedRange.minMinutes, blockedRange.maxMinutes));
@@ -2915,37 +2983,47 @@ export function createQ1Monitor({
         await refreshPoolStateLocked({ allowPendingRetry: true });
       }
 
-      // P1-9: switching back to always_in_pool re-adds healthy account immediately (or queues retry with fingerprint).
+      // P1-9 & STOP-PATCH #4: switching back to always_in_pool only re-adds if unified add gate passes.
       if (
         poolModeChanged &&
         config.poolMode === 'always_in_pool' &&
         config.enabled !== false &&
-        (status === 'ok' || status === 'near_miss') &&
         boundAccountId &&
         !accountError &&
         !listAccountsFailed &&
-        !resolveProviderInfoLive().legacyProxyUrlDetected &&
         manualPoolPin !== 'out' &&
         inPool === false
       ) {
-        const liveFp = resolveUpstreamAndKeyAtomic();
-        const addRes = await performPoolMutationLocked('add', boundAccountId, '切回常驻池内模式，健康 q1 自动入池');
-        if (addRes.ok) {
-          stateEpoch += 1;
-          pendingPoolAction = null;
-          pendingActionNextRetryAt = null;
-          pendingActionFingerprint = null;
-          standbyEnteredAt = null;
-          const enterMsg = `已切回常驻池内模式，健康 q1 已自动入池（${formatShortQ1AccountId(boundAccountId)}）`;
-          emitLog('pool', enterMsg);
-          appendHistory({ kind: 'pool', status, outcome: 'always_in_pool_entered', inPool, message: enterMsg });
+        const addGate = canAddToPoolLocked();
+        if (!addGate.ok) {
+          if (addGate.code === 'STALE_HEALTH_FINGERPRINT') {
+            status = 'unknown';
+            lastSummary = null;
+            lastHealthyCheckedAt = null;
+            lastHealthyFingerprint = null;
+            pendingPoolAction = null;
+            pendingActionNextRetryAt = null;
+            pendingActionFingerprint = null;
+          }
         } else {
-          pendingPoolAction = 'add';
-          pendingActionNextRetryAt = now() + PENDING_ACTION_RETRY_MS;
-          pendingActionFingerprint = liveFp.ok ? liveFp.fingerprint : null;
-          const errMsg = `已切回常驻池内模式，但入池失败（2m 后重试）：${addRes.error}`;
-          emitLog('warn', errMsg);
-          appendHistory({ kind: 'warn', status, outcome: 'always_in_pool_enter_failed', inPool, message: errMsg });
+          const addRes = await performPoolMutationLocked('add', boundAccountId, '切回常驻池内模式，健康 q1 自动入池');
+          if (addRes.ok) {
+            stateEpoch += 1;
+            pendingPoolAction = null;
+            pendingActionNextRetryAt = null;
+            pendingActionFingerprint = null;
+            standbyEnteredAt = null;
+            const enterMsg = `已切回常驻池内模式，健康 q1 已自动入池（${formatShortQ1AccountId(boundAccountId)}）`;
+            emitLog('pool', enterMsg);
+            appendHistory({ kind: 'pool', status, outcome: 'always_in_pool_entered', inPool, message: enterMsg });
+          } else {
+            pendingPoolAction = 'add';
+            pendingActionNextRetryAt = now() + PENDING_ACTION_RETRY_MS;
+            pendingActionFingerprint = addGate.live.fingerprint;
+            const errMsg = `已切回常驻池内模式，但入池失败（2m 后重试）：${addRes.error}`;
+            emitLog('warn', errMsg);
+            appendHistory({ kind: 'warn', status, outcome: 'always_in_pool_enter_failed', inPool, message: errMsg });
+          }
         }
       }
 

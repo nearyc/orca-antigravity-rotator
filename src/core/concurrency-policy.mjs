@@ -535,6 +535,7 @@ function summarizeQ1(state) {
 
   let iqStatus = 'unknown';
   if (statusBlocked) iqStatus = 'blocked';
+  else if (q1Snap.status === 'unknown') iqStatus = 'unknown';
   else if (lastSummary?.outcome === 'near_miss' || q1Snap.status === 'near_miss') iqStatus = 'near_miss';
   else if (lastSummary?.outcome === 'inconclusive' || (validSamples !== null && validSamples <= 0)) iqStatus = 'unknown';
   else if ((validSamples !== null && validSamples > 0) || (lastSummary && Number.isFinite(lastSummary.hitRate)) || q1Snap.status === 'ok') {

@@ -3975,6 +3975,27 @@ test('q1-health-matrix: 4-cell truth table for Codex pool vs q1 fallback and ind
   });
   assert.equal(nonManagedCritical.health, 'critical');
 
+  // STOP-PATCH #6: summarizeQ1 MUST respect status='unknown' even if stale lastSummary exists (must NOT infer ok or suppress critical!)
+  const unknownStaleSummary = evaluatePoolMonitor({
+    codexState: makeState([makeAccount('c1', 0, 0, { planType: 'plus' })], {
+      cockpitManaged: true,
+      q1: {
+        poolMode: 'on_demand',
+        status: 'unknown',
+        inPool: false,
+        standbyReady: false,
+        accountId: 'codex_apikey_demo1',
+        legacyProxyUrlDetected: false,
+        lastCheckedAt: BASE_NOW,
+        lastSummary: { outcome: 'pass', totalValid: 10, totalDegraded: 0, hitRate: 1 },
+      },
+    }),
+    antigravityState: agyOk,
+    now: BASE_NOW,
+  });
+  assert.equal(unknownStaleSummary.platforms.codex.q1.status, 'unknown');
+  assert.equal(unknownStaleSummary.health, 'critical');
+
   // ① Pool normal + q1 blocked -> healthy (retains highlight warning)
   const cNormalBlocked = evaluatePoolMonitor({
     codexState: makeState([makeAccount('c1', 80, 80, { planType: 'plus' })], { q1: q1Blocked }),

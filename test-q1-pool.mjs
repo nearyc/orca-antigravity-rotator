@@ -1681,8 +1681,7 @@ test('on_demand 7 & 8: manualUnblock pins in pool against auto-exit; returnToSta
     storage: makeMemoryStorage({
       'codex-q1-state': {
         boundAccountId: keyId,
-        status: 'ok',
-        lastCheckedAt: clock - 5 * MIN,
+        status: 'unknown',
         upstreamSource: 'manual',
         config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1', enterMaxUsableOAuth: 1, exitMinUsableOAuth: 3 },
       },
@@ -1693,9 +1692,11 @@ test('on_demand 7 & 8: manualUnblock pins in pool against auto-exit; returnToSta
     resolveApiKey: () => 'demo-key',
     now: () => clock,
     minStandbyDwellMs: 0,
+    runBatch: async () => Array.from({ length: 5 }, () => ({ prediction: 'gpt-6.3-astra', firstByteMs: 80 })),
   });
   t.after(() => monitor.dispose());
   await monitor.ready;
+  await monitor.runCheck({ manual: true });
 
   // Establish managed=true OAuth signal first so standbyReady is true when out of pool (P1-8)
   await monitor.syncStandbyWithOAuthPool({
@@ -1929,8 +1930,7 @@ test('Guard 2 (cliff freshness > 90m) & Guard 3 (blocked cooldown follows sleep 
     storage: makeMemoryStorage({
       'codex-q1-state': {
         boundAccountId: key1,
-        status: 'ok',
-        lastCheckedAt: clock - 100 * MIN, // > 90m stale
+        status: 'unknown',
         upstreamSource: 'manual',
         config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' },
       },
@@ -1947,6 +1947,9 @@ test('Guard 2 (cliff freshness > 90m) & Guard 3 (blocked cooldown follows sleep 
   });
   t.after(() => mon1.dispose());
   await mon1.ready;
+  // Establish verified health fingerprint, then age clock past 90m!
+  await mon1.runCheck({ manual: true });
+  clock += 100 * MIN;
 
   // usable === 1 & stale > 90m -> defers add, triggers fast probe, then enters after pass!
   const cliff1 = await mon1.syncStandbyWithOAuthPool({
@@ -1955,19 +1958,19 @@ test('Guard 2 (cliff freshness > 90m) & Guard 3 (blocked cooldown follows sleep 
   assert.equal(cliff1.action, 'cliff_probe_triggered');
   assert.equal(mon1.snapshot().inPool, false);
   await new Promise((r) => setTimeout(r, 25));
-  assert.ok(probeCount1 >= 1);
+  assert.ok(probeCount1 >= 2);
   assert.equal(mon1.snapshot().inPool, true);
 
   // usable === 0 & stale > 90m -> adds IMMEDIATELY to prevent starvation + triggers recheck; degraded removes!
   const key0 = 'codex_apikey_cliff_0';
   const cli0 = makeFakePoolCli({ accounts: [{ id: key0, email: 'k0', plan: 'API_KEY', tags: '' }], initialMembers: [] });
   let recheckCount = 0;
+  let cliffMode = 'pass';
   const mon0 = createQ1Monitor({
     storage: makeMemoryStorage({
       'codex-q1-state': {
         boundAccountId: key0,
-        status: 'ok',
-        lastCheckedAt: clock - 120 * MIN,
+        status: 'unknown',
         upstreamSource: 'manual',
         config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' },
       },
@@ -1978,12 +1981,16 @@ test('Guard 2 (cliff freshness > 90m) & Guard 3 (blocked cooldown follows sleep 
     resolveApiKey: () => 'demo-key',
     now: () => clock,
     runBatch: async () => {
+      if (cliffMode === 'pass') return Array.from({ length: 5 }, () => ({ prediction: 'gpt-6.3-astra', firstByteMs: 80 }));
       recheckCount += 1;
       return Array.from({ length: 5 }, () => ({ prediction: 'gpt-5.6-luna', firstByteMs: 80 }));
     },
   });
   t.after(() => mon0.dispose());
   await mon0.ready;
+  await mon0.runCheck({ manual: true });
+  clock += 120 * MIN;
+  cliffMode = 'bad';
   const cliff0 = await mon0.syncStandbyWithOAuthPool({
     cockpitManaged: true, fresh: true, totalOAuthPoolCount: 16, usableOAuthCount: 0, remainingFiveHourTokens: 0, totalFiveHourCapTokens: 384_000_000,
   });
@@ -2383,4 +2390,193 @@ test('R2 P1-4, P1-5, P1-6, P1-7, P1-8, P1-9: inconclusive freshness, config inva
   await monDel.ready;
   assert.equal(monDel.snapshot().accountId, null);
   assert.equal(monDel.snapshot().accountError, 'CONFIGURED_ACCOUNT_NOT_FOUND');
+});
+
+test('STOP-PATCH #1..#8: positive remove allowlist, Pro 9% weekly usable, unified add gate, blockedAt anchor, same-upstream block preserve, unknown clears lastSummary, read-only rebind before exit', async (t) => {
+  let clock = NOW;
+  const keyA = 'codex_apikey_sp_a';
+  const keyB = 'codex_apikey_sp_b';
+
+  // #1: Non-blocked remove pending MUST be revoked when restarting without fresh recovered OAuth watermark
+  const cliNoRem = makeFakePoolCli({ accounts: [{ id: keyA, email: 'a', plan: 'API_KEY', tags: '' }], initialMembers: [keyA] });
+  const monNoRem = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: keyA,
+        status: 'ok',
+        pendingPoolAction: 'remove',
+        upstreamSource: 'manual',
+        config: { enabled: true, poolMode: 'on_demand', upstreamBaseUrl: 'https://api.example.com/v1' },
+      },
+    }),
+    cockpitCli: cliNoRem,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => clock,
+  });
+  t.after(() => monNoRem.dispose());
+  await monNoRem.ready;
+  assert.equal(monNoRem.snapshot().pendingPoolAction, null);
+  assert.equal(cliNoRem.calls.filter((c) => c.op === 'removeApiServiceMembers').length, 0);
+
+  // #3: Two weekly-only Pro 200 accounts each at 9% weekly remaining -> usable=2 (NO hardcoded >=10% cutoff!)
+  const proTwo = buildOAuthStandbySignal({
+    cockpitManaged: true,
+    raw: {
+      accounts: [
+        { id: 'pro_a', planType: 'pro', tags: [] },
+        { id: 'pro_b', planType: 'pro', tags: [] },
+      ],
+    },
+    rankedAccounts: [
+      { id: 'pro_a', valid: true, low: true, fiveHour: { valid: false, remaining: null }, weekly: { valid: true, remaining: 9 } },
+      { id: 'pro_b', valid: true, low: true, fiveHour: { valid: false, remaining: null }, weekly: { valid: true, remaining: 9 } },
+    ],
+    localAccessState: { accountIds: ['pro_a', 'pro_b'] },
+    checkedAt: clock,
+    at: clock,
+  });
+  assert.equal(proTwo.fresh, true);
+  assert.equal(proTwo.totalOAuthPoolCount, 2);
+  assert.equal(proTwo.usableOAuthCount, 2);
+  assert.ok(proTwo.remainingFiveHourTokens > 0);
+
+  // #4: Unified add gate blocks legacy loopback (even usable === 0) AND external upstream change before switch to always_in_pool
+  const tmpDir = mkdtempSync(join(tmpdir(), 'rotator-q1-sp4-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const providersFile = join(tmpDir, 'codex_model_providers.json');
+  writeFileSync(providersFile, JSON.stringify([
+    { name: 'q1', baseUrl: 'https://old.example.com/v1', apiKeys: [{ apiKey: 'k1' }] },
+  ]));
+  const cliGate = makeFakePoolCli({ accounts: [{ id: keyA, email: 'a', plan: 'API_KEY', tags: '' }], initialMembers: [] });
+  const monGate = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: keyA,
+        status: 'unknown',
+        config: { enabled: true, poolMode: 'on_demand' },
+      },
+    }),
+    cockpitCli: cliGate,
+    providersPath: providersFile,
+    localAccessPath: null,
+    now: () => clock,
+    runBatch: async () => Array.from({ length: 5 }, () => ({ prediction: 'gpt-6.3-astra', firstByteMs: 80 })),
+  });
+  t.after(() => monGate.dispose());
+  await monGate.ready;
+  await monGate.runCheck({ manual: true });
+  assert.equal(monGate.snapshot().status, 'ok');
+
+  // Switch Cockpit q1 to legacy loopback -> even usable === 0 MUST NOT add!
+  writeFileSync(providersFile, JSON.stringify([
+    { name: 'q1', baseUrl: 'http://127.0.0.1:28473/v1', apiKeys: [{ apiKey: 'k1' }] },
+  ]));
+  const legacyBlock = await monGate.syncStandbyWithOAuthPool({
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 16, usableOAuthCount: 0, remainingFiveHourTokens: 0, totalFiveHourCapTokens: 384_000_000,
+  });
+  assert.equal(legacyBlock.action, 'legacy_proxy_blocked');
+  assert.equal(cliGate.calls.filter((c) => c.op === 'addApiServiceMembers').length, 0);
+
+  // Switch Cockpit q1 to a NEW non-loopback upstream -> switching to always_in_pool MUST NOT add (resets to unknown + clears lastSummary)!
+  writeFileSync(providersFile, JSON.stringify([
+    { name: 'q1', baseUrl: 'https://new.example.com/v1', apiKeys: [{ apiKey: 'k1' }] },
+  ]));
+  await monGate.setConfig({ poolMode: 'always_in_pool' });
+  assert.equal(monGate.snapshot().status, 'unknown');
+  assert.equal(monGate.snapshot().lastSummary, null);
+  assert.equal(cliGate.calls.filter((c) => c.op === 'addApiServiceMembers').length, 0);
+
+  // #5: Manual block BEFORE first check anchors cooldown to blockedAt (triggers auto retest once expired!);
+  //     Setting manual upstreamBaseUrl equal to auto-resolved URL preserves blocked & pending remove!
+  writeFileSync(providersFile, JSON.stringify([
+    { name: 'q1', baseUrl: 'https://same.example.com/v1', apiKeys: [{ apiKey: 'k-same' }] },
+  ]));
+  let remFail = true;
+  let autoCheckCount = 0;
+  const cliBlk5 = {
+    async listAccounts() { return [{ id: keyA, email: 'a', plan: 'API_KEY', tags: '' }]; },
+    members: new Set([keyA]),
+    async listApiServiceMembers() { return [{ accountId: keyA, mode: 'codex', paused: false }]; },
+    async addApiServiceMembers() { return { ok: true }; },
+    async removeApiServiceMembers() { if (remFail) throw new Error('REM_FAIL'); return { ok: true }; },
+  };
+  const monBlk5 = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: keyA,
+        status: 'blocked',
+        blockedAt: clock,
+        nextCheckAt: clock + 120 * MIN,
+        pendingPoolAction: 'remove',
+        config: { enabled: true, poolMode: 'on_demand', blockedRetryMinMinutes: 120, blockedRetryMaxMinutes: 180 },
+      },
+    }),
+    cockpitCli: cliBlk5,
+    providersPath: providersFile,
+    localAccessPath: null,
+    now: () => clock,
+    random: () => 0,
+    runBatch: async () => { autoCheckCount += 1; return Array.from({ length: 5 }, () => ({ prediction: 'gpt-6.3-astra', firstByteMs: 80 })); },
+  });
+  t.after(() => monBlk5.dispose());
+  await monBlk5.ready;
+  // Save manual upstream identical to auto-resolved URL -> preserves blocked & pending remove!
+  await monBlk5.setConfig({ upstreamBaseUrl: 'https://same.example.com/v1' });
+  assert.equal(monBlk5.snapshot().status, 'blocked');
+  assert.equal(monBlk5.snapshot().pendingPoolAction, 'remove');
+  // Advance past blockedAt + 120m -> auto retest fires (NOT stuck forever!)
+  clock += 121 * MIN;
+  await monBlk5.runTick();
+  assert.ok(autoCheckCount >= 1);
+
+  // #6: Changing model resets status='unknown' AND clears lastSummary
+  await monBlk5.setConfig({ model: 'gpt-6.5-alt' });
+  assert.equal(monBlk5.snapshot().status, 'unknown');
+  assert.equal(monBlk5.snapshot().lastSummary, null);
+
+  // #8: Cockpit backup switches A -> B; read-only refreshPoolStateIfStale(..., { runPending: false }) rebinds B BEFORE syncStandbyWithOAuthPool exits (NEVER removes A!)
+  const memberAB = new Set([keyA, keyB]);
+  const removedIds = [];
+  let activeBackup = keyB;
+  const cliAB = {
+    async listAccounts() {
+      return [
+        { id: keyA, email: 'a', plan: 'API_KEY', tags: '' },
+        { id: keyB, email: 'b', plan: 'API_KEY', tags: '' },
+      ];
+    },
+    async listApiServiceMembers() { return [...memberAB].map((id) => ({ accountId: id, mode: 'codex', paused: false })); },
+    async addApiServiceMembers(ids) { for (const id of ids) memberAB.add(id); return { ok: true }; },
+    async removeApiServiceMembers(ids) { for (const id of ids) { removedIds.push(id); memberAB.delete(id); } return { ok: true }; },
+  };
+  const monAB = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: keyA,
+        status: 'ok',
+        pendingPoolAction: 'remove',
+        upstreamSource: 'manual',
+        config: { enabled: true, poolMode: 'on_demand', upstreamBaseUrl: 'https://api.example.com/v1' },
+      },
+    }),
+    cockpitCli: cliAB,
+    loadLocalAccess: () => ({ customRoutingRules: [{ accountId: activeBackup, isBackup: true }] }),
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => clock,
+    minStandbyDwellMs: 0,
+  });
+  t.after(() => monAB.dispose());
+  await monAB.ready;
+  // Simulate controller 2-step sequence: read-only refresh first, then syncStandbyWithOAuthPool
+  await monAB.refreshPoolStateIfStale(0, { runPending: false });
+  assert.equal(monAB.snapshot().boundAccountId, keyB);
+  assert.equal(monAB.snapshot().pendingPoolAction, null);
+  await monAB.syncStandbyWithOAuthPool({
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 16, usableOAuthCount: 16, remainingFiveHourTokens: 320_000_000, totalFiveHourCapTokens: 384_000_000,
+  });
+  assert.equal(removedIds.includes(keyA), false, 'must NEVER remove old account A after rebinding to B');
 });

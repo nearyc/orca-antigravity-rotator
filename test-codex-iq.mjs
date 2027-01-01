@@ -481,6 +481,8 @@ test('panel/index.html inline script parses cleanly, has unique IDs, and include
   assert.doesNotMatch(html, /codex-q1-(enter|exit)-5h/);
   assert.match(html, /parseStrictNumber/);
   assert.match(html, /q1FormDirty/);
+  assert.match(html, /q1PoolModeBaseline/);
+  assert.match(html, /syncQ1ModeUi/);
   assert.match(html, /expectedAccountId/);
   assert.match(html, /需先点「立即测智」通过后再入池/);
   for (const [, code] of scriptMatches) {

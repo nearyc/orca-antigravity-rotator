@@ -155,7 +155,7 @@ export function buildOAuthStandbySignal({
 
     const isUsable = spec.hasFiveHourLimit
       ? (item.fiveHour.remaining > 0 && item.weekly.remaining > 0 && !item.low)
-      : (item.weekly.remaining > 0 && item.weekly.remaining >= 10);
+      : (item.weekly.remaining > 0);
     if (isUsable) usableOAuth.push(enriched);
   }
 
@@ -1719,6 +1719,12 @@ export function createCodexController(orca, {
     return exclusive(async () => {
       await ready;
       syncConfigState();
+      // STOP-PATCH #2: revoke stale OAuth watermark immediately when leaving managed mode (before readAccounts!).
+      if (!isCockpitManaged() && q1Monitor?.syncStandbyWithOAuthPool) {
+        try {
+          await q1Monitor.syncStandbyWithOAuthPool({ cockpitManaged: false, fresh: false });
+        } catch { /* Non-fatal */ }
+      }
       if (prefs.fallbackOrigin?.kind === 'openai-relay' && isOriginStillActive(prefs.fallbackOrigin, configState) && !relay.status().running) {
         const updatedOrigin = await ensureRelayForActiveOrigin(prefs.fallbackOrigin, prefs.fallbackBaseUrl);
         if (updatedOrigin !== prefs.fallbackOrigin && !disposed) {
@@ -1728,7 +1734,12 @@ export function createCodexController(orca, {
       if (disposed) return;
       const readOk = await readAccounts(true, forceQuota);
       if (disposed) return;
-      // P1-1 & P1-2: ALWAYS feed current OAuth watermark (or fresh=false) BEFORE pending retries!
+      // STOP-PATCH #8: Step 1 -> read-only refresh target binding & membership; Step 2 -> sync fresh OAuth watermark & run controlled writes/retries.
+      if (readOk && isCockpitManaged() && q1Monitor?.refreshPoolStateIfStale) {
+        try {
+          await q1Monitor.refreshPoolStateIfStale(forceQuota ? 0 : 15_000, { runPending: false });
+        } catch { /* Non-fatal; q1Monitor already records sanitized errors. */ }
+      }
       if (q1Monitor?.syncStandbyWithOAuthPool) {
         try {
           const managedNow = isCockpitManaged();
@@ -1754,11 +1765,6 @@ export function createCodexController(orca, {
         } catch { /* Non-fatal; never stalls main refresh loop. */ }
       }
       if (!readOk) return;
-      if (!disposed && q1Monitor?.refreshPoolStateIfStale) {
-        try {
-          await q1Monitor.refreshPoolStateIfStale(forceQuota ? 0 : 15_000);
-        } catch { /* Non-fatal; q1Monitor already records sanitized errors. */ }
-      }
       if (checkAuto && prefs.autoRedeemExpiringCredit && !saving && !disposed) {
         const atRedeem = now();
         const rankedForCredits = rankAccounts(raw, atRedeem, rankingOptions());
@@ -2249,7 +2255,16 @@ export function createCodexController(orca, {
   }
 
   return {
-    read: async () => { await ready; syncConfigState(); return snapshot(); },
+    read: async () => {
+      await ready;
+      syncConfigState();
+      if (!isCockpitManaged() && q1Monitor?.syncStandbyWithOAuthPool) {
+        try {
+          await q1Monitor.syncStandbyWithOAuthPool({ cockpitManaged: false, fresh: false });
+        } catch { /* Non-fatal */ }
+      }
+      return snapshot();
+    },
     refresh,
     manualSelect,
     manualSetProvider,

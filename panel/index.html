@@ -1832,6 +1832,7 @@
   let codexPending = null;
   let codexNoticeId = 0;
   let q1FormDirty = false;
+  let q1PoolModeBaseline = null;
   let lastSyncedFallbackProvider = null;
   let lastSyncedFallbackBaseUrl = null;
   let lastSyncedFallbackModel = null;
@@ -5202,9 +5203,11 @@
         setIfIdle('codex-q1-model', q1Cfg.model);
         populateQ1AccountSelect($('codex-q1-settings-account'), state.q1, blocked);
         const poolModeSel = $('codex-q1-pool-mode');
+        const nextModeVal = q1Cfg.poolMode === 'always_in_pool' ? 'always_in_pool' : 'on_demand';
+        q1PoolModeBaseline = nextModeVal;
         if (poolModeSel) {
           poolModeSel.disabled = blocked;
-          if (document.activeElement !== poolModeSel) poolModeSel.value = q1Cfg.poolMode === 'always_in_pool' ? 'always_in_pool' : 'on_demand';
+          if (document.activeElement !== poolModeSel) poolModeSel.value = nextModeVal;
         }
         const fmtYiField = (tokens, fallback) => {
           const v = Number.isFinite(tokens) && tokens >= 0 ? tokens : fallback;
@@ -7005,11 +7008,18 @@
     if (settingsChk) settingsChk.checked = checked;
     void codexAction('codex.q1ConfigSet', { enabled: checked }, checked ? '已开启 q1 自动移入移出。' : '已关闭 q1 自动移入移出。');
   });
-  $('codex-q1-mode-ondemand').addEventListener('click', () => {
-    void codexAction('codex.q1ConfigSet', { poolMode: 'on_demand' }, '已切换为按需兜底模式（见底入池）。');
+  const syncQ1ModeUi = (nextMode) => {
+    q1PoolModeBaseline = nextMode;
+    const sel = $('codex-q1-pool-mode');
+    if (sel) sel.value = nextMode;
+  };
+  $('codex-q1-mode-ondemand').addEventListener('click', async () => {
+    const res = await codexAction('codex.q1ConfigSet', { poolMode: 'on_demand' }, '已切换为按需兜底模式（见底入池）。');
+    if (res?.success) syncQ1ModeUi('on_demand');
   });
-  $('codex-q1-mode-always').addEventListener('click', () => {
-    void codexAction('codex.q1ConfigSet', { poolMode: 'always_in_pool' }, '已切换为常驻池内模式（仅降智移出）。');
+  $('codex-q1-mode-always').addEventListener('click', async () => {
+    const res = await codexAction('codex.q1ConfigSet', { poolMode: 'always_in_pool' }, '已切换为常驻池内模式（仅降智移出）。');
+    if (res?.success) syncQ1ModeUi('always_in_pool');
   });
   $('codex-q1-return-standby').addEventListener('click', () => {
     void codexAction('codex.q1ReturnToStandby', { expectedAccountId: codexState?.q1?.accountId ?? null }, '已将 q1 退回池外健康待命。');
@@ -7135,19 +7145,23 @@
     }
     const upstreamVal = $('codex-q1-upstream').value.trim();
     const accountIdVal = $('codex-q1-settings-account').value;
+    const formPoolMode = $('codex-q1-pool-mode').value;
     const payload = {
       enabled: $('codex-q1-enabled').checked,
       accountId: accountIdVal,
-      poolMode: $('codex-q1-pool-mode').value,
       adaptiveCadence: $('codex-q1-adaptive-cadence').checked,
       autoScaleSmallPool: $('codex-q1-auto-scale').checked,
       model: $('codex-q1-model').value.trim(),
       upstreamBaseUrl: upstreamVal,
     };
+    if (q1PoolModeBaseline !== null && formPoolMode !== q1PoolModeBaseline) {
+      payload.poolMode = formPoolMode;
+    }
     for (const [k, r] of parsedFields) payload[k] = r.value;
     const res = await codexAction('codex.q1ConfigSet', payload, 'q1 设置已保存。');
     if (res?.success) {
       q1FormDirty = false;
+      if (payload.poolMode) q1PoolModeBaseline = payload.poolMode;
       const cardInput = $('codex-q1-card-upstream');
       if (cardInput) cardInput.value = upstreamVal;
       const cardSel = $('codex-q1-account-select');
