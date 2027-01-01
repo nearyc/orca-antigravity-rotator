@@ -3914,11 +3914,46 @@ test('q1-health-matrix: 4-cell truth table for Codex pool vs q1 fallback and ind
   assert.equal(hasHealthyQ1Fallback({ poolMode: 'on_demand', status: 'ok', inPool: true, poolPaused: true, poolRoutable: false, legacyProxyUrlDetected: false, gptBlocked: false }), false);
   assert.equal(hasHealthyQ1Fallback({ poolMode: 'always_in_pool', status: 'ok', inPool: false, standbyReady: true, legacyProxyUrlDetected: false, gptBlocked: false }), false);
   const standbySummary = summarizePlatformPool('codex', makeState([makeAccount('c1', 10, 80, { planType: 'plus' })], {
-    q1: { poolMode: 'on_demand', status: 'ok', inPool: false, standbyReady: true, standbyState: 'standby', accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: false, lastCheckedAt: BASE_NOW },
+    q1: {
+      poolMode: 'on_demand',
+      status: 'ok',
+      inPool: false,
+      standbyReady: true,
+      standbyState: 'standby',
+      accountId: 'codex_apikey_demo1',
+      legacyProxyUrlDetected: false,
+      lastCheckedAt: BASE_NOW,
+      cadence: {
+        enabled: true,
+        tier: 'sleep',
+        label: '极度充裕',
+        minMinutes: 240,
+        maxMinutes: 360,
+        reason: '5h 可用 3.29亿 ≥ 2亿',
+        scaledForSmallPool: false,
+        effectiveThresholds: { totalOAuthPoolCount: 16, totalFiveHourCapTokens: 384_000_000, enterUsable: 1, exitUsable: 3, warnUsable: 2, enterTokens: 25_000_000, exitTokens: 75_000_000, warnTokens: 80_000_000, sleepTokens: 200_000_000 },
+      },
+      oauthSignal: {
+        totalOAuthPoolCount: 16,
+        usableOAuthCount: 15,
+        remainingFiveHourTokens: 329_000_000,
+        totalFiveHourCapTokens: 384_000_000,
+        email: 'secret@example.com',
+        accountId: 'should-be-stripped',
+      },
+    },
   }), BASE_NOW);
   assert.equal(standbySummary.q1.standbyState, 'standby');
   assert.equal(standbySummary.q1.standbyReady, true);
   assert.equal(standbySummary.q1.summary, '健康待命（池外，见底自动入池）');
+  assert.equal(standbySummary.q1.cadence?.tier, 'sleep');
+  assert.equal(standbySummary.q1.cadence?.scaledForSmallPool, false);
+  assert.deepEqual(standbySummary.q1.oauthSignal, {
+    totalOAuthPoolCount: 16,
+    usableOAuthCount: 15,
+    remainingFiveHourTokens: 329_000_000,
+    totalFiveHourCapTokens: 384_000_000,
+  });
   const standbyHealth = evaluatePoolMonitor({
     codexState: makeState([makeAccount('c1', 10, 80, { planType: 'plus' })], {
       q1: { poolMode: 'on_demand', status: 'ok', inPool: false, standbyReady: true, standbyState: 'standby', accountId: 'codex_apikey_demo1', legacyProxyUrlDetected: false, lastCheckedAt: BASE_NOW },

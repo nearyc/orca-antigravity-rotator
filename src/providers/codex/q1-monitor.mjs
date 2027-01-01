@@ -32,21 +32,48 @@ const SAFE_ACCOUNT_ID_RE = /^[\w.-]{1,160}$/;
 export const DEFAULT_Q1_CONFIG = Object.freeze({
   enabled: true,
   poolMode: 'on_demand',
+  autoScaleSmallPool: true,
   enterMaxUsableOAuth: 1,
-  enterFiveHourPct: 10,
+  enterMaxFiveHourTokens: 25_000_000,
   exitMinUsableOAuth: 3,
-  exitFiveHourPct: 20,
+  exitMinFiveHourTokens: 75_000_000,
   minStandbyDwellMs: DEFAULT_STANDBY_DWELL_MS,
+  adaptiveCadence: true,
+  intervalMinMinutes: 30,
+  intervalMaxMinutes: 50,
+  cadenceWarnMaxUsableOAuth: 2,
+  cadenceWarnFiveHourTokens: 80_000_000,
+  cadenceWarnMinMinutes: 45,
+  cadenceWarnMaxMinutes: 75,
+  cadenceNormalMinMinutes: 120,
+  cadenceNormalMaxMinutes: 180,
+  cadenceSleepFiveHourTokens: 200_000_000,
+  cadenceSleepMinMinutes: 240,
+  cadenceSleepMaxMinutes: 360,
+  cadencePrecheckStaleMinutes: 60,
+  cliffFreshnessMaxMinutes: 90,
   accountId: '',
   model: 'gpt-6.3-astra',
   upstreamBaseUrl: '',
   samplesPerRound: 5,
   normalRounds: 2,
-  intervalMinMinutes: 30,
-  intervalMaxMinutes: 60,
   blockedRetryMinMinutes: 120,
   blockedRetryMaxMinutes: 180,
 });
+
+const CADENCE_TIER_RANK = Object.freeze({
+  in_pool: 0,
+  warn: 1,
+  default: 2,
+  fixed: 2,
+  normal: 3,
+  sleep: 4,
+});
+
+function formatYiShort(tokens) {
+  if (!Number.isFinite(tokens) || tokens < 0) return '—';
+  return `${Number((tokens / 1e8).toFixed(2))}亿`;
+}
 
 function clampInt(value, min, max, fallback) {
   const num = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
@@ -200,27 +227,211 @@ function isValidOAuthSignal(signal) {
     Number.isFinite(signal.totalOAuthPoolCount) &&
     signal.totalOAuthPoolCount > 0 &&
     Number.isFinite(signal.usableOAuthCount) &&
-    signal.usableOAuthCount >= 0,
+    signal.usableOAuthCount >= 0 &&
+    Number.isFinite(signal.remainingFiveHourTokens) &&
+    signal.remainingFiveHourTokens >= 0,
   );
 }
 
-function computeEffectiveExitUsable(cfg, totalOAuthPoolCount) {
-  return Math.min(cfg.exitMinUsableOAuth, Math.max(cfg.enterMaxUsableOAuth + 1, totalOAuthPoolCount));
+/**
+ * Downward-only small-pool auto-scaling: preserves exact absolute token/count
+ * thresholds for large pools while keeping 1..6-account pools free of lock-in
+ * and enter/exit oscillation.
+ */
+export function resolveEffectiveThresholds(cfg, signal = null) {
+  const safeCfg = cfg && typeof cfg === 'object' ? { ...DEFAULT_Q1_CONFIG, ...cfg } : DEFAULT_Q1_CONFIG;
+  const hasPool = Boolean(
+    signal &&
+    typeof signal === 'object' &&
+    Number.isFinite(signal.totalOAuthPoolCount) &&
+    signal.totalOAuthPoolCount >= 1,
+  );
+  const N = hasPool ? Math.floor(signal.totalOAuthPoolCount) : null;
+  const C = hasPool && Number.isFinite(signal.totalFiveHourCapTokens) && signal.totalFiveHourCapTokens > 0
+    ? Math.round(signal.totalFiveHourCapTokens)
+    : null;
+
+  let enterUsable = safeCfg.enterMaxUsableOAuth;
+  let exitUsable = safeCfg.exitMinUsableOAuth;
+  let warnUsable = safeCfg.cadenceWarnMaxUsableOAuth;
+  let enterTokens = safeCfg.enterMaxFiveHourTokens;
+  let exitTokens = safeCfg.exitMinFiveHourTokens;
+  let warnTokens = safeCfg.cadenceWarnFiveHourTokens;
+  let sleepTokens = safeCfg.cadenceSleepFiveHourTokens;
+
+  if (safeCfg.autoScaleSmallPool !== false && hasPool) {
+    enterUsable = Math.min(safeCfg.enterMaxUsableOAuth, Math.max(0, N - 1));
+    exitUsable = Math.min(safeCfg.exitMinUsableOAuth, N);
+    if (exitUsable <= enterUsable) {
+      exitUsable = Math.min(N, enterUsable + 1);
+      if (exitUsable <= enterUsable) {
+        enterUsable = Math.max(0, exitUsable - 1);
+      }
+    }
+    warnUsable = Math.min(safeCfg.cadenceWarnMaxUsableOAuth, N <= 1 ? 0 : Math.max(1, Math.floor((N - 1) / 2)));
+
+    if (C !== null) {
+      enterTokens = Math.min(safeCfg.enterMaxFiveHourTokens, Math.round(C * 0.20));
+      exitTokens = Math.min(safeCfg.exitMinFiveHourTokens, Math.round(C * 0.60));
+      if (exitTokens <= enterTokens) {
+        exitTokens = Math.min(C, Math.max(enterTokens + Math.max(1_000_000, Math.round(C * 0.15)), exitTokens));
+        if (exitTokens <= enterTokens) {
+          enterTokens = Math.max(0, Math.min(enterTokens, exitTokens - 1_000_000));
+        }
+      }
+      warnTokens = Math.min(safeCfg.cadenceWarnFiveHourTokens, Math.round(C * 0.35));
+      sleepTokens = Math.min(safeCfg.cadenceSleepFiveHourTokens, Math.round(C * 0.70));
+      if (sleepTokens <= warnTokens) {
+        sleepTokens = Math.min(C, Math.max(warnTokens + Math.max(1_000_000, Math.round(C * 0.15)), sleepTokens));
+        if (sleepTokens <= warnTokens) {
+          warnTokens = Math.max(0, Math.min(warnTokens, sleepTokens - 1_000_000));
+        }
+      }
+    }
+  }
+
+  const scaledForSmallPool = Boolean(
+    enterUsable < safeCfg.enterMaxUsableOAuth ||
+    exitUsable < safeCfg.exitMinUsableOAuth ||
+    warnUsable < safeCfg.cadenceWarnMaxUsableOAuth ||
+    enterTokens < safeCfg.enterMaxFiveHourTokens ||
+    exitTokens < safeCfg.exitMinFiveHourTokens ||
+    warnTokens < safeCfg.cadenceWarnFiveHourTokens ||
+    sleepTokens < safeCfg.cadenceSleepFiveHourTokens,
+  );
+
+  return {
+    totalOAuthPoolCount: N,
+    totalFiveHourCapTokens: C,
+    enterUsable,
+    exitUsable,
+    warnUsable,
+    enterTokens,
+    exitTokens,
+    warnTokens,
+    sleepTokens,
+    scaledForSmallPool,
+  };
+}
+
+export function resolveAdaptiveCadence({
+  config,
+  inPool = null,
+  poolMode = config?.poolMode ?? 'on_demand',
+  lastOAuthSignal = null,
+} = {}) {
+  const cfg = config && typeof config === 'object' ? { ...DEFAULT_Q1_CONFIG, ...config } : DEFAULT_Q1_CONFIG;
+  const eff = resolveEffectiveThresholds(cfg, lastOAuthSignal);
+  const base = {
+    enabled: cfg.adaptiveCadence !== false,
+    scaledForSmallPool: eff.scaledForSmallPool,
+    effectiveThresholds: {
+      totalOAuthPoolCount: eff.totalOAuthPoolCount,
+      totalFiveHourCapTokens: eff.totalFiveHourCapTokens,
+      enterUsable: eff.enterUsable,
+      exitUsable: eff.exitUsable,
+      warnUsable: eff.warnUsable,
+      enterTokens: eff.enterTokens,
+      exitTokens: eff.exitTokens,
+      warnTokens: eff.warnTokens,
+      sleepTokens: eff.sleepTokens,
+    },
+  };
+  if (cfg.adaptiveCadence === false) {
+    return {
+      ...base,
+      tier: 'fixed',
+      label: '固定频率',
+      minMinutes: cfg.intervalMinMinutes,
+      maxMinutes: cfg.intervalMaxMinutes,
+      reason: '已关闭自适应测智频率',
+    };
+  }
+  if (inPool === true || poolMode === 'always_in_pool') {
+    return {
+      ...base,
+      tier: 'in_pool',
+      label: '实战护航',
+      minMinutes: cfg.intervalMinMinutes,
+      maxMinutes: cfg.intervalMaxMinutes,
+      reason: inPool === true ? 'q1 已在号池参与流量' : '常驻池内模式',
+    };
+  }
+  if (!isValidOAuthSignal(lastOAuthSignal)) {
+    return {
+      ...base,
+      tier: 'default',
+      label: '等待号池快照',
+      minMinutes: cfg.intervalMinMinutes,
+      maxMinutes: cfg.intervalMaxMinutes,
+      reason: '暂未收到新鲜的 OAuth 号池快照',
+    };
+  }
+  if (
+    lastOAuthSignal.remainingFiveHourTokens < eff.warnTokens ||
+    lastOAuthSignal.usableOAuthCount <= eff.warnUsable
+  ) {
+    return {
+      ...base,
+      tier: 'warn',
+      label: '临近见底',
+      minMinutes: cfg.cadenceWarnMinMinutes,
+      maxMinutes: cfg.cadenceWarnMaxMinutes,
+      reason: `OAuth 可用 ${lastOAuthSignal.usableOAuthCount} 号 / 5h ${formatYiShort(lastOAuthSignal.remainingFiveHourTokens)}`,
+    };
+  }
+  if (lastOAuthSignal.remainingFiveHourTokens >= eff.sleepTokens) {
+    return {
+      ...base,
+      tier: 'sleep',
+      label: '极度充裕',
+      minMinutes: cfg.cadenceSleepMinMinutes,
+      maxMinutes: cfg.cadenceSleepMaxMinutes,
+      reason: `5h 可用 ${formatYiShort(lastOAuthSignal.remainingFiveHourTokens)} ≥ ${formatYiShort(eff.sleepTokens)}`,
+    };
+  }
+  return {
+    ...base,
+    tier: 'normal',
+    label: '正常充裕',
+    minMinutes: cfg.cadenceNormalMinMinutes,
+    maxMinutes: cfg.cadenceNormalMaxMinutes,
+    reason: `OAuth 可用 ${lastOAuthSignal.usableOAuthCount} 号 / 5h ${formatYiShort(lastOAuthSignal.remainingFiveHourTokens)}`,
+  };
+}
+
+function getBlockedRetryRange(cfg, cadence) {
+  if (cfg.adaptiveCadence !== false && cadence?.tier === 'sleep') {
+    return {
+      minMinutes: Math.max(cfg.blockedRetryMinMinutes, cfg.cadenceSleepMinMinutes),
+      maxMinutes: Math.max(cfg.blockedRetryMaxMinutes, cfg.cadenceSleepMaxMinutes),
+    };
+  }
+  return {
+    minMinutes: cfg.blockedRetryMinMinutes,
+    maxMinutes: cfg.blockedRetryMaxMinutes,
+  };
+}
+
+function getNextCheckRange(cfg, cadence, status) {
+  if (status === 'blocked') return getBlockedRetryRange(cfg, cadence);
+  return { minMinutes: cadence.minMinutes, maxMinutes: cadence.maxMinutes };
 }
 
 function isStandbyNeeded(signal, cfg) {
   if (!isValidOAuthSignal(signal)) return false;
-  return signal.usableOAuthCount <= cfg.enterMaxUsableOAuth ||
-    (Number.isFinite(signal.avgFiveHour) && signal.avgFiveHour < cfg.enterFiveHourPct);
+  const eff = resolveEffectiveThresholds(cfg, signal);
+  return signal.usableOAuthCount <= eff.enterUsable || signal.remainingFiveHourTokens < eff.enterTokens;
 }
 
 function isOAuthRecoveredEnough(signal, cfg) {
   if (!isValidOAuthSignal(signal)) return false;
-  const effectiveExitUsable = computeEffectiveExitUsable(cfg, signal.totalOAuthPoolCount);
-  const avgOk = signal.avgFiveHour === null || signal.avgFiveHour === undefined
-    ? true
-    : (Number.isFinite(signal.avgFiveHour) && signal.avgFiveHour >= cfg.exitFiveHourPct);
-  return signal.usableOAuthCount >= effectiveExitUsable && avgOk;
+  const eff = resolveEffectiveThresholds(cfg, signal);
+  return (
+    !isStandbyNeeded(signal, cfg) &&
+    signal.usableOAuthCount >= eff.exitUsable &&
+    signal.remainingFiveHourTokens >= eff.exitTokens
+  );
 }
 
 function computeStandbyMeta({
@@ -311,27 +522,31 @@ function buildSummaryText({
 
 export function sanitizeQ1Config(input, prev = DEFAULT_Q1_CONFIG) {
   const base = { ...DEFAULT_Q1_CONFIG, ...(prev && typeof prev === 'object' ? prev : {}) };
-  // Strip legacy proxy fields if present in persisted state.
+  // Strip legacy proxy and percentage fields if present in persisted state.
   delete base.proxyPort;
   delete base.blockedModelPatterns;
+  delete base.enterFiveHourPct;
+  delete base.exitFiveHourPct;
   if (!input || typeof input !== 'object') return base;
   const next = { ...base };
   if (typeof input.enabled === 'boolean') next.enabled = input.enabled;
   if (input.poolMode === 'on_demand' || input.poolMode === 'always_in_pool') {
     next.poolMode = input.poolMode;
   }
+  if (typeof input.autoScaleSmallPool === 'boolean') next.autoScaleSmallPool = input.autoScaleSmallPool;
+  if (typeof input.adaptiveCadence === 'boolean') next.adaptiveCadence = input.adaptiveCadence;
   if (input.enterMaxUsableOAuth !== undefined) next.enterMaxUsableOAuth = clampInt(input.enterMaxUsableOAuth, 0, 10, next.enterMaxUsableOAuth);
-  if (input.enterFiveHourPct !== undefined) next.enterFiveHourPct = clampInt(input.enterFiveHourPct, 0, 50, next.enterFiveHourPct);
+  if (input.enterMaxFiveHourTokens !== undefined) next.enterMaxFiveHourTokens = clampInt(input.enterMaxFiveHourTokens, 0, 5_000_000_000, next.enterMaxFiveHourTokens);
   if (input.exitMinUsableOAuth !== undefined) next.exitMinUsableOAuth = clampInt(input.exitMinUsableOAuth, 1, 20, next.exitMinUsableOAuth);
   if (next.exitMinUsableOAuth <= next.enterMaxUsableOAuth) {
     next.exitMinUsableOAuth = Math.min(20, next.enterMaxUsableOAuth + 1);
   }
-  if (input.exitFiveHourPct !== undefined) next.exitFiveHourPct = clampInt(input.exitFiveHourPct, 5, 90, next.exitFiveHourPct);
-  if (next.exitFiveHourPct < next.enterFiveHourPct + 5) {
-    next.exitFiveHourPct = Math.min(90, next.enterFiveHourPct + 5);
+  if (input.exitMinFiveHourTokens !== undefined) next.exitMinFiveHourTokens = clampInt(input.exitMinFiveHourTokens, 5_000_000, 5_000_000_000, next.exitMinFiveHourTokens);
+  if (next.exitMinFiveHourTokens < next.enterMaxFiveHourTokens + 5_000_000) {
+    next.exitMinFiveHourTokens = Math.min(5_000_000_000, next.enterMaxFiveHourTokens + 5_000_000);
   }
   if (input.minStandbyDwellMs !== undefined) {
-    next.minStandbyDwellMs = clampInt(input.minStandbyDwellMs, 0, 24 * 60 * MINUTE, next.minStandbyDwellMs);
+    next.minStandbyDwellMs = clampInt(input.minStandbyDwellMs, 0, 60 * MINUTE, next.minStandbyDwellMs);
   }
   if (typeof input.accountId === 'string') {
     const trimmed = input.accountId.trim();
@@ -358,6 +573,23 @@ export function sanitizeQ1Config(input, prev = DEFAULT_Q1_CONFIG) {
   if (input.intervalMinMinutes !== undefined) next.intervalMinMinutes = clampInt(input.intervalMinMinutes, 5, 1440, next.intervalMinMinutes);
   if (input.intervalMaxMinutes !== undefined) next.intervalMaxMinutes = clampInt(input.intervalMaxMinutes, 5, 1440, next.intervalMaxMinutes);
   if (next.intervalMaxMinutes < next.intervalMinMinutes) next.intervalMaxMinutes = next.intervalMinMinutes;
+  if (input.cadenceWarnMaxUsableOAuth !== undefined) next.cadenceWarnMaxUsableOAuth = clampInt(input.cadenceWarnMaxUsableOAuth, 0, 20, next.cadenceWarnMaxUsableOAuth);
+  if (input.cadenceWarnFiveHourTokens !== undefined) next.cadenceWarnFiveHourTokens = clampInt(input.cadenceWarnFiveHourTokens, 5_000_000, 5_000_000_000, next.cadenceWarnFiveHourTokens);
+  if (input.cadenceWarnMinMinutes !== undefined) next.cadenceWarnMinMinutes = clampInt(input.cadenceWarnMinMinutes, 5, 1440, next.cadenceWarnMinMinutes);
+  if (input.cadenceWarnMaxMinutes !== undefined) next.cadenceWarnMaxMinutes = clampInt(input.cadenceWarnMaxMinutes, 5, 1440, next.cadenceWarnMaxMinutes);
+  if (next.cadenceWarnMaxMinutes < next.cadenceWarnMinMinutes) next.cadenceWarnMaxMinutes = next.cadenceWarnMinMinutes;
+  if (input.cadenceNormalMinMinutes !== undefined) next.cadenceNormalMinMinutes = clampInt(input.cadenceNormalMinMinutes, 5, 1440, next.cadenceNormalMinMinutes);
+  if (input.cadenceNormalMaxMinutes !== undefined) next.cadenceNormalMaxMinutes = clampInt(input.cadenceNormalMaxMinutes, 5, 1440, next.cadenceNormalMaxMinutes);
+  if (next.cadenceNormalMaxMinutes < next.cadenceNormalMinMinutes) next.cadenceNormalMaxMinutes = next.cadenceNormalMinMinutes;
+  if (input.cadenceSleepFiveHourTokens !== undefined) next.cadenceSleepFiveHourTokens = clampInt(input.cadenceSleepFiveHourTokens, 5_000_000, 5_000_000_000, next.cadenceSleepFiveHourTokens);
+  if (next.cadenceSleepFiveHourTokens < next.cadenceWarnFiveHourTokens + 10_000_000) {
+    next.cadenceSleepFiveHourTokens = Math.min(5_000_000_000, next.cadenceWarnFiveHourTokens + 10_000_000);
+  }
+  if (input.cadenceSleepMinMinutes !== undefined) next.cadenceSleepMinMinutes = clampInt(input.cadenceSleepMinMinutes, 5, 2880, next.cadenceSleepMinMinutes);
+  if (input.cadenceSleepMaxMinutes !== undefined) next.cadenceSleepMaxMinutes = clampInt(input.cadenceSleepMaxMinutes, 5, 2880, next.cadenceSleepMaxMinutes);
+  if (next.cadenceSleepMaxMinutes < next.cadenceSleepMinMinutes) next.cadenceSleepMaxMinutes = next.cadenceSleepMinMinutes;
+  if (input.cadencePrecheckStaleMinutes !== undefined) next.cadencePrecheckStaleMinutes = clampInt(input.cadencePrecheckStaleMinutes, 5, 720, next.cadencePrecheckStaleMinutes);
+  if (input.cliffFreshnessMaxMinutes !== undefined) next.cliffFreshnessMaxMinutes = clampInt(input.cliffFreshnessMaxMinutes, 10, 720, next.cliffFreshnessMaxMinutes);
   if (input.blockedRetryMinMinutes !== undefined) next.blockedRetryMinMinutes = clampInt(input.blockedRetryMinMinutes, 5, 1440, next.blockedRetryMinMinutes);
   if (input.blockedRetryMaxMinutes !== undefined) next.blockedRetryMaxMinutes = clampInt(input.blockedRetryMaxMinutes, 5, 1440, next.blockedRetryMaxMinutes);
   if (next.blockedRetryMaxMinutes < next.blockedRetryMinMinutes) next.blockedRetryMaxMinutes = next.blockedRetryMinMinutes;
@@ -799,7 +1031,7 @@ export function createQ1Monitor({
   minStandbyDwellMs = undefined,
 } = {}) {
   const initialConfig = minStandbyDwellMs !== undefined
-    ? { ...DEFAULT_Q1_CONFIG, minStandbyDwellMs: clampInt(minStandbyDwellMs, 0, 24 * 60 * MINUTE, DEFAULT_STANDBY_DWELL_MS) }
+    ? { ...DEFAULT_Q1_CONFIG, minStandbyDwellMs: clampInt(minStandbyDwellMs, 0, 60 * MINUTE, DEFAULT_STANDBY_DWELL_MS) }
     : { ...DEFAULT_Q1_CONFIG };
   let config = { ...initialConfig };
   let upstreamSource = 'auto'; // 'manual' | 'auto'
@@ -807,6 +1039,7 @@ export function createQ1Monitor({
   let manualPoolPin = null; // 'in' | 'out' | null
   let standbyEnteredAt = null;
   let lastOAuthPoolSignal = null;
+  let lastCadenceTier = null;
   let unknownCheckTriggeredAt = 0;
   let boundAccountId = null;
   let hasPersistedBoundAccount = false;
@@ -988,6 +1221,83 @@ export function createQ1Monitor({
     return Math.round(min + random() * (max - min));
   }
 
+  function currentCadence() {
+    return resolveAdaptiveCadence({
+      config,
+      inPool,
+      poolMode: config.poolMode,
+      lastOAuthSignal: lastOAuthPoolSignal,
+    });
+  }
+
+  function scheduleNextCheckFrom(baseAt, curStatus = status) {
+    const cadence = currentCadence();
+    lastCadenceTier = cadence.tier;
+    const range = getNextCheckRange(config, cadence, curStatus);
+    nextCheckAt = baseAt + randomRangeMs(range.minMinutes, range.maxMinutes);
+    return cadence;
+  }
+
+  function reconcileCadenceTransitionLocked(prevTier, { allowPrecheck = true } = {}) {
+    const nextCadence = currentCadence();
+    const nextTier = nextCadence.tier;
+    if (prevTier === nextTier) return { changed: false, triggeredPrecheck: false, cadence: nextCadence };
+    lastCadenceTier = nextTier;
+    const at = now();
+    const prevRank = CADENCE_TIER_RANK[prevTier] ?? 2;
+    const nextRank = CADENCE_TIER_RANK[nextTier] ?? 2;
+    const isTightening = nextRank < prevRank || (prevTier === 'default' && nextTier === 'warn');
+    const isSlowing = nextRank > prevRank;
+    const prevNext = nextCheckAt;
+
+    if (status === 'blocked') {
+      const baseAt = lastCheckedAt ?? at;
+      const minCooldownFloor = baseAt + config.blockedRetryMinMinutes * MINUTE;
+      const blockedRange = getBlockedRetryRange(config, nextCadence);
+      if (isSlowing && (nextTier === 'sleep' || blockedRange.minMinutes > config.blockedRetryMinMinutes)) {
+        nextCheckAt = Math.max(nextCheckAt ?? 0, baseAt + randomRangeMs(blockedRange.minMinutes, blockedRange.maxMinutes));
+      } else if (isTightening) {
+        const maxBound = baseAt + blockedRange.maxMinutes * MINUTE;
+        if (nextCheckAt !== null && nextCheckAt > maxBound) {
+          const target = Math.max(minCooldownFloor, baseAt + randomRangeMs(blockedRange.minMinutes, blockedRange.maxMinutes));
+          nextCheckAt = Math.min(nextCheckAt, target);
+        }
+        if (nextCheckAt !== null && nextCheckAt < minCooldownFloor) {
+          nextCheckAt = minCooldownFloor;
+        }
+      }
+      return { changed: nextCheckAt !== prevNext, triggeredPrecheck: false, cadence: nextCadence };
+    }
+
+    if (isTightening) {
+      const staleMs = config.cadencePrecheckStaleMinutes * MINUTE;
+      if ((nextTier === 'warn' || nextTier === 'in_pool') && (lastCheckedAt === null || (at - lastCheckedAt) >= staleMs)) {
+        nextCheckAt = at;
+        if (
+          allowPrecheck &&
+          config.enabled !== false &&
+          !inFlight &&
+          (unknownCheckTriggeredAt === 0 || (at - unknownCheckTriggeredAt) >= UNKNOWN_PROBE_THROTTLE_MS)
+        ) {
+          unknownCheckTriggeredAt = at;
+          return { changed: nextCheckAt !== prevNext, triggeredPrecheck: true, cadence: nextCadence };
+        }
+        return { changed: nextCheckAt !== prevNext, triggeredPrecheck: false, cadence: nextCadence };
+      }
+      const maxBound = (lastCheckedAt ?? at) + nextCadence.maxMinutes * MINUTE;
+      if (nextCheckAt !== null && nextCheckAt > maxBound) {
+        const candidate = Math.max(at + MINUTE, (lastCheckedAt ?? at) + randomRangeMs(nextCadence.minMinutes, nextCadence.maxMinutes));
+        nextCheckAt = Math.min(nextCheckAt, candidate);
+      }
+      return { changed: nextCheckAt !== prevNext, triggeredPrecheck: false, cadence: nextCadence };
+    }
+
+    if (isSlowing && status !== 'unknown' && inPool !== true && lastCheckedAt !== null && nextCheckAt !== null) {
+      nextCheckAt = Math.max(nextCheckAt, lastCheckedAt + randomRangeMs(nextCadence.minMinutes, nextCadence.maxMinutes));
+    }
+    return { changed: nextCheckAt !== prevNext, triggeredPrecheck: false, cadence: nextCadence };
+  }
+
   function emitLog(kind, message, meta = {}) {
     const safeMsg = String(message ?? '').replace(/[\r\n]+/g, ' ').trim();
     onLog({
@@ -1057,6 +1367,7 @@ export function createQ1Monitor({
     lastError = null;
     inPool = null;
     poolPaused = null;
+    lastCadenceTier = null;
     stateEpoch += 1;
     if (prevId && nextId && prevId !== nextId) {
       emitLog('info', `q1 目标账号切换（${formatShortQ1AccountId(prevId)} → ${formatShortQ1AccountId(nextId)}），已清空旧账号状态`);
@@ -1233,7 +1544,7 @@ export function createQ1Monitor({
         status = 'ok';
         blockedAt = null;
         if (config.poolMode === 'on_demand') standbyEnteredAt = now();
-        nextCheckAt = now() + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
+        scheduleNextCheckFrom(now(), 'ok');
         const msg = config.poolMode === 'on_demand'
           ? `q1 已自动拉入号池兜底（${formatShortQ1AccountId(targetId)}）`
           : `q1 已恢复并移回号池（${formatShortQ1AccountId(targetId)}）`;
@@ -1381,7 +1692,12 @@ export function createQ1Monitor({
     .then(async (saved) => {
       let migrated = false;
       if (saved && typeof saved === 'object') {
-        if (saved.config && (Object.hasOwn(saved.config, 'proxyPort') || Object.hasOwn(saved.config, 'blockedModelPatterns'))) {
+        if (saved.config && (
+          Object.hasOwn(saved.config, 'proxyPort') ||
+          Object.hasOwn(saved.config, 'blockedModelPatterns') ||
+          Object.hasOwn(saved.config, 'enterFiveHourPct') ||
+          Object.hasOwn(saved.config, 'exitFiveHourPct')
+        )) {
           migrated = true;
         }
         // Entry 1 (boot migration): strictly require explicit upstreamSource === 'manual' AND valid URL.
@@ -1493,7 +1809,7 @@ export function createQ1Monitor({
       }
       if (!resolved.apiKey) {
         lastError = 'MISSING_API_KEY: 未检测到 q1 API Key（仅从环境变量或 codex_model_providers.json 读取）';
-        nextCheckAt = now() + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
+        scheduleNextCheckFrom(now(), status);
         await persist();
         emitLog('inconclusive', `q1 测智跳过：${lastError}`);
         onChanged();
@@ -1574,7 +1890,7 @@ export function createQ1Monitor({
               pendingPoolAction = null;
               pendingActionNextRetryAt = null;
               pendingActionFingerprint = null;
-              nextCheckAt = endAt + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
+              scheduleNextCheckFrom(endAt, 'ok');
               const msg = `q1 恢复复测连续 ${rounds.length} 轮满样全真（${totalPass}/${totalValid}），自动移入移出已关闭`;
               emitLog('pass', msg);
               appendHistory({ kind: 'pass', status, outcome: 'recover', inPool, hitRate: 1, totalPass, totalValid, totalDegraded: 0, message: msg });
@@ -1585,13 +1901,13 @@ export function createQ1Monitor({
             if (config.poolMode === 'on_demand') {
               status = 'ok';
               blockedAt = null;
-              nextCheckAt = endAt + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
               const needFallbackNow = manualPoolPin !== 'out' && isStandbyNeeded(lastOAuthPoolSignal, config);
               if (!needFallbackNow) {
                 pendingPoolAction = null;
                 pendingActionNextRetryAt = null;
                 pendingActionFingerprint = null;
                 if (inPool === false) standbyEnteredAt = null;
+                scheduleNextCheckFrom(endAt, 'ok');
                 const msg = `q1 复测连续 ${rounds.length} 轮满样全真（${totalPass}/${totalValid}），当前 OAuth 充足，已进入健康待命（池外）`;
                 emitLog('recover', msg);
                 appendHistory({ kind: 'recover', status, outcome: 'recover_standby', inPool, hitRate: 1, totalPass, totalValid, totalDegraded: 0, message: msg });
@@ -1606,12 +1922,14 @@ export function createQ1Monitor({
                 pendingPoolAction = null;
                 pendingActionNextRetryAt = null;
                 pendingActionFingerprint = null;
+                scheduleNextCheckFrom(endAt, 'ok');
                 const msg = `q1 复测连续 ${rounds.length} 轮满样全真且 OAuth 见底，已自动拉入号池兜底`;
                 emitLog('recover', msg);
                 notify('q1 已拉入号池兜底', msg);
                 appendHistory({ kind: 'recover', status, outcome: 'recover', inPool, hitRate: 1, totalPass, totalValid, totalDegraded: 0, message: msg });
               } else {
                 pendingActionNextRetryAt = endAt + PENDING_ACTION_RETRY_MS;
+                scheduleNextCheckFrom(endAt, 'ok');
                 const msg = `q1 复测恢复全真且 OAuth 见底，但入池兜底失败（2m 后重试）：${poolRes.error}`;
                 emitLog('warn', msg);
                 notify('q1 恢复但入池兜底失败', msg);
@@ -1630,7 +1948,7 @@ export function createQ1Monitor({
               pendingPoolAction = null;
               pendingActionNextRetryAt = null;
               pendingActionFingerprint = null;
-              nextCheckAt = endAt + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
+              scheduleNextCheckFrom(endAt, 'ok');
               const msg = `q1 复测连续 ${rounds.length} 轮满样全真（${totalPass}/${totalValid}），已移回 Cockpit 号池`;
               emitLog('recover', msg);
               notify('q1 已移回 Cockpit 号池', msg);
@@ -1638,7 +1956,7 @@ export function createQ1Monitor({
             } else {
               // Keep status = 'blocked' and pendingPoolAction = 'add' so automatic retry finishes re-adding!
               pendingActionNextRetryAt = endAt + PENDING_ACTION_RETRY_MS;
-              nextCheckAt = endAt + randomRangeMs(config.blockedRetryMinMinutes, config.blockedRetryMaxMinutes);
+              scheduleNextCheckFrom(endAt, 'blocked');
               const msg = `q1 复测恢复全真，但移回号池失败（保持移出态并将在 2m 后重试）：${poolRes.error}`;
               emitLog('warn', msg);
               notify('q1 已恢复但移回号池失败', msg);
@@ -1656,7 +1974,7 @@ export function createQ1Monitor({
             pendingActionNextRetryAt = null;
             pendingActionFingerprint = null;
           }
-          nextCheckAt = endAt + randomRangeMs(config.blockedRetryMinMinutes, config.blockedRetryMaxMinutes);
+          scheduleNextCheckFrom(endAt, 'blocked');
           lastSummary = {
             outcome,
             rounds: rounds.length,
@@ -1719,7 +2037,7 @@ export function createQ1Monitor({
             degradedModels: [],
             at: endAt,
           };
-          nextCheckAt = endAt + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
+          scheduleNextCheckFrom(endAt, status);
           const msg = `q1 ${manual ? '手动' : '常规'}测智无有效样本（错误 ${totalErrors}），不执行移出操作`;
           emitLog('inconclusive', msg);
           appendHistory({ kind: 'inconclusive', status, outcome: 'inconclusive', inPool, hitRate: null, totalPass, totalValid, totalDegraded, message: msg });
@@ -1740,7 +2058,6 @@ export function createQ1Monitor({
             degradedModels: [],
             at: endAt,
           };
-          nextCheckAt = endAt + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
           const msg = `q1 测智全真（${rounds.length} 轮 ${totalPass}/${totalValid} 命中 ${captured.model}）`;
           emitLog('pass', msg);
           appendHistory({ kind: 'pass', status, outcome: 'pass', inPool, hitRate: 1, totalPass, totalValid, totalDegraded, message: msg });
@@ -1770,6 +2087,7 @@ export function createQ1Monitor({
               appendHistory({ kind: 'warn', status, outcome: 'standby_enter_failed', inPool, message: errMsg });
             }
           }
+          scheduleNextCheckFrom(endAt, 'ok');
           await persist();
           return { ran: true, outcome: 'pass', status, inPool, poolPaused, pendingPoolAction, poolActionError: lastPoolActionError };
         }
@@ -1822,7 +2140,7 @@ export function createQ1Monitor({
             pendingPoolAction = null;
             pendingActionNextRetryAt = null;
           }
-          nextCheckAt = endAt + randomRangeMs(config.blockedRetryMinMinutes, config.blockedRetryMaxMinutes);
+          scheduleNextCheckFrom(endAt, 'blocked');
           lastSummary = {
             outcome: 'blocked',
             rounds: allRounds.length,
@@ -1871,7 +2189,7 @@ export function createQ1Monitor({
           degradedModels: allDegModels,
           at: endAt,
         };
-        nextCheckAt = endAt + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
+        scheduleNextCheckFrom(endAt, 'near_miss');
         const msg = `q1 复测通过（惊险告警）：前 ${captured.normalRounds} 轮降智 ${totalDegraded} 次，第 3 轮全真（${confirmRound.passCount}/${confirmRound.validCount}），未移出号池`;
         emitLog('near_miss', msg);
         appendHistory({ kind: 'near_miss', status, outcome: 'near_miss', inPool, hitRate, totalPass: allPass, totalValid: allValid, totalDegraded: allDegraded, message: msg });
@@ -1911,7 +2229,7 @@ export function createQ1Monitor({
     }
     const at = now();
     if (nextCheckAt === null) {
-      nextCheckAt = at + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
+      scheduleNextCheckFrom(at, status);
       await persist();
       return { ran: false, reason: 'scheduled_initial' };
     }
@@ -1979,7 +2297,7 @@ export function createQ1Monitor({
       pendingPoolAction = null;
       pendingActionNextRetryAt = null;
       pendingActionFingerprint = null;
-      nextCheckAt = at + randomRangeMs(config.blockedRetryMinMinutes, config.blockedRetryMaxMinutes);
+      scheduleNextCheckFrom(at, 'blocked');
       const msg = reason || `手动将 q1（${formatShortQ1AccountId(targetId) || 'q1'}）移出 Cockpit 号池`;
       emitLog('block', msg);
       appendHistory({ kind: 'block', status, outcome: 'manual_block', inPool, message: msg });
@@ -2022,7 +2340,7 @@ export function createQ1Monitor({
       pendingPoolAction = null;
       pendingActionNextRetryAt = null;
       pendingActionFingerprint = null;
-      nextCheckAt = at + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
+      scheduleNextCheckFrom(at, 'ok');
       const msg = reason || (config.poolMode === 'on_demand'
         ? `手动将 q1（${formatShortQ1AccountId(targetId) || 'q1'}）固定移入号池`
         : `手动将 q1（${formatShortQ1AccountId(targetId) || 'q1'}）移回 Cockpit 号池`);
@@ -2042,6 +2360,7 @@ export function createQ1Monitor({
       if (!boundAccountId && cockpitCli) {
         await refreshPoolStateLocked({ allowPendingRetry: false });
       }
+      const prevTier = lastCadenceTier ?? currentCadence().tier;
       const targetId = boundAccountId;
       if (inPool !== false) {
         const poolRes = await performPoolMutationLocked('remove', targetId, reason || '手动退回池外待命');
@@ -2064,6 +2383,7 @@ export function createQ1Monitor({
       pendingPoolAction = null;
       pendingActionNextRetryAt = null;
       pendingActionFingerprint = null;
+      reconcileCadenceTransitionLocked(prevTier, { allowPrecheck: false });
       const msg = reason || `已手动将 q1（${formatShortQ1AccountId(targetId) || 'q1'}）退回池外待命`;
       emitLog('pool', msg);
       appendHistory({ kind: 'pool', status, outcome: 'manual_standby', inPool, message: msg });
@@ -2097,20 +2417,26 @@ export function createQ1Monitor({
   async function syncStandbyWithOAuthPool(poolSignal) {
     await ready;
     let shouldTriggerProbe = false;
+    let probeTriggerName = 'standby_probe';
     const outcome = await withMutationLock(async () => {
       if (disposed) return { ok: false, skipped: 'disposed', action: 'none', inPool, poolPaused };
       if (!isValidOAuthSignal(poolSignal)) {
         return { ok: true, skipped: 'invalid_pool_signal', action: 'none', inPool, poolPaused };
       }
+      const prevTier = lastCadenceTier ?? currentCadence().tier;
       lastOAuthPoolSignal = {
         cockpitManaged: true,
         fresh: true,
         totalOAuthPoolCount: Math.floor(poolSignal.totalOAuthPoolCount),
         usableOAuthCount: Math.max(0, Math.floor(poolSignal.usableOAuthCount)),
-        avgFiveHour: Number.isFinite(poolSignal.avgFiveHour) ? poolSignal.avgFiveHour : null,
+        remainingFiveHourTokens: Math.round(poolSignal.remainingFiveHourTokens),
+        totalFiveHourCapTokens: Number.isFinite(poolSignal.totalFiveHourCapTokens) && poolSignal.totalFiveHourCapTokens > 0
+          ? Math.round(poolSignal.totalFiveHourCapTokens)
+          : null,
         at: now(),
       };
       if (config.poolMode !== 'on_demand') {
+        lastCadenceTier = currentCadence().tier;
         return { ok: true, skipped: 'not_on_demand', action: 'none', inPool, poolPaused };
       }
       if (listAccountsFailed) {
@@ -2120,42 +2446,79 @@ export function createQ1Monitor({
         return { ok: true, skipped: 'pool_state_unknown', action: 'none', inPool, poolPaused };
       }
 
-      // 1. Degradation always takes highest priority: never enter pool when blocked!
+      // 1. Degradation always takes highest priority: never enter pool when blocked (even when usable === 0)!
       if (status === 'blocked') {
         if (inPool === true && config.enabled !== false) {
           pendingPoolAction = 'remove';
           await processPendingPoolActionLocked();
+          reconcileCadenceTransitionLocked(prevTier, { allowPrecheck: false });
+          await persist();
           return { ok: inPool === false, action: 'remove_blocked', inPool, poolPaused };
+        }
+        const rec = reconcileCadenceTransitionLocked(prevTier, { allowPrecheck: false });
+        if (rec.changed) {
+          await persist();
+          onChanged();
         }
         return { ok: true, action: 'blocked_stay_out', inPool, poolPaused };
       }
 
       if (config.enabled === false) {
+        reconcileCadenceTransitionLocked(prevTier, { allowPrecheck: false });
         return { ok: true, skipped: 'auto_disabled', action: 'none', inPool, poolPaused };
       }
 
       const needEnter = isStandbyNeeded(lastOAuthPoolSignal, config);
       const canExit = isOAuthRecoveredEnough(lastOAuthPoolSignal, config);
 
-      // 2. OAuth pool hit bottom -> pull healthy q1 into pool for standby fallback.
+      // 2. OAuth pool hit bottom -> pull healthy q1 into pool for standby fallback (with cliff freshness guardrail).
       if (inPool === false && manualPoolPin !== 'out' && needEnter) {
         if (status === 'ok' || status === 'near_miss') {
           if (pendingPoolAction === 'add' && pendingActionNextRetryAt !== null && now() < pendingActionNextRetryAt) {
+            const rec = reconcileCadenceTransitionLocked(prevTier, { allowPrecheck: false });
+            if (rec.changed) await persist();
             return { ok: true, action: 'enter_backoff', inPool, poolPaused };
           }
+          const at = now();
+          const cliffStaleMs = config.cliffFreshnessMaxMinutes * MINUTE;
+          const isCliffStale = lastCheckedAt === null || (at - lastCheckedAt) > cliffStaleMs;
+          if (isCliffStale && lastOAuthPoolSignal.usableOAuthCount >= 1) {
+            reconcileCadenceTransitionLocked(prevTier, { allowPrecheck: false });
+            if (!inFlight && (unknownCheckTriggeredAt === 0 || (at - unknownCheckTriggeredAt) >= UNKNOWN_PROBE_THROTTLE_MS)) {
+              unknownCheckTriggeredAt = at;
+              shouldTriggerProbe = true;
+              probeTriggerName = 'cliff_probe';
+              emitLog('info', `OAuth 号池见底但 q1 测智已超 ${config.cliffFreshnessMaxMinutes}m，先快检通过后再入池`);
+              await persist();
+              onChanged();
+              return { ok: true, action: 'cliff_probe_triggered', inPool, poolPaused };
+            }
+            await persist();
+            return { ok: true, action: 'cliff_probe_throttled', inPool, poolPaused };
+          }
+
           const res = await performPoolMutationLocked('add', boundAccountId, 'OAuth 号池见底自动拉入 q1 兜底');
           if (res.ok) {
-            standbyEnteredAt = now();
+            const enteredAt = now();
+            standbyEnteredAt = enteredAt;
             pendingPoolAction = null;
             pendingActionNextRetryAt = null;
             pendingActionFingerprint = null;
-            const msg = `OAuth 号池见底（可用 ${lastOAuthPoolSignal.usableOAuthCount}/${lastOAuthPoolSignal.totalOAuthPoolCount}，5h ${lastOAuthPoolSignal.avgFiveHour ?? '—'}%），已自动拉入 q1 兜底`;
+            if (isCliffStale && lastOAuthPoolSignal.usableOAuthCount === 0 && !inFlight) {
+              unknownCheckTriggeredAt = enteredAt;
+              shouldTriggerProbe = true;
+              probeTriggerName = 'cliff_recheck';
+            }
+            const msg = isCliffStale && lastOAuthPoolSignal.usableOAuthCount === 0
+              ? `OAuth 彻底断粮（0 号可用 / 5h ${formatYiShort(lastOAuthPoolSignal.remainingFiveHourTokens)}），已先拉入 q1 兜底并触发立即补测`
+              : `OAuth 号池见底（可用 ${lastOAuthPoolSignal.usableOAuthCount}/${lastOAuthPoolSignal.totalOAuthPoolCount}，5h ${formatYiShort(lastOAuthPoolSignal.remainingFiveHourTokens)}），已自动拉入 q1 兜底`;
             emitLog('pool', msg);
             appendHistory({ kind: 'pool', status, outcome: 'standby_entered', inPool, message: msg });
             notify('q1 已拉入号池兜底', msg);
+            reconcileCadenceTransitionLocked(prevTier, { allowPrecheck: false });
             await persist();
             onChanged();
-            return { ok: true, action: 'entered_fallback', inPool, poolPaused };
+            return { ok: true, action: 'entered_fallback', inPool, poolPaused, recheckTriggered: shouldTriggerProbe };
           }
           pendingPoolAction = 'add';
           pendingActionNextRetryAt = now() + PENDING_ACTION_RETRY_MS;
@@ -2163,15 +2526,18 @@ export function createQ1Monitor({
           pendingActionFingerprint = fpSnap.ok ? fpSnap.fingerprint : null;
           const msg = `OAuth 号池见底，但拉入 q1 兜底失败（2m 后重试）：${res.error}`;
           appendHistory({ kind: 'warn', status, outcome: 'standby_enter_failed', inPool, message: msg });
+          reconcileCadenceTransitionLocked(prevTier, { allowPrecheck: false });
           await persist();
           onChanged();
           return { ok: false, action: 'enter_failed', inPool, poolPaused, error: res.error };
         }
         if (status === 'unknown') {
           const at = now();
+          reconcileCadenceTransitionLocked(prevTier, { allowPrecheck: false });
           if (!inFlight && (unknownCheckTriggeredAt === 0 || at - unknownCheckTriggeredAt >= UNKNOWN_PROBE_THROTTLE_MS)) {
             unknownCheckTriggeredAt = at;
             shouldTriggerProbe = true;
+            probeTriggerName = 'standby_probe';
             emitLog('info', 'OAuth 号池见底，但 q1 尚未测智；先触发测智确认健康后再决定入池');
             return { ok: true, action: 'probe_triggered', inPool, poolPaused };
           }
@@ -2191,9 +2557,10 @@ export function createQ1Monitor({
           pendingPoolAction = null;
           pendingActionNextRetryAt = null;
           pendingActionFingerprint = null;
-          const msg = `OAuth 号池已回血（可用 ${lastOAuthPoolSignal.usableOAuthCount}/${lastOAuthPoolSignal.totalOAuthPoolCount}，5h ${lastOAuthPoolSignal.avgFiveHour ?? '—'}%），q1 已退回池外待命`;
+          const msg = `OAuth 号池已回血（可用 ${lastOAuthPoolSignal.usableOAuthCount}/${lastOAuthPoolSignal.totalOAuthPoolCount}，5h ${formatYiShort(lastOAuthPoolSignal.remainingFiveHourTokens)}），q1 已退回池外待命`;
           emitLog('pool', msg);
           appendHistory({ kind: 'pool', status, outcome: 'standby_exited', inPool, message: msg });
+          reconcileCadenceTransitionLocked(prevTier, { allowPrecheck: false });
           await persist();
           onChanged();
           return { ok: true, action: 'exited_to_standby', inPool, poolPaused };
@@ -2207,12 +2574,23 @@ export function createQ1Monitor({
         return { ok: false, action: 'exit_failed', inPool, poolPaused, error: res.error };
       }
 
+      // 4. No pool action -> reconcile adaptive cadence transition (zero jitter when tier unchanged).
+      const rec = reconcileCadenceTransitionLocked(prevTier, { allowPrecheck: true });
+      if (rec.triggeredPrecheck) {
+        shouldTriggerProbe = true;
+        probeTriggerName = 'cadence_precheck';
+        emitLog('info', `OAuth 水位切档至「${rec.cadence.label}」，已超 ${config.cadencePrecheckStaleMinutes}m 未测智，触发提前预检`);
+      }
+      if (rec.changed) {
+        await persist();
+        onChanged();
+      }
       return { ok: true, action: 'none', inPool, poolPaused };
     });
 
     if (shouldTriggerProbe && !disposed) {
       queueMicrotask(() => {
-        if (!disposed) void executeCheck({ manual: false, trigger: 'standby_probe' });
+        if (!disposed) void executeCheck({ manual: false, trigger: probeTriggerName });
       });
     }
     return outcome;
@@ -2267,6 +2645,17 @@ export function createQ1Monitor({
       const upstreamChanged = config.upstreamBaseUrl !== prevConfig.upstreamBaseUrl || upstreamSource !== prevSource;
       const enabledChanged = config.enabled !== prevConfig.enabled;
       const anyConfigChanged = upstreamChanged || JSON.stringify(config) !== JSON.stringify(prevConfig);
+      const cadenceKeys = [
+        'poolMode', 'autoScaleSmallPool', 'adaptiveCadence',
+        'enterMaxUsableOAuth', 'enterMaxFiveHourTokens', 'exitMinUsableOAuth', 'exitMinFiveHourTokens',
+        'intervalMinMinutes', 'intervalMaxMinutes',
+        'cadenceWarnMaxUsableOAuth', 'cadenceWarnFiveHourTokens', 'cadenceWarnMinMinutes', 'cadenceWarnMaxMinutes',
+        'cadenceNormalMinMinutes', 'cadenceNormalMaxMinutes',
+        'cadenceSleepFiveHourTokens', 'cadenceSleepMinMinutes', 'cadenceSleepMaxMinutes',
+        'cadencePrecheckStaleMinutes', 'cliffFreshnessMaxMinutes',
+        'blockedRetryMinMinutes', 'blockedRetryMaxMinutes',
+      ];
+      const cadenceChanged = cadenceKeys.some((k) => config[k] !== prevConfig[k]);
       if (poolModeChanged || accountChanged) {
         manualPoolPin = null;
         standbyEnteredAt = null;
@@ -2274,13 +2663,27 @@ export function createQ1Monitor({
       if (anyConfigChanged) {
         stateEpoch += 1;
       }
+      if (cadenceChanged && (nextCheckAt !== null || lastCheckedAt !== null)) {
+        const at = now();
+        const nextCadence = currentCadence();
+        lastCadenceTier = nextCadence.tier;
+        if (status === 'blocked') {
+          const baseAt = lastCheckedAt ?? at;
+          const minCooldownFloor = baseAt + config.blockedRetryMinMinutes * MINUTE;
+          const blockedRange = getBlockedRetryRange(config, nextCadence);
+          nextCheckAt = Math.max(minCooldownFloor, baseAt + randomRangeMs(blockedRange.minMinutes, blockedRange.maxMinutes));
+        } else {
+          const baseAt = lastCheckedAt ?? at;
+          nextCheckAt = baseAt + randomRangeMs(nextCadence.minMinutes, nextCadence.maxMinutes);
+        }
+      }
       if (upstreamChanged && config.upstreamBaseUrl === '') {
         // Explicit empty string selects auto-follow mode; never keep stale manual validation errors.
         if (lastError && !lastError.startsWith('SAFETY_GUARD')) lastError = null;
       } else if (!prevConfig.upstreamBaseUrl && config.upstreamBaseUrl) {
         if (lastError && !lastError.startsWith('SAFETY_GUARD')) lastError = null;
         if (nextCheckAt === null) {
-          nextCheckAt = now() + randomRangeMs(config.intervalMinMinutes, config.intervalMaxMinutes);
+          scheduleNextCheckFrom(now(), status);
         }
         scheduleLoop();
       }
@@ -2336,6 +2739,15 @@ export function createQ1Monitor({
     const linked = config.poolMode === 'on_demand'
       ? Boolean(activeId && ((poolRoutable && status !== 'blocked') || standbyReady) && !legacyProxyUrlDetected)
       : Boolean(activeId && poolRoutable && !legacyProxyUrlDetected);
+    const cadence = currentCadence();
+    const oauthSignal = lastOAuthPoolSignal
+      ? {
+          totalOAuthPoolCount: lastOAuthPoolSignal.totalOAuthPoolCount,
+          usableOAuthCount: lastOAuthPoolSignal.usableOAuthCount,
+          remainingFiveHourTokens: lastOAuthPoolSignal.remainingFiveHourTokens,
+          totalFiveHourCapTokens: lastOAuthPoolSignal.totalFiveHourCapTokens,
+        }
+      : null;
     return {
       loaded,
       status,
@@ -2383,6 +2795,8 @@ export function createQ1Monitor({
       history: [...history],
       validSampleCount: Number.isFinite(lastSummary?.totalValid) ? lastSummary.totalValid : 0,
       lastError,
+      cadence,
+      oauthSignal,
       config: { ...config },
     };
   }

@@ -6,11 +6,14 @@ import test from 'node:test';
 import { hasHealthyQ1Fallback, summarizePlatformPool } from './src/core/concurrency-policy.mjs';
 import { findLatestLmfpdPackageDir, loadLmfpdExports, runBoundedSamples } from './src/providers/codex/lmfpd-batch-runner.mjs';
 import {
+  DEFAULT_Q1_CONFIG,
   defaultRunLmfpdBatch,
   discoverQ1Account,
   formatExecFileError,
   formatShortQ1AccountId,
   isAllowedQ1AccountId,
+  resolveAdaptiveCadence,
+  resolveEffectiveThresholds,
   resolveJsRuntime,
   resolveNpmInstallSpec,
   sanitizeQ1Config,
@@ -1404,13 +1407,14 @@ test('on_demand 1: abundant OAuth keeps q1 in healthy standby (inPool=false, sta
   await monitor.ready;
   assert.equal(monitor.snapshot().poolMode, 'on_demand');
 
-  // Abundant OAuth pool: 16/16 usable, 90% 5h average
+  // Abundant OAuth pool: 16/16 usable, 3.29亿 5h tokens (cap 3.84亿)
   await monitor.syncStandbyWithOAuthPool({
     cockpitManaged: true,
     fresh: true,
     totalOAuthPoolCount: 16,
     usableOAuthCount: 16,
-    avgFiveHour: 90,
+    remainingFiveHourTokens: 329_000_000,
+    totalFiveHourCapTokens: 384_000_000,
   });
   // Recovery check (2x5 clean) transitions to ok + standby OUTSIDE pool, ZERO add calls!
   const rec = await monitor.runCheck({ manual: true });
@@ -1421,6 +1425,7 @@ test('on_demand 1: abundant OAuth keeps q1 in healthy standby (inPool=false, sta
   assert.equal(snap.standbyReady, true);
   assert.equal(snap.standbyState, 'standby');
   assert.equal(snap.gptBlocked, false);
+  assert.equal(snap.cadence.tier, 'sleep');
   assert.match(snap.summary, /健康待命（池外/);
   assert.equal(cli.calls.filter((c) => c.op === 'addApiServiceMembers').length, 0);
 });
@@ -1459,9 +1464,10 @@ test('on_demand 2 & 3: enters pool on low OAuth when ok; blocks add when degrade
   const probeRes = await monitor.syncStandbyWithOAuthPool({
     cockpitManaged: true,
     fresh: true,
-    totalOAuthPoolCount: 10,
+    totalOAuthPoolCount: 16,
     usableOAuthCount: 1,
-    avgFiveHour: 8,
+    remainingFiveHourTokens: 20_000_000,
+    totalFiveHourCapTokens: 384_000_000,
   });
   assert.equal(probeRes.action, 'probe_triggered');
   // Wait for queued microtask probe to complete -> passes -> auto enters pool!
@@ -1471,7 +1477,7 @@ test('on_demand 2 & 3: enters pool on low OAuth when ok; blocks add when degrade
   assert.equal(monitor.snapshot().inPool, true);
   assert.equal(monitor.snapshot().standbyState, 'active_fallback');
 
-  // Scenario 3b: blocked + OAuth low -> NEVER adds!
+  // Scenario 3b: blocked + OAuth low (even usable === 0) -> NEVER adds!
   const keyBlocked = 'codex_apikey_od_blk';
   const cliBlk = makeFakePoolCli({
     accounts: [{ id: keyBlocked, email: 'b', plan: 'API_KEY', tags: '' }],
@@ -1497,49 +1503,52 @@ test('on_demand 2 & 3: enters pool on low OAuth when ok; blocks add when degrade
   const blkRes = await monBlk.syncStandbyWithOAuthPool({
     cockpitManaged: true,
     fresh: true,
-    totalOAuthPoolCount: 10,
+    totalOAuthPoolCount: 16,
     usableOAuthCount: 0,
-    avgFiveHour: 0,
+    remainingFiveHourTokens: 0,
+    totalFiveHourCapTokens: 384_000_000,
   });
   assert.equal(blkRes.action, 'blocked_stay_out');
   assert.equal(cliBlk.calls.filter((c) => c.op === 'addApiServiceMembers').length, 0);
 
-  // Scenario 2: ok + avgFiveHour < 10% (even if usable > 1) -> auto enters!
-  const keyLow5h = 'codex_apikey_od_5h';
-  const cliLow5h = makeFakePoolCli({
-    accounts: [{ id: keyLow5h, email: 'f', plan: 'API_KEY', tags: '' }],
+  // Scenario 2: ok (fresh lastCheckedAt) + remainingFiveHourTokens < 0.25亿 (even if usable > 1) -> auto enters!
+  const keyLowTok = 'codex_apikey_od_tok';
+  const cliLowTok = makeFakePoolCli({
+    accounts: [{ id: keyLowTok, email: 'f', plan: 'API_KEY', tags: '' }],
     initialMembers: [],
   });
-  const monLow5h = createQ1Monitor({
+  const monLowTok = createQ1Monitor({
     storage: makeMemoryStorage({
       'codex-q1-state': {
-        boundAccountId: keyLow5h,
+        boundAccountId: keyLowTok,
         status: 'ok',
+        lastCheckedAt: clock - 10 * MIN,
         upstreamSource: 'manual',
         config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' },
       },
     }),
-    cockpitCli: cliLow5h,
+    cockpitCli: cliLowTok,
     providersPath: MISSING_PROVIDERS_PATH,
     localAccessPath: null,
     resolveApiKey: () => 'demo-key',
     now: () => clock,
   });
-  t.after(() => monLow5h.dispose());
-  await monLow5h.ready;
-  const enterRes = await monLow5h.syncStandbyWithOAuthPool({
+  t.after(() => monLowTok.dispose());
+  await monLowTok.ready;
+  const enterRes = await monLowTok.syncStandbyWithOAuthPool({
     cockpitManaged: true,
     fresh: true,
-    totalOAuthPoolCount: 10,
+    totalOAuthPoolCount: 16,
     usableOAuthCount: 4,
-    avgFiveHour: 9,
+    remainingFiveHourTokens: 24_000_000,
+    totalFiveHourCapTokens: 384_000_000,
   });
   assert.equal(enterRes.action, 'entered_fallback');
-  assert.equal(monLow5h.snapshot().inPool, true);
-  assert.equal(monLow5h.snapshot().standbyState, 'active_fallback');
+  assert.equal(monLowTok.snapshot().inPool, true);
+  assert.equal(monLowTok.snapshot().standbyState, 'active_fallback');
 });
 
-test('on_demand 4: ignores cold-start, unfresh, empty, or unmanaged OAuth pool signals', async (t) => {
+test('on_demand 4: ignores cold-start, unfresh, empty, missing tokens, or unmanaged OAuth pool signals', async (t) => {
   const keyId = 'codex_apikey_od_4';
   const cli = makeFakePoolCli({
     accounts: [{ id: keyId, email: 'k', plan: 'API_KEY', tags: '' }],
@@ -1550,6 +1559,7 @@ test('on_demand 4: ignores cold-start, unfresh, empty, or unmanaged OAuth pool s
       'codex-q1-state': {
         boundAccountId: keyId,
         status: 'ok',
+        lastCheckedAt: NOW - 5 * MIN,
         upstreamSource: 'manual',
         config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' },
       },
@@ -1565,10 +1575,12 @@ test('on_demand 4: ignores cold-start, unfresh, empty, or unmanaged OAuth pool s
 
   for (const badSignal of [
     null,
-    { cockpitManaged: false, fresh: true, totalOAuthPoolCount: 10, usableOAuthCount: 0, avgFiveHour: 0 },
-    { cockpitManaged: true, fresh: false, totalOAuthPoolCount: 10, usableOAuthCount: 0, avgFiveHour: 0 },
-    { cockpitManaged: true, fresh: true, totalOAuthPoolCount: 0, usableOAuthCount: 0, avgFiveHour: 0 },
-    { cockpitManaged: true, fresh: true, totalOAuthPoolCount: 10, usableOAuthCount: NaN, avgFiveHour: 0 },
+    { cockpitManaged: false, fresh: true, totalOAuthPoolCount: 10, usableOAuthCount: 0, remainingFiveHourTokens: 0 },
+    { cockpitManaged: true, fresh: false, totalOAuthPoolCount: 10, usableOAuthCount: 0, remainingFiveHourTokens: 0 },
+    { cockpitManaged: true, fresh: true, totalOAuthPoolCount: 0, usableOAuthCount: 0, remainingFiveHourTokens: 0 },
+    { cockpitManaged: true, fresh: true, totalOAuthPoolCount: 10, usableOAuthCount: NaN, remainingFiveHourTokens: 0 },
+    { cockpitManaged: true, fresh: true, totalOAuthPoolCount: 10, usableOAuthCount: 0, remainingFiveHourTokens: NaN },
+    { cockpitManaged: true, fresh: true, totalOAuthPoolCount: 10, usableOAuthCount: 0, remainingFiveHourTokens: -1 },
   ]) {
     const r = await monitor.syncStandbyWithOAuthPool(badSignal);
     assert.equal(r.skipped, 'invalid_pool_signal');
@@ -1589,8 +1601,9 @@ test('on_demand 5 & 6: dwell debounce prevents flapping, small pool exits cleanl
       'codex-q1-state': {
         boundAccountId: keyId,
         status: 'ok',
+        lastCheckedAt: clock - 5 * MIN,
         upstreamSource: 'manual',
-        config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1', enterMaxUsableOAuth: 1, exitMinUsableOAuth: 3, exitFiveHourPct: 20 },
+        config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1', enterMaxUsableOAuth: 1, exitMinUsableOAuth: 3, enterMaxFiveHourTokens: 25_000_000, exitMinFiveHourTokens: 75_000_000 },
       },
     }),
     cockpitCli: cli,
@@ -1604,9 +1617,9 @@ test('on_demand 5 & 6: dwell debounce prevents flapping, small pool exits cleanl
   t.after(() => monitor.dispose());
   await monitor.ready;
 
-  // Enter on low 2-account pool
+  // Enter on low 2-account pool (cap = 48M -> effective enter=9.6M, exit=28.8M, exitUsable=2)
   const enter = await monitor.syncStandbyWithOAuthPool({
-    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 2, usableOAuthCount: 1, avgFiveHour: 5,
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 2, usableOAuthCount: 1, remainingFiveHourTokens: 8_000_000, totalFiveHourCapTokens: 48_000_000,
   });
   assert.equal(enter.action, 'entered_fallback');
   assert.equal(monitor.snapshot().inPool, true);
@@ -1614,15 +1627,15 @@ test('on_demand 5 & 6: dwell debounce prevents flapping, small pool exits cleanl
   // Recover after 1m (< 5m dwell) -> waits!
   clock += 1 * MIN;
   const dwell = await monitor.syncStandbyWithOAuthPool({
-    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 2, usableOAuthCount: 2, avgFiveHour: 50,
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 2, usableOAuthCount: 2, remainingFiveHourTokens: 40_000_000, totalFiveHourCapTokens: 48_000_000,
   });
   assert.equal(dwell.action, 'exit_dwell_wait');
   assert.equal(monitor.snapshot().inPool, true);
 
-  // After 5m dwell, small 2-account pool exits at usable=2 (effectiveExitUsable = min(3, max(2, 2)) = 2)!
+  // After 5m dwell, small 2-account pool exits at usable=2 / 40M (>= 28.8M effective)!
   clock += 5 * MIN;
   const exit = await monitor.syncStandbyWithOAuthPool({
-    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 2, usableOAuthCount: 2, avgFiveHour: 50,
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 2, usableOAuthCount: 2, remainingFiveHourTokens: 40_000_000, totalFiveHourCapTokens: 48_000_000,
   });
   assert.equal(exit.action, 'exited_to_standby');
   assert.equal(monitor.snapshot().inPool, false);
@@ -1631,7 +1644,7 @@ test('on_demand 5 & 6: dwell debounce prevents flapping, small pool exits cleanl
   // Re-enter and confirm degradation during fallback -> removes immediately and sets blocked!
   clock += 1 * MIN;
   await monitor.syncStandbyWithOAuthPool({
-    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 10, usableOAuthCount: 0, avgFiveHour: 0,
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 16, usableOAuthCount: 0, remainingFiveHourTokens: 0, totalFiveHourCapTokens: 384_000_000,
   });
   assert.equal(monitor.snapshot().inPool, true);
   const deg = await monitor.runCheck({ manual: true });
@@ -1652,6 +1665,7 @@ test('on_demand 7 & 8: manualUnblock pins in pool against auto-exit; returnToSta
       'codex-q1-state': {
         boundAccountId: keyId,
         status: 'ok',
+        lastCheckedAt: clock - 5 * MIN,
         upstreamSource: 'manual',
         config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1', enterMaxUsableOAuth: 1, exitMinUsableOAuth: 3 },
       },
@@ -1674,7 +1688,7 @@ test('on_demand 7 & 8: manualUnblock pins in pool against auto-exit; returnToSta
 
   // Healthy OAuth pool MUST NOT auto-remove pinned account!
   const stayRes = await monitor.syncStandbyWithOAuthPool({
-    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 16, usableOAuthCount: 16, avgFiveHour: 95,
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 16, usableOAuthCount: 16, remainingFiveHourTokens: 360_000_000, totalFiveHourCapTokens: 384_000_000,
   });
   assert.equal(stayRes.action, 'none');
   assert.equal(monitor.snapshot().inPool, true);
@@ -1688,10 +1702,20 @@ test('on_demand 7 & 8: manualUnblock pins in pool against auto-exit; returnToSta
   assert.equal(monitor.snapshot().standbyReady, true);
   assert.equal(hasHealthyQ1Fallback(monitor.snapshot()), true);
 
-  // Threshold invariant validation & poolMode switch clears manualPoolPin
-  const cfgClamp = await monitor.setConfig({ enterMaxUsableOAuth: 4, exitMinUsableOAuth: 2, enterFiveHourPct: 30, exitFiveHourPct: 31 });
+  // Pure-count threshold invariant validation & poolMode switch
+  const cfgClamp = await monitor.setConfig({
+    enterMaxUsableOAuth: 4,
+    exitMinUsableOAuth: 2,
+    enterMaxFiveHourTokens: 50_000_000,
+    exitMinFiveHourTokens: 40_000_000,
+    cadenceWarnFiveHourTokens: 100_000_000,
+    cadenceSleepFiveHourTokens: 105_000_000,
+  });
   assert.equal(cfgClamp.config.exitMinUsableOAuth, 5);
-  assert.equal(cfgClamp.config.exitFiveHourPct, 35);
+  assert.equal(cfgClamp.config.exitMinFiveHourTokens, 55_000_000);
+  assert.equal(cfgClamp.config.cadenceSleepFiveHourTokens, 110_000_000);
+  assert.equal('enterFiveHourPct' in cfgClamp.config, false);
+  assert.equal('exitFiveHourPct' in cfgClamp.config, false);
   const badMode = await monitor.setConfig({ poolMode: 'invalid_mode' });
   assert.equal(badMode.success, false);
   assert.equal(badMode.code, 'invalid_pool_mode');
@@ -1699,4 +1723,295 @@ test('on_demand 7 & 8: manualUnblock pins in pool against auto-exit; returnToSta
   // Pending failed add in on_demand makes hasHealthyQ1Fallback return false
   assert.equal(hasHealthyQ1Fallback({ ...monitor.snapshot(), pendingPoolAction: 'add', gptBlocked: true }), false);
   assert.equal(hasHealthyQ1Fallback({ ...monitor.snapshot(), poolMode: 'always_in_pool', inPool: false, standbyReady: true }), false);
+});
+
+test('multi-scale pool matrix: 1/2/3/6/16/30 Plus + Pro mixed pool + autoScaleSmallPool=false + legacy pct silent migration', async (t) => {
+  // Large pools (16 & 30 Plus) hit exact configured absolute numbers with scaledForSmallPool=false
+  for (const [N, C] of [[16, 384_000_000], [30, 720_000_000]]) {
+    const eff = resolveEffectiveThresholds(DEFAULT_Q1_CONFIG, { totalOAuthPoolCount: N, totalFiveHourCapTokens: C });
+    assert.equal(eff.scaledForSmallPool, false);
+    assert.equal(eff.enterUsable, 1);
+    assert.equal(eff.exitUsable, 3);
+    assert.equal(eff.warnUsable, 2);
+    assert.equal(eff.enterTokens, 25_000_000);
+    assert.equal(eff.exitTokens, 75_000_000);
+    assert.equal(eff.warnTokens, 80_000_000);
+    assert.equal(eff.sleepTokens, 200_000_000);
+  }
+  // 1-account Plus pool (C=24M): never stuck in warn or in_pool
+  const eff1 = resolveEffectiveThresholds(DEFAULT_Q1_CONFIG, { totalOAuthPoolCount: 1, totalFiveHourCapTokens: 24_000_000 });
+  assert.equal(eff1.scaledForSmallPool, true);
+  assert.equal(eff1.enterUsable, 0);
+  assert.equal(eff1.exitUsable, 1);
+  assert.equal(eff1.warnUsable, 0);
+  assert.equal(eff1.enterTokens, 4_800_000);
+  assert.equal(eff1.exitTokens, 14_400_000);
+  assert.equal(eff1.warnTokens, 8_400_000);
+  assert.equal(eff1.sleepTokens, 16_800_000);
+  // Full 1-account pool lands in sleep (NOT warn!)
+  assert.equal(resolveAdaptiveCadence({
+    config: DEFAULT_Q1_CONFIG,
+    inPool: false,
+    lastOAuthSignal: { cockpitManaged: true, fresh: true, totalOAuthPoolCount: 1, usableOAuthCount: 1, remainingFiveHourTokens: 24_000_000, totalFiveHourCapTokens: 24_000_000 },
+  }).tier, 'sleep');
+
+  // 2-account Plus pool
+  const eff2 = resolveEffectiveThresholds(DEFAULT_Q1_CONFIG, { totalOAuthPoolCount: 2, totalFiveHourCapTokens: 48_000_000 });
+  assert.equal(eff2.enterUsable, 1);
+  assert.equal(eff2.exitUsable, 2);
+  assert.equal(eff2.warnUsable, 1);
+  assert.ok(eff2.exitTokens > eff2.enterTokens && eff2.sleepTokens > eff2.warnTokens);
+
+  // 3-account Plus pool (C=72M): 0.14/0.43/0.25/0.50 亿
+  const eff3 = resolveEffectiveThresholds(DEFAULT_Q1_CONFIG, { totalOAuthPoolCount: 3, totalFiveHourCapTokens: 72_000_000 });
+  assert.equal(eff3.enterUsable, 1);
+  assert.equal(eff3.exitUsable, 3);
+  assert.equal(eff3.warnUsable, 1);
+  assert.equal(eff3.enterTokens, 14_400_000);
+  assert.equal(eff3.exitTokens, 43_200_000);
+  assert.equal(eff3.warnTokens, 25_200_000);
+  assert.equal(eff3.sleepTokens, 50_400_000);
+
+  // 6-account Plus pool (C=144M): enter/exit exact, warn/sleep scaled down
+  const eff6 = resolveEffectiveThresholds(DEFAULT_Q1_CONFIG, { totalOAuthPoolCount: 6, totalFiveHourCapTokens: 144_000_000 });
+  assert.equal(eff6.scaledForSmallPool, true);
+  assert.equal(eff6.enterTokens, 25_000_000);
+  assert.equal(eff6.exitTokens, 75_000_000);
+  assert.equal(eff6.warnTokens, 50_400_000);
+  assert.equal(eff6.sleepTokens, 100_800_000);
+
+  // Pro mixed pool (2 Pro + 2 Plus: N=4 caps warnUsable=1, huge cap keeps all token thresholds exact!)
+  const effMixed = resolveEffectiveThresholds(DEFAULT_Q1_CONFIG, { totalOAuthPoolCount: 4, totalFiveHourCapTokens: 528_000_000 });
+  assert.equal(effMixed.scaledForSmallPool, true);
+  assert.equal(effMixed.warnUsable, 1);
+  assert.equal(effMixed.enterTokens, 25_000_000);
+  assert.equal(effMixed.exitTokens, 75_000_000);
+  assert.equal(effMixed.warnTokens, 80_000_000);
+  assert.equal(effMixed.sleepTokens, 200_000_000);
+
+  // autoScaleSmallPool=false preserves strict absolute thresholds (no downward scaling)
+  const strictCfg = { ...DEFAULT_Q1_CONFIG, autoScaleSmallPool: false };
+  const effStrict = resolveEffectiveThresholds(strictCfg, { totalOAuthPoolCount: 2, totalFiveHourCapTokens: 48_000_000 });
+  assert.equal(effStrict.scaledForSmallPool, false);
+  assert.equal(effStrict.exitUsable, 3);
+  assert.equal(effStrict.enterTokens, 25_000_000);
+  assert.equal(effStrict.exitTokens, 75_000_000);
+
+  // Legacy enterFiveHourPct / exitFiveHourPct silently migrated and dropped on persist
+  const migrated = sanitizeQ1Config({ enterFiveHourPct: 12, exitFiveHourPct: 35, poolMode: 'on_demand' });
+  assert.equal('enterFiveHourPct' in migrated, false);
+  assert.equal('exitFiveHourPct' in migrated, false);
+  assert.equal(migrated.enterMaxFiveHourTokens, 25_000_000);
+  assert.equal(migrated.exitMinFiveHourTokens, 75_000_000);
+
+  const storage = makeMemoryStorage({
+    'codex-q1-state': {
+      boundAccountId: 'codex_apikey_mig',
+      status: 'ok',
+      lastCheckedAt: NOW - 5 * MIN,
+      upstreamSource: 'manual',
+      config: { enabled: true, enterFiveHourPct: 10, exitFiveHourPct: 20, intervalMaxMinutes: 60, upstreamBaseUrl: 'https://api.example.com/v1' },
+    },
+  });
+  const cli = makeFakePoolCli({ accounts: [{ id: 'codex_apikey_mig', email: 'm', plan: 'API_KEY', tags: '' }], initialMembers: [] });
+  const mon = createQ1Monitor({ storage, cockpitCli: cli, providersPath: MISSING_PROVIDERS_PATH, localAccessPath: null, now: () => NOW });
+  t.after(() => mon.dispose());
+  await mon.ready;
+  assert.equal('enterFiveHourPct' in mon.snapshot().config, false);
+  assert.equal(mon.snapshot().config.intervalMaxMinutes, 60); // Old custom value preserved
+  assert.equal('enterFiveHourPct' in storage.map.get('codex-q1-state').config, false);
+});
+
+test('4-tier adaptive cadence: tier mapping, zero jitter within tier, immediate setConfig apply, and Guard 1 tighten/precheck', async (t) => {
+  let clock = NOW;
+  const keyId = 'codex_apikey_cad';
+  const cli = makeFakePoolCli({ accounts: [{ id: keyId, email: 'c', plan: 'API_KEY', tags: '' }], initialMembers: [] });
+  let batchCalls = 0;
+  const monitor = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: keyId,
+        status: 'ok',
+        lastCheckedAt: clock - 10 * MIN,
+        nextCheckAt: clock + 120 * MIN,
+        upstreamSource: 'manual',
+        config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' },
+      },
+    }),
+    cockpitCli: cli,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => clock,
+    random: () => 0.5,
+    runBatch: async () => {
+      batchCalls += 1;
+      return Array.from({ length: 5 }, () => ({ prediction: 'gpt-6.3-astra', firstByteMs: 80 }));
+    },
+  });
+  t.after(() => monitor.dispose());
+  await monitor.ready;
+
+  // Before OAuth signal -> default tier
+  assert.equal(monitor.snapshot().cadence.tier, 'default');
+  assert.equal(monitor.snapshot().cadence.minMinutes, 30);
+  assert.equal(monitor.snapshot().cadence.maxMinutes, 50);
+
+  // Move to sleep (16/16, 3.2亿 >= 2.0亿) -> slows down nextCheckAt to lastCheckedAt + 300m
+  await monitor.syncStandbyWithOAuthPool({
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 16, usableOAuthCount: 15, remainingFiveHourTokens: 320_000_000, totalFiveHourCapTokens: 384_000_000,
+  });
+  assert.equal(monitor.snapshot().cadence.tier, 'sleep');
+  const sleepNext = monitor.snapshot().nextCheckAt;
+  assert.equal(sleepNext, (NOW - 10 * MIN) + 300 * MIN);
+
+  // Repeated 60s ticks inside sleep MUST NOT jitter nextCheckAt!
+  clock += 1 * MIN;
+  await monitor.syncStandbyWithOAuthPool({
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 16, usableOAuthCount: 14, remainingFiveHourTokens: 290_000_000, totalFiveHourCapTokens: 384_000_000,
+  });
+  assert.equal(monitor.snapshot().nextCheckAt, sleepNext);
+  await monitor.runTick();
+  assert.equal(monitor.snapshot().nextCheckAt, sleepNext);
+
+  // Normal tier (1.2亿, 8 usable) -> tightens to normal (120~180m -> 150m)
+  await monitor.syncStandbyWithOAuthPool({
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 16, usableOAuthCount: 8, remainingFiveHourTokens: 120_000_000, totalFiveHourCapTokens: 384_000_000,
+  });
+  assert.equal(monitor.snapshot().cadence.tier, 'normal');
+  assert.equal(monitor.snapshot().nextCheckAt, (NOW - 10 * MIN) + 150 * MIN);
+
+  // Sudden drop to warn while lastCheckedAt is stale (>= 60m) -> tightens to now AND triggers precheck!
+  clock = NOW + 65 * MIN;
+  await monitor.syncStandbyWithOAuthPool({
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 16, usableOAuthCount: 2, remainingFiveHourTokens: 70_000_000, totalFiveHourCapTokens: 384_000_000,
+  });
+  assert.equal(monitor.snapshot().cadence.tier, 'warn');
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(batchCalls >= 1);
+
+  // adaptiveCadence=false -> fixed tier & immediate nextCheckAt update
+  await monitor.setConfig({ adaptiveCadence: false, intervalMinMinutes: 20, intervalMaxMinutes: 40 });
+  assert.equal(monitor.snapshot().cadence.tier, 'fixed');
+  assert.equal(monitor.snapshot().cadence.minMinutes, 20);
+  assert.equal(monitor.snapshot().cadence.maxMinutes, 40);
+  assert.equal(monitor.snapshot().nextCheckAt, monitor.snapshot().lastCheckedAt + 30 * MIN);
+});
+
+test('Guard 2 (cliff freshness > 90m) & Guard 3 (blocked cooldown follows sleep and never bypasses floor)', async (t) => {
+  let clock = NOW;
+  const key1 = 'codex_apikey_cliff_1';
+  const cli1 = makeFakePoolCli({ accounts: [{ id: key1, email: 'k1', plan: 'API_KEY', tags: '' }], initialMembers: [] });
+  let probeCount1 = 0;
+  const mon1 = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: key1,
+        status: 'ok',
+        lastCheckedAt: clock - 100 * MIN, // > 90m stale
+        upstreamSource: 'manual',
+        config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' },
+      },
+    }),
+    cockpitCli: cli1,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => clock,
+    runBatch: async () => {
+      probeCount1 += 1;
+      return Array.from({ length: 5 }, () => ({ prediction: 'gpt-6.3-astra', firstByteMs: 80 }));
+    },
+  });
+  t.after(() => mon1.dispose());
+  await mon1.ready;
+
+  // usable === 1 & stale > 90m -> defers add, triggers fast probe, then enters after pass!
+  const cliff1 = await mon1.syncStandbyWithOAuthPool({
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 16, usableOAuthCount: 1, remainingFiveHourTokens: 15_000_000, totalFiveHourCapTokens: 384_000_000,
+  });
+  assert.equal(cliff1.action, 'cliff_probe_triggered');
+  assert.equal(mon1.snapshot().inPool, false);
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(probeCount1 >= 1);
+  assert.equal(mon1.snapshot().inPool, true);
+
+  // usable === 0 & stale > 90m -> adds IMMEDIATELY to prevent starvation + triggers recheck; degraded removes!
+  const key0 = 'codex_apikey_cliff_0';
+  const cli0 = makeFakePoolCli({ accounts: [{ id: key0, email: 'k0', plan: 'API_KEY', tags: '' }], initialMembers: [] });
+  let recheckCount = 0;
+  const mon0 = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: key0,
+        status: 'ok',
+        lastCheckedAt: clock - 120 * MIN,
+        upstreamSource: 'manual',
+        config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1' },
+      },
+    }),
+    cockpitCli: cli0,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => clock,
+    runBatch: async () => {
+      recheckCount += 1;
+      return Array.from({ length: 5 }, () => ({ prediction: 'gpt-5.6-luna', firstByteMs: 80 }));
+    },
+  });
+  t.after(() => mon0.dispose());
+  await mon0.ready;
+  const cliff0 = await mon0.syncStandbyWithOAuthPool({
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 16, usableOAuthCount: 0, remainingFiveHourTokens: 0, totalFiveHourCapTokens: 384_000_000,
+  });
+  assert.equal(cliff0.action, 'entered_fallback');
+  assert.equal(cliff0.recheckTriggered, true);
+  assert.equal(cli0.calls.filter((c) => c.op === 'addApiServiceMembers').length, 1);
+  await new Promise((r) => setTimeout(r, 35));
+  assert.ok(recheckCount >= 1);
+  assert.equal(mon0.snapshot().status, 'blocked');
+  assert.equal(mon0.snapshot().inPool, false);
+
+  // Guard 3: blocked in sleep extends cooldown to 240~360m; dropping to warn tightens but NEVER below 120m floor!
+  const keyBlk = 'codex_apikey_blk_guard';
+  const cliBlk = makeFakePoolCli({ accounts: [{ id: keyBlk, email: 'kb', plan: 'API_KEY', tags: '' }], initialMembers: [] });
+  let blkProbe = 0;
+  const blockedCheckedAt = clock;
+  const monBlk = createQ1Monitor({
+    storage: makeMemoryStorage({
+      'codex-q1-state': {
+        boundAccountId: keyBlk,
+        status: 'blocked',
+        lastCheckedAt: blockedCheckedAt,
+        nextCheckAt: blockedCheckedAt + 150 * MIN,
+        upstreamSource: 'manual',
+        config: { enabled: true, upstreamBaseUrl: 'https://api.example.com/v1', blockedRetryMinMinutes: 120, blockedRetryMaxMinutes: 180 },
+      },
+    }),
+    cockpitCli: cliBlk,
+    providersPath: MISSING_PROVIDERS_PATH,
+    localAccessPath: null,
+    resolveApiKey: () => 'demo-key',
+    now: () => clock,
+    random: () => 0.0, // Always pick min edge to verify cooldown floor strictly!
+    runBatch: async () => { blkProbe += 1; return []; },
+  });
+  t.after(() => monBlk.dispose());
+  await monBlk.ready;
+
+  // Enter sleep -> lengthened to >= 240m
+  await monBlk.syncStandbyWithOAuthPool({
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 16, usableOAuthCount: 15, remainingFiveHourTokens: 320_000_000, totalFiveHourCapTokens: 384_000_000,
+  });
+  assert.equal(monBlk.snapshot().nextCheckAt, blockedCheckedAt + 240 * MIN);
+
+  // Drop to warn at t+30m -> tightened, strictly >= blockedCheckedAt + 120m (NEVER precheck!)
+  clock = blockedCheckedAt + 30 * MIN;
+  await monBlk.syncStandbyWithOAuthPool({
+    cockpitManaged: true, fresh: true, totalOAuthPoolCount: 16, usableOAuthCount: 2, remainingFiveHourTokens: 50_000_000, totalFiveHourCapTokens: 384_000_000,
+  });
+  assert.equal(monBlk.snapshot().nextCheckAt, blockedCheckedAt + 120 * MIN);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(blkProbe, 0);
 });

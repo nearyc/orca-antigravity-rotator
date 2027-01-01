@@ -738,7 +738,7 @@
         <button id="codex-q1-mode-ondemand" type="button" aria-pressed="true" disabled>按需兜底（见底入池）</button>
         <button id="codex-q1-mode-always" type="button" aria-pressed="false" disabled>常驻池内（仅降智移出）</button>
       </div>
-      <div id="codex-q1-thresholds-line" class="quiet number" style="font-size:11px;" hidden>入池: ≤1号 或 5h&lt;10% · 退池: ≥3号 且 5h≥20%</div>
+      <div id="codex-q1-thresholds-line" class="quiet number" style="font-size:11px;" hidden>等待号池快照 · 入 ≤1号/&lt;0.25亿 · 退 ≥3号/≥0.75亿</div>
       <div class="q1-row" style="flex-wrap:nowrap;">
         <span class="quiet" style="flex-shrink:0;">目标账号</span>
         <span id="codex-q1-account-short" class="badge outline number" style="flex-shrink:0;">未绑定</span>
@@ -914,17 +914,32 @@
               <label class="iq-field">目标模型<input id="codex-q1-model" type="text" placeholder="gpt-6.3-astra"></label>
               <label class="iq-field">目标账号<select id="codex-q1-settings-account" aria-label="设置 q1 目标账号" style="height:25px;font-size:11.5px;padding:0 6px;" disabled><option value="">自动发现</option></select></label>
               <label class="iq-field" style="grid-column:1 / -1;">号池模式<select id="codex-q1-pool-mode" aria-label="设置 q1 号池模式" style="height:25px;font-size:11.5px;padding:0 6px;" disabled><option value="on_demand">按需兜底（见底入池，回血滞后退池）</option><option value="always_in_pool">常驻池内（仅降智移出）</option></select></label>
-              <label class="iq-field">入池可用 OAuth ≤<input id="codex-q1-enter-oauth" type="number" min="0" max="10"></label>
-              <label class="iq-field">入池 5h 均余 &lt; (%)<input id="codex-q1-enter-5h" type="number" min="0" max="50"></label>
-              <label class="iq-field">退池可用 OAuth ≥<input id="codex-q1-exit-oauth" type="number" min="1" max="20"></label>
-              <label class="iq-field">退池 5h 均余 ≥ (%)<input id="codex-q1-exit-5h" type="number" min="5" max="90"></label>
+              <label class="toggle" style="grid-column:1 / -1;"><input id="codex-q1-adaptive-cadence" type="checkbox" disabled><span>按 OAuth 可用数量自适应测智频率</span></label>
+              <label class="toggle" style="grid-column:1 / -1;"><input id="codex-q1-auto-scale" type="checkbox" disabled><span>小号池按实池上限自动适配阈值</span></label>
+              <div id="codex-q1-scale-hint" class="quiet number" style="grid-column:1 / -1;font-size:11px;line-height:1.35;" hidden></div>
+              <label class="iq-field">入池可用 ≤ (号)<input id="codex-q1-enter-oauth" type="number" min="0" max="10"></label>
+              <label class="iq-field">入池 5h &lt; (亿)<input id="codex-q1-enter-tokens" type="number" min="0" max="50" step="0.05"></label>
+              <label class="iq-field">退池可用 ≥ (号)<input id="codex-q1-exit-oauth" type="number" min="1" max="20"></label>
+              <label class="iq-field">退池 5h ≥ (亿)<input id="codex-q1-exit-tokens" type="number" min="0.05" max="50" step="0.05"></label>
+              <label class="iq-field">最小驻留 (分)<input id="codex-q1-dwell-min" type="number" min="0" max="60"></label>
+              <label class="iq-field">预警可用 ≤ (号)<input id="codex-q1-warn-oauth" type="number" min="0" max="20"></label>
+              <label class="iq-field">预警 5h &lt; (亿)<input id="codex-q1-warn-tokens" type="number" min="0.05" max="50" step="0.05"></label>
+              <label class="iq-field">休眠 5h ≥ (亿)<input id="codex-q1-sleep-tokens" type="number" min="0.05" max="50" step="0.05"></label>
               <label class="iq-field" style="grid-column:1 / -1;">测智上游 Base URL（留空自动读取 Cockpit q1 非回环配置）<input id="codex-q1-upstream" type="text" placeholder="https://api.example.com/v1"></label>
               <label class="iq-field">每轮并发样本<input id="codex-q1-samples" type="number" min="1" max="10"></label>
               <label class="iq-field">常规轮数<input id="codex-q1-rounds" type="number" min="1" max="5"></label>
-              <label class="iq-field">巡检最小 (m)<input id="codex-q1-int-min" type="number" min="5" max="1440"></label>
-              <label class="iq-field">巡检最大 (m)<input id="codex-q1-int-max" type="number" min="5" max="1440"></label>
-              <label class="iq-field">移出复测最小 (m)<input id="codex-q1-blk-min" type="number" min="5" max="1440"></label>
-              <label class="iq-field">移出复测最大 (m)<input id="codex-q1-blk-max" type="number" min="5" max="1440"></label>
+              <label class="iq-field">实战/默认最小 (分)<input id="codex-q1-int-min" type="number" min="5" max="1440"></label>
+              <label class="iq-field">实战/默认最大 (分)<input id="codex-q1-int-max" type="number" min="5" max="1440"></label>
+              <label class="iq-field">预警最小 (分)<input id="codex-q1-warn-min" type="number" min="5" max="1440"></label>
+              <label class="iq-field">预警最大 (分)<input id="codex-q1-warn-max" type="number" min="5" max="1440"></label>
+              <label class="iq-field">正常最小 (分)<input id="codex-q1-norm-min" type="number" min="5" max="1440"></label>
+              <label class="iq-field">正常最大 (分)<input id="codex-q1-norm-max" type="number" min="5" max="1440"></label>
+              <label class="iq-field">休眠最小 (分)<input id="codex-q1-sleep-min" type="number" min="5" max="2880"></label>
+              <label class="iq-field">休眠最大 (分)<input id="codex-q1-sleep-max" type="number" min="5" max="2880"></label>
+              <label class="iq-field">骤降预检过期 (分)<input id="codex-q1-precheck-stale" type="number" min="5" max="720"></label>
+              <label class="iq-field">断崖新鲜度 (分)<input id="codex-q1-cliff-fresh" type="number" min="10" max="720"></label>
+              <label class="iq-field">降智冷却最小 (分)<input id="codex-q1-blk-min" type="number" min="5" max="1440"></label>
+              <label class="iq-field">降智冷却最大 (分)<input id="codex-q1-blk-max" type="number" min="5" max="1440"></label>
             </div>
             <button id="codex-q1-save-cfg" class="compact primary" type="button" disabled>保存 q1 设置</button>
           </div>
@@ -5002,12 +5017,34 @@
       modeOnDemandBtn.setAttribute('aria-pressed', String(poolMode === 'on_demand'));
       modeAlwaysBtn.setAttribute('aria-pressed', String(poolMode === 'always_in_pool'));
     }
+    const fmtQ1Yi = (tokens) => (Number.isFinite(tokens) && tokens >= 0 ? `${Number((tokens / 1e8).toFixed(2))}亿` : '—');
+    const fmtQ1Range = (minM, maxM) => {
+      if (!Number.isFinite(minM) || !Number.isFinite(maxM)) return '';
+      if (minM >= 60 && maxM >= 60 && minM % 60 === 0 && maxM % 60 === 0) return `${minM / 60}~${maxM / 60}h`;
+      return `${minM}~${maxM}m`;
+    };
     const threshLine = $('codex-q1-thresholds-line');
     if (threshLine) {
-      threshLine.hidden = poolMode !== 'on_demand';
-      if (q1.config) {
-        threshLine.textContent = `入池: ≤${q1.config.enterMaxUsableOAuth ?? 1}号 或 5h<${q1.config.enterFiveHourPct ?? 10}% · 退池: ≥${q1.config.exitMinUsableOAuth ?? 3}号 且 5h≥${q1.config.exitFiveHourPct ?? 20}%`;
+      const cad = q1.cadence;
+      const sig = q1.oauthSignal;
+      const eff = cad?.effectiveThresholds;
+      const parts = [];
+      if (cad) {
+        parts.push(`${cad.label || cad.tier} ${fmtQ1Range(cad.minMinutes, cad.maxMinutes)}`.trim());
       }
+      if (sig && Number.isFinite(sig.remainingFiveHourTokens)) {
+        parts.push(`5h 可用 ${fmtQ1Yi(sig.remainingFiveHourTokens)} / ${sig.usableOAuthCount} 号`);
+      }
+      if (poolMode === 'on_demand' && q1.config) {
+        const eu = eff?.enterUsable ?? q1.config.enterMaxUsableOAuth ?? 1;
+        const et = eff?.enterTokens ?? q1.config.enterMaxFiveHourTokens ?? 25_000_000;
+        const xu = eff?.exitUsable ?? q1.config.exitMinUsableOAuth ?? 3;
+        const xt = eff?.exitTokens ?? q1.config.exitMinFiveHourTokens ?? 75_000_000;
+        parts.push(`入 ≤${eu}号/<${fmtQ1Yi(et)} · 退 ≥${xu}号/≥${fmtQ1Yi(xt)}`);
+      }
+      if (cad?.scaledForSmallPool) parts.push('小池已适配');
+      threshLine.hidden = parts.length === 0;
+      threshLine.textContent = parts.join(' · ');
     }
 
     const legacyBanner = $('codex-q1-legacy-warning');
@@ -5134,15 +5171,55 @@
         poolModeSel.disabled = blocked;
         if (document.activeElement !== poolModeSel) poolModeSel.value = q1Cfg.poolMode === 'always_in_pool' ? 'always_in_pool' : 'on_demand';
       }
+      const fmtYiField = (tokens, fallback) => {
+        const v = Number.isFinite(tokens) && tokens >= 0 ? tokens : fallback;
+        return String(Number((v / 1e8).toFixed(2)));
+      };
+      const fmtYiBadge = (tokens) => (Number.isFinite(tokens) && tokens >= 0 ? `${Number((tokens / 1e8).toFixed(2))}亿` : '—');
+      const adaptiveChk = $('codex-q1-adaptive-cadence');
+      if (adaptiveChk) {
+        adaptiveChk.disabled = blocked;
+        adaptiveChk.checked = q1Cfg.adaptiveCadence !== false;
+      }
+      const autoScaleChk = $('codex-q1-auto-scale');
+      if (autoScaleChk) {
+        autoScaleChk.disabled = blocked;
+        autoScaleChk.checked = q1Cfg.autoScaleSmallPool !== false;
+      }
+      const scaleHint = $('codex-q1-scale-hint');
+      if (scaleHint) {
+        const cad = state.q1?.cadence;
+        const eff = cad?.effectiveThresholds;
+        if (cad?.scaledForSmallPool && eff && Number.isFinite(eff.totalOAuthPoolCount)) {
+          const capPart = Number.isFinite(eff.totalFiveHourCapTokens) ? `（5h 满容 ${fmtYiBadge(eff.totalFiveHourCapTokens)}）` : '';
+          scaleHint.hidden = false;
+          scaleHint.textContent = `当前池 ${eff.totalOAuthPoolCount} 号${capPart}，已自动适配生效线：入 <${fmtYiBadge(eff.enterTokens)} / 退 ≥${fmtYiBadge(eff.exitTokens)} / 预警 <${fmtYiBadge(eff.warnTokens)} / 休眠 ≥${fmtYiBadge(eff.sleepTokens)}`;
+        } else {
+          scaleHint.hidden = true;
+          scaleHint.textContent = '';
+        }
+      }
       setIfIdle('codex-q1-enter-oauth', q1Cfg.enterMaxUsableOAuth ?? 1);
-      setIfIdle('codex-q1-enter-5h', q1Cfg.enterFiveHourPct ?? 10);
+      setIfIdle('codex-q1-enter-tokens', fmtYiField(q1Cfg.enterMaxFiveHourTokens, 25_000_000));
       setIfIdle('codex-q1-exit-oauth', q1Cfg.exitMinUsableOAuth ?? 3);
-      setIfIdle('codex-q1-exit-5h', q1Cfg.exitFiveHourPct ?? 20);
+      setIfIdle('codex-q1-exit-tokens', fmtYiField(q1Cfg.exitMinFiveHourTokens, 75_000_000));
+      setIfIdle('codex-q1-dwell-min', Math.round((q1Cfg.minStandbyDwellMs ?? 300_000) / 60_000));
+      setIfIdle('codex-q1-warn-oauth', q1Cfg.cadenceWarnMaxUsableOAuth ?? 2);
+      setIfIdle('codex-q1-warn-tokens', fmtYiField(q1Cfg.cadenceWarnFiveHourTokens, 80_000_000));
+      setIfIdle('codex-q1-sleep-tokens', fmtYiField(q1Cfg.cadenceSleepFiveHourTokens, 200_000_000));
       setIfIdle('codex-q1-upstream', q1Cfg.upstreamBaseUrl);
       setIfIdle('codex-q1-samples', q1Cfg.samplesPerRound);
       setIfIdle('codex-q1-rounds', q1Cfg.normalRounds);
       setIfIdle('codex-q1-int-min', q1Cfg.intervalMinMinutes);
       setIfIdle('codex-q1-int-max', q1Cfg.intervalMaxMinutes);
+      setIfIdle('codex-q1-warn-min', q1Cfg.cadenceWarnMinMinutes ?? 45);
+      setIfIdle('codex-q1-warn-max', q1Cfg.cadenceWarnMaxMinutes ?? 75);
+      setIfIdle('codex-q1-norm-min', q1Cfg.cadenceNormalMinMinutes ?? 120);
+      setIfIdle('codex-q1-norm-max', q1Cfg.cadenceNormalMaxMinutes ?? 180);
+      setIfIdle('codex-q1-sleep-min', q1Cfg.cadenceSleepMinMinutes ?? 240);
+      setIfIdle('codex-q1-sleep-max', q1Cfg.cadenceSleepMaxMinutes ?? 360);
+      setIfIdle('codex-q1-precheck-stale', q1Cfg.cadencePrecheckStaleMinutes ?? 60);
+      setIfIdle('codex-q1-cliff-fresh', q1Cfg.cliffFreshnessMaxMinutes ?? 90);
       setIfIdle('codex-q1-blk-min', q1Cfg.blockedRetryMinMinutes);
       setIfIdle('codex-q1-blk-max', q1Cfg.blockedRetryMaxMinutes);
     }
@@ -6956,20 +7033,58 @@
     const accountIdVal = $('codex-q1-settings-account').value;
     const cardSel = $('codex-q1-account-select');
     if (cardSel) cardSel.value = accountIdVal;
+    const parseYiToTokens = (id, label, minYi, maxYi) => {
+      const raw = Number($(id).value);
+      if (!Number.isFinite(raw) || raw < minYi || raw > maxYi) {
+        return { error: `${label} 需在 ${minYi}~${maxYi} 亿之间` };
+      }
+      return { value: Math.round(raw * 1e8) };
+    };
+    const enterTok = parseYiToTokens('codex-q1-enter-tokens', '入池 5h 阈值', 0, 50);
+    const exitTok = parseYiToTokens('codex-q1-exit-tokens', '退池 5h 阈值', 0.05, 50);
+    const warnTok = parseYiToTokens('codex-q1-warn-tokens', '预警 5h 阈值', 0.05, 50);
+    const sleepTok = parseYiToTokens('codex-q1-sleep-tokens', '休眠 5h 阈值', 0.05, 50);
+    const firstErr = enterTok.error || exitTok.error || warnTok.error || sleepTok.error;
+    if (firstErr) {
+      showCodexMessage(firstErr, true);
+      showCtxToast($('codex-q1-save-cfg'), firstErr, 'warn');
+      return;
+    }
+    const dwellMin = Number($('codex-q1-dwell-min').value);
+    if (!Number.isFinite(dwellMin) || dwellMin < 0 || dwellMin > 60) {
+      const msg = '最小驻留需在 0~60 分钟之间';
+      showCodexMessage(msg, true);
+      showCtxToast($('codex-q1-save-cfg'), msg, 'warn');
+      return;
+    }
     void codexAction('codex.q1ConfigSet', {
       enabled: $('codex-q1-enabled').checked,
       accountId: accountIdVal,
       poolMode: $('codex-q1-pool-mode').value,
+      adaptiveCadence: $('codex-q1-adaptive-cadence').checked,
+      autoScaleSmallPool: $('codex-q1-auto-scale').checked,
       enterMaxUsableOAuth: Number($('codex-q1-enter-oauth').value),
-      enterFiveHourPct: Number($('codex-q1-enter-5h').value),
+      enterMaxFiveHourTokens: enterTok.value,
       exitMinUsableOAuth: Number($('codex-q1-exit-oauth').value),
-      exitFiveHourPct: Number($('codex-q1-exit-5h').value),
+      exitMinFiveHourTokens: exitTok.value,
+      minStandbyDwellMs: Math.round(dwellMin * 60_000),
+      cadenceWarnMaxUsableOAuth: Number($('codex-q1-warn-oauth').value),
+      cadenceWarnFiveHourTokens: warnTok.value,
+      cadenceSleepFiveHourTokens: sleepTok.value,
       model: $('codex-q1-model').value.trim(),
       upstreamBaseUrl: upstreamVal,
       samplesPerRound: Number($('codex-q1-samples').value),
       normalRounds: Number($('codex-q1-rounds').value),
       intervalMinMinutes: Number($('codex-q1-int-min').value),
       intervalMaxMinutes: Number($('codex-q1-int-max').value),
+      cadenceWarnMinMinutes: Number($('codex-q1-warn-min').value),
+      cadenceWarnMaxMinutes: Number($('codex-q1-warn-max').value),
+      cadenceNormalMinMinutes: Number($('codex-q1-norm-min').value),
+      cadenceNormalMaxMinutes: Number($('codex-q1-norm-max').value),
+      cadenceSleepMinMinutes: Number($('codex-q1-sleep-min').value),
+      cadenceSleepMaxMinutes: Number($('codex-q1-sleep-max').value),
+      cadencePrecheckStaleMinutes: Number($('codex-q1-precheck-stale').value),
+      cliffFreshnessMaxMinutes: Number($('codex-q1-cliff-fresh').value),
       blockedRetryMinMinutes: Number($('codex-q1-blk-min').value),
       blockedRetryMaxMinutes: Number($('codex-q1-blk-max').value),
     }, 'q1 设置已保存。');

@@ -422,6 +422,55 @@ function maskQ1AccountIdForSummary(rawId) {
   return `${id.slice(0, 6)}…${id.slice(-6)}`;
 }
 
+function sanitizeQ1CadenceSummary(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const effRaw = raw.effectiveThresholds && typeof raw.effectiveThresholds === 'object'
+    ? raw.effectiveThresholds
+    : null;
+  const numOrNull = (v) => (Number.isFinite(v) ? v : null);
+  return {
+    enabled: raw.enabled !== false,
+    tier: typeof raw.tier === 'string' && raw.tier.trim() ? raw.tier.trim() : 'default',
+    label: typeof raw.label === 'string' && raw.label.trim() ? cleanRedactedText(raw.label.trim(), 40) : '默认',
+    minMinutes: numOrNull(raw.minMinutes),
+    maxMinutes: numOrNull(raw.maxMinutes),
+    reason: typeof raw.reason === 'string' && raw.reason.trim() ? cleanRedactedText(raw.reason.trim(), 120) : null,
+    scaledForSmallPool: Boolean(raw.scaledForSmallPool),
+    effectiveThresholds: effRaw
+      ? {
+          totalOAuthPoolCount: numOrNull(effRaw.totalOAuthPoolCount),
+          totalFiveHourCapTokens: numOrNull(effRaw.totalFiveHourCapTokens),
+          enterUsable: numOrNull(effRaw.enterUsable),
+          exitUsable: numOrNull(effRaw.exitUsable),
+          warnUsable: numOrNull(effRaw.warnUsable),
+          enterTokens: numOrNull(effRaw.enterTokens),
+          exitTokens: numOrNull(effRaw.exitTokens),
+          warnTokens: numOrNull(effRaw.warnTokens),
+          sleepTokens: numOrNull(effRaw.sleepTokens),
+        }
+      : null,
+  };
+}
+
+function sanitizeQ1OAuthSignalSummary(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (
+    !Number.isFinite(raw.totalOAuthPoolCount) ||
+    !Number.isFinite(raw.usableOAuthCount) ||
+    !Number.isFinite(raw.remainingFiveHourTokens)
+  ) {
+    return null;
+  }
+  return {
+    totalOAuthPoolCount: Math.floor(raw.totalOAuthPoolCount),
+    usableOAuthCount: Math.max(0, Math.floor(raw.usableOAuthCount)),
+    remainingFiveHourTokens: Math.round(raw.remainingFiveHourTokens),
+    totalFiveHourCapTokens: Number.isFinite(raw.totalFiveHourCapTokens) && raw.totalFiveHourCapTokens > 0
+      ? Math.round(raw.totalFiveHourCapTokens)
+      : null,
+  };
+}
+
 function summarizeQ1(state) {
   const q1Snap = state?.q1;
   if (!q1Snap || typeof q1Snap !== 'object') {
@@ -444,6 +493,8 @@ function summarizeQ1(state) {
       poolActionError: null,
       gptBlocked: fallbackBlocked,
       linked: false,
+      cadence: null,
+      oauthSignal: null,
     };
   }
   const poolMode = q1Snap.poolMode === 'on_demand' ? 'on_demand' : 'always_in_pool';
@@ -573,6 +624,8 @@ function summarizeQ1(state) {
     poolActionError,
     gptBlocked,
     linked,
+    cadence: sanitizeQ1CadenceSummary(q1Snap.cadence),
+    oauthSignal: sanitizeQ1OAuthSignalSummary(q1Snap.oauthSignal),
   };
 }
 
@@ -1255,6 +1308,7 @@ function buildDiskFingerprint(result, recommendation, recommendationVersion, rec
     q1Paused: result.platforms.codex.q1?.poolPaused ?? null,
     q1PendingAction: result.platforms.codex.q1?.pendingPoolAction ?? null,
     q1LegacyProxy: Boolean(result.platforms.codex.q1?.legacyProxyUrlDetected),
+    q1CadenceTier: result.platforms.codex.q1?.cadence?.tier ?? null,
     codexIntel: result.platforms.codex.resetIntel,
     agyIntel: result.platforms.antigravity.resetIntel,
     mainModel: mainSession?.modelFamily ?? null,

@@ -20,6 +20,7 @@ import {
 import { chooseAutomaticTarget, DEFAULT_SWITCH_STRATEGY, extractCodexWindows, rankAccounts } from '../../core/quota-policy.mjs';
 import { createSafetyTracker } from '../../core/safety.mjs';
 import { cleanText, createHistoryStore, maskableLabel, sanitizeExcluded } from '../../core/switch-history.mjs';
+import { DEFAULT_QUOTA_CALIBRATION, estimatePoolCapacity } from '../../core/usage-estimator.mjs';
 import {
   isCodexApiKeyAccount,
   parseCodexOrcaSnapshot,
@@ -127,6 +128,7 @@ export function createCodexController(orca, {
   q1ProvidersPath = undefined,
   enableIqMonitor = false,
   enableQ1Monitor = false,
+  getQuotaCalibration = () => DEFAULT_QUOTA_CALIBRATION,
   previewSyncFromCockpit = (opts) => previewCodexCockpitSync({ env, ...opts }),
   runSyncFromCockpit = (opts) => executeCodexCockpitSync({ env, ...opts }),
 } = {}) {
@@ -1680,17 +1682,22 @@ export function createCodexController(orca, {
             const tags = Array.isArray(rawEntry?.tags) ? rawEntry.tags : [];
             const quarantined = iqSt === 'quarantined' || iqSt === 'retesting' || iqSt === 'reviving' || tags.includes(degTag) || tags.includes(qTag);
             return !quarantined;
+          }).map((item) => {
+            const rawEntry = raw.accounts.find((entry) => entry.id === item.id);
+            return { ...item, planType: rawEntry?.planType ?? item.planType ?? null };
           });
-          const usableOAuth = oauthPool.filter((a) => a.valid && !a.low);
-          const fhVals = oauthPool.filter((a) => a.valid && Number.isFinite(a.fiveHour?.remaining)).map((a) => a.fiveHour.remaining);
-          const avgFiveHour = fhVals.length ? Math.round(fhVals.reduce((s, v) => s + v, 0) / fhVals.length) : null;
-          const fresh = Boolean(checkedAt !== null && (atSync - checkedAt) <= 10 * 60_000 && oauthPool.length > 0 && oauthPool.some((a) => a.valid));
+          const validOAuth = oauthPool.filter((a) => a.valid);
+          const usableOAuth = validOAuth.filter((a) => !a.low);
+          const calibration = (typeof getQuotaCalibration === 'function' ? getQuotaCalibration() : null) ?? DEFAULT_QUOTA_CALIBRATION;
+          const oauthCap = estimatePoolCapacity('codex', validOAuth, calibration);
+          const fresh = Boolean(checkedAt !== null && (atSync - checkedAt) <= 10 * 60_000 && oauthPool.length > 0 && validOAuth.length > 0);
           await q1Monitor.syncStandbyWithOAuthPool({
             cockpitManaged: true,
             fresh,
             totalOAuthPoolCount: oauthPool.length,
             usableOAuthCount: usableOAuth.length,
-            avgFiveHour,
+            remainingFiveHourTokens: oauthCap.remainingFiveHourTokens,
+            totalFiveHourCapTokens: oauthCap.totalFiveHourCapTokens,
           });
         } catch { /* Non-fatal; never stalls main refresh loop. */ }
       }

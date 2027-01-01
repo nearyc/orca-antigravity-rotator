@@ -389,6 +389,7 @@ export function createWorker(orca, {
     ...(q1ProvidersPath !== undefined ? { q1ProvidersPath } : {}),
     enableIqMonitor: enableIqMonitor ?? (run === runOrca),
     enableQ1Monitor: enableQ1Monitor ?? (run === runOrca),
+    getQuotaCalibration: () => policyEngine?.getConfig?.()?.quotaCalibration ?? DEFAULT_QUOTA_CALIBRATION,
   });
 
   const deepseek = createDeepSeekController(orca, {
